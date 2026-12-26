@@ -66,8 +66,7 @@ pub enum WindowUpdate {
     StreamLost {
         reconnecting: bool,
     },
-    /// Plan 0074: the daemon's input queue for the pane was full, so the
-    /// rest of some input, such as a large paste, was dropped.
+    /// Some input was dropped or its delivery could not be confirmed.
     InputDropped,
     /// Plan 0072 M3: a forced takeover was refused or could not be
     /// confirmed; the pane stays a viewer and the Window shows this short
@@ -77,10 +76,10 @@ pub enum WindowUpdate {
     /// took control of it without asking; the pane is a viewer now. Sent
     /// after the [`WindowUpdate::Control`] that says so.
     ControlReclaimed,
-    /// The pane has a new controller after an outage, and nothing the pane
-    /// sent before this will be answered. Sent before the new controller's
-    /// [`WindowUpdate::Control`].
-    ControlRestarted,
+    /// The confirmed controller accepts commands only on this new queue.
+    /// Deferred input stays bound to the old, closed queue. Sent before
+    /// the new controller's [`WindowUpdate::Control`].
+    ControlRestarted(tokio::sync::mpsc::Sender<WindowCommand>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

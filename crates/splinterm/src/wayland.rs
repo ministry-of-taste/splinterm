@@ -271,8 +271,8 @@ const SCALE_DENOMINATOR: u32 = 120;
 const MIN_SCALE_120: u32 = 120;
 const MAX_SCALE_120: u32 = 960;
 const MAX_PREEDIT_BYTES: usize = 4 * 1024;
-/// Plan 0074: shown when the daemon's full input queue cut input short.
-const INPUT_DROPPED_NOTICE: &str = "Input cut short: the program is not reading it";
+/// The daemon refused input or its delivery could not be confirmed.
+const INPUT_DROPPED_NOTICE: &str = "Input may be incomplete. Check the line before continuing";
 /// Shown in a pane whose controller ended while its display goes on: the
 /// pane still shows its program, and nothing typed into it arrives.
 const CONTROL_LOST_NOTICE: &str = "Control disconnected";
@@ -1876,12 +1876,18 @@ impl PaneView {
     /// authoritative snapshot in place of any resynchronization it lost.
     /// The new controller's own status says whether the pane controls its
     /// Splint.
-    fn restart_control(&mut self) {
+    fn restart_control(&mut self, commands: Sender<WindowCommand>) {
+        // A final batch of updates can arrive along with a disconnected stream.
+        if self.updates.is_none() {
+            return;
+        }
+        self.control_lost = false;
+        self.control_release_pending = false;
+        self.pending_focus_report = None;
+        self.pending_resize = None;
         self.forget_sent_commands();
-        self.resync_pending = self
-            .commands
-            .as_ref()
-            .is_some_and(|commands| try_advisory_command(commands, WindowCommand::Resynchronize));
+        self.resync_pending = try_advisory_command(&commands, WindowCommand::Resynchronize);
+        self.commands = Some(commands);
     }
 
     /// Stops waiting on everything the pane sent: none of it is answered
@@ -2524,7 +2530,9 @@ impl PaneView {
             } else {
                 BackgroundUpdateImpact::NONE
             }),
-            WindowUpdate::Theme(_) | WindowUpdate::Font(_) | WindowUpdate::InputDropped => {
+            WindowUpdate::Theme(_) | WindowUpdate::Font(_) => Ok(BackgroundUpdateImpact::NONE),
+            WindowUpdate::InputDropped => {
+                eprintln!("splinterm: {INPUT_DROPPED_NOTICE}");
                 Ok(BackgroundUpdateImpact::NONE)
             }
             WindowUpdate::ControlReclaimed => {
@@ -2532,8 +2540,8 @@ impl PaneView {
                 Ok(BackgroundUpdateImpact::VISUAL)
             }
             // A control transfer offer it showed is gone.
-            WindowUpdate::ControlRestarted => {
-                self.restart_control();
+            WindowUpdate::ControlRestarted(commands) => {
+                self.restart_control(commands);
                 Ok(BackgroundUpdateImpact::VISUAL)
             }
             WindowUpdate::Exited { .. } | WindowUpdate::Shutdown => {
@@ -12159,7 +12167,7 @@ impl App {
         let mut effect_desired_changed = false;
         let mut font_reconciled = false;
         let mut strip_relayout = false;
-        let mut force_notice = None;
+        let mut title_notice = None;
         let mut impact = ThemeUpdateImpact::default();
         if let Some(update) = next_theme {
             if inline_picker_open {
@@ -12604,11 +12612,10 @@ impl App {
                     visual_changed = true;
                     self.presentation.full_redraw = true;
                 }
-                WindowUpdate::InputDropped => {
-                    self.window_notice(INPUT_DROPPED_NOTICE);
-                }
-                // Plan 0072 M3: shown in the title once it is set below.
-                WindowUpdate::ForceRefused(notice) => force_notice = Some(notice),
+                // A restart in this same batch also refreshes the title.
+                // Apply the notice last so the person actually sees it.
+                WindowUpdate::InputDropped => title_notice = Some(INPUT_DROPPED_NOTICE),
+                WindowUpdate::ForceRefused(notice) => title_notice = Some(notice),
                 WindowUpdate::ControlReclaimed => {
                     self.panes.pane.show_reclaimed_notice(Instant::now());
                     visual_changed = true;
@@ -12616,8 +12623,8 @@ impl App {
                 }
                 // A control transfer offer and a search in progress, shown
                 // with the title, are gone.
-                WindowUpdate::ControlRestarted => {
-                    self.panes.pane.restart_control();
+                WindowUpdate::ControlRestarted(commands) => {
+                    self.panes.pane.restart_control(commands);
                     title_changed = true;
                     visual_changed = true;
                     focused_visual_changed = true;
@@ -12923,7 +12930,7 @@ impl App {
                 .context("updated snapshot exists")?;
             self.surface.window.set_title(title);
         }
-        if let Some(notice) = force_notice {
+        if let Some(notice) = title_notice {
             self.window_notice(notice);
         }
         if picker_reconcile_pending {
@@ -19217,7 +19224,9 @@ mod tests {
     /// controller's status says whether it controls its Splint.
     #[test]
     fn a_pane_whose_controller_restarted_forgets_what_it_sent() {
-        let (mut pane, mut commands) = reclaim_test_pane(true, 4);
+        let (mut pane, old) = reclaim_test_pane(true, 4);
+        drop(old);
+        let (sender, mut commands) = tokio::sync::mpsc::channel(4);
         let splint_id = pane.snapshot.as_ref().unwrap().splint_id;
         let area = Rect {
             x: 0,
@@ -19245,7 +19254,7 @@ mod tests {
 
         let impact = pane
             .apply_background_update(
-                WindowUpdate::ControlRestarted,
+                WindowUpdate::ControlRestarted(sender),
                 ResolvedTheme::default(),
                 "visible-inactive",
             )
@@ -19271,12 +19280,74 @@ mod tests {
 
         // With no room for that request, none is pending.
         let (mut full, _full_commands) = reclaim_test_pane(false, 1);
-        let sender = full.commands.clone().unwrap();
+        let (sender, _new_commands) = tokio::sync::mpsc::channel(1);
         sender.try_send(WindowCommand::Input(vec![1])).unwrap();
         full.resync_pending = true;
-        full.restart_control();
+        full.restart_control(sender);
         assert!(!full.resync_pending);
         assert!(full.commands.is_some());
+    }
+
+    #[test]
+    fn a_deferred_enter_cannot_cross_a_controller_restart_in_either_event_order() {
+        for flush_first in [false, true] {
+            let (mut pane, old) = reclaim_test_pane(true, 64);
+            let old_sender = pane.commands.clone().unwrap();
+            for _ in 0..64 {
+                old_sender
+                    .try_send(WindowCommand::Input(vec![b'a']))
+                    .unwrap();
+            }
+            let mut pending = VecDeque::new();
+            assert_eq!(
+                queue_terminal_input(Some(&old_sender), &mut pending, vec![b'\r']),
+                TerminalInputQueueOutcome::Pending
+            );
+            let (other, mut other_commands) = tokio::sync::mpsc::channel(1);
+            other.try_send(WindowCommand::Resynchronize).unwrap();
+            assert_eq!(
+                queue_terminal_input(Some(&other), &mut pending, vec![b'b']),
+                TerminalInputQueueOutcome::Pending
+            );
+            drop(old);
+            let (next, mut replacement) = tokio::sync::mpsc::channel(64);
+            if flush_first {
+                assert!(!try_flush_pending_terminal_input(&mut pending));
+                assert!(pane.retire_closed_commands(true));
+            }
+            for update in [
+                WindowUpdate::Control(false),
+                WindowUpdate::InputDropped,
+                WindowUpdate::ControlRestarted(next),
+                WindowUpdate::Control(false),
+            ] {
+                pane.apply_background_update(update, ResolvedTheme::default(), "visible-inactive")
+                    .unwrap();
+            }
+            assert!(!pane.control_lost);
+            assert_eq!(
+                other_commands.try_recv().unwrap(),
+                WindowCommand::Resynchronize
+            );
+            assert!(try_flush_pending_terminal_input(&mut pending));
+            assert_eq!(
+                other_commands.try_recv().unwrap(),
+                WindowCommand::Input(vec![b'b'])
+            );
+            assert_eq!(
+                queue_terminal_input(pane.commands.as_ref(), &mut pending, vec![b'x']),
+                TerminalInputQueueOutcome::Queued
+            );
+            assert_eq!(
+                replacement.try_recv().unwrap(),
+                WindowCommand::Resynchronize
+            );
+            assert_eq!(
+                replacement.try_recv().unwrap(),
+                WindowCommand::Input(vec![b'x'])
+            );
+            assert!(replacement.try_recv().is_err());
+        }
     }
 
     #[test]

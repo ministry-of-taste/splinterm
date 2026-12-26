@@ -1061,11 +1061,10 @@ pub(in crate::app) async fn run_controller(
     cancellation: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     drive_controller(
-        control,
+        ControllerStart::Initial(control, controller_id),
         &mut commands,
-        &mut None,
+        &mut ControllerState::default(),
         outputs,
-        controller_id,
         splint_id,
         incarnation,
         forced_control_transfer,
@@ -1075,41 +1074,27 @@ pub(in crate::app) async fn run_controller(
     .await
 }
 
-/// A pane's controller on one control connection, on a borrowed command
-/// queue, so the queue its frontend sends to outlives the controller when a
-/// reconnection replaces it: in a single-pane Window (Plan 0061 M3.12b), and
-/// in a pane's supervisor ([`run_pane_controller`]). `requested_resize`, the
-/// size the pane last asked for, is borrowed too, so a controller that
-/// replaces this one applies it at its first acquisition.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "one task serializes control ownership, search, resize, input, and cancellation"
-)]
-pub(in crate::app) async fn drive_controller(
+/// Only an initial connection may already hold a lease. A replacement
+/// becomes visible to the Window only after its subscription succeeds.
+pub(in crate::app) enum ControllerStart {
+    Initial(Connection, Option<u64>),
+    Reconnected(SubscribedControl),
+}
+
+pub(in crate::app) struct SubscribedControl {
+    control: Connection,
+    subscription_id: u64,
+    locally_owned: bool,
+}
+
+async fn subscribe_pane_control(
     mut control: Connection,
-    commands: &mut mpsc::Receiver<WindowCommand>,
-    requested_resize: &mut Option<PaneResize>,
-    outputs: ControllerOutputs,
-    controller_id: Option<u64>,
     splint_id: SplintId,
     incarnation: u64,
-    forced_control_transfer: ForcedControlTransfer,
-    resize_delay_ms: u64,
-    cancellation: tokio_util::sync::CancellationToken,
-) -> Result<()> {
-    let mut active_controller = controller_id;
-    let mut pending_resize: Option<PendingPaneResize> = None;
-    let mut resize_deadline = None;
-    let mut deferred_command = None;
-    let mut coalescing_barrier = None;
-    let mut paste_close_pending = false;
-    let mut reclaim_refusal_logged = false;
-    let mut osc52_answer = None;
-    let resize_delay = Duration::from_millis(resize_delay_ms);
+) -> Result<SubscribedControl> {
     let Response::ControlSubscribed {
-        subscription_id: control_subscription,
-        status: initial_status,
+        subscription_id,
+        status,
     } = control
         .request(Request::SubscribeControl {
             splint_id,
@@ -1119,11 +1104,75 @@ pub(in crate::app) async fn drive_controller(
     else {
         bail!("splinterd did not establish a control subscription");
     };
-    active_controller = active_controller.filter(|_| initial_status.locally_owned);
-    let _ = outputs
-        .updates
-        .send(WindowUpdate::Control(initial_status.locally_owned))
-        .await;
+    if status.splint_id != splint_id || status.incarnation != incarnation {
+        bail!("splinterd subscribed to a different Splint or process");
+    }
+    Ok(SubscribedControl {
+        control,
+        subscription_id,
+        locally_owned: status.locally_owned,
+    })
+}
+
+/// Survives connection loss only for this pane and process incarnation.
+/// No input bytes or controller lease survive a failed connection.
+#[derive(Default)]
+pub(in crate::app) struct ControllerState {
+    requested_resize: Option<PaneResize>,
+    paste_close_pending: bool,
+    input_interrupted: bool,
+}
+
+/// Drives one controller. The supervisor retains the pane's state and
+/// replaces the command queue when a new subscription is ready.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one task serializes control ownership, search, resize, input, and cancellation"
+)]
+pub(in crate::app) async fn drive_controller(
+    start: ControllerStart,
+    commands: &mut mpsc::Receiver<WindowCommand>,
+    state: &mut ControllerState,
+    outputs: ControllerOutputs,
+    splint_id: SplintId,
+    incarnation: u64,
+    forced_control_transfer: ForcedControlTransfer,
+    resize_delay_ms: u64,
+    cancellation: tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let (subscribed, controller_id) = match start {
+        ControllerStart::Initial(control, controller_id) => {
+            let subscription = subscribe_pane_control(control, splint_id, incarnation);
+            let subscribed = tokio::select! {
+                biased;
+                () = cancellation.cancelled() => return Ok(()),
+                result = tokio::time::timeout(PANE_STREAM_ATTEMPT_DEADLINE, subscription) => {
+                    result.map_err(|_| anyhow::anyhow!("control subscription timed out"))??
+                }
+            };
+            (subscribed, controller_id)
+        }
+        ControllerStart::Reconnected(subscribed) => (subscribed, None),
+    };
+    let SubscribedControl {
+        mut control,
+        subscription_id: control_subscription,
+        locally_owned,
+    } = subscribed;
+    let mut active_controller = controller_id.filter(|_| locally_owned);
+    let requested_resize = &mut state.requested_resize;
+    let mut pending_resize: Option<PendingPaneResize> = None;
+    let mut resize_deadline = None;
+    let mut deferred_command = None;
+    let mut coalescing_barrier = None;
+    let mut reclaim_refusal_logged = false;
+    let mut osc52_answer = None;
+    let resize_delay = Duration::from_millis(resize_delay_ms);
+    tokio::select! {
+        () = cancellation.cancelled() => return Ok(()),
+        _ = outputs.updates.send(WindowUpdate::Control(locally_owned)) => {}
+    }
     let result = async {
         loop {
             let (command, debounce_incoming_resize) = if let Some(command) = deferred_command.take()
@@ -1279,16 +1328,18 @@ pub(in crate::app) async fn drive_controller(
                         Ok(controller_id) => controller_id,
                         // Fenced before this pane heard the pause: dropped.
                         Err(error) if handoff_refused(&error) => continue,
-                        Err(error) => return Err(error),
+                        Err(error) => {
+                            state.input_interrupted = !focus_report;
+                            return Err(error);
+                        }
                     };
                     let Some(controller_id) = controller_id else {
                         continue;
                     };
                     // Plan 0074: the closing marker of a bracketed paste cut
                     // short earlier goes ahead of the next input.
-                    let close_prepended = paste_close_pending && !focus_report;
+                    let close_prepended = state.paste_close_pending && !focus_report;
                     let bytes = if close_prepended {
-                        paste_close_pending = false;
                         [PASTE_END, bytes.as_slice()].concat()
                     } else {
                         bytes
@@ -1297,8 +1348,7 @@ pub(in crate::app) async fn drive_controller(
                     let lengths = bytes.chunks(maximum_input_bytes.max(1)).map(<[u8]>::len);
                     let mut sent = 0;
                     let mut cut = false;
-                    let mut fenced = false;
-                    let mut lost = false;
+                    let mut interrupted = None;
                     for (request, length) in input_requests(
                         controller_id,
                         splint_id,
@@ -1317,7 +1367,8 @@ pub(in crate::app) async fn drive_controller(
                                 sent += length;
                             }
                             Ok(_) => {
-                                bail!("splinterd did not acknowledge a window input command");
+                                interrupted = Some((anyhow::anyhow!("splinterd did not acknowledge a window input command"), length));
+                                break;
                             }
                             Err(error) if recoverable_input_error(&error) => {
                                 eprintln!(
@@ -1328,15 +1379,13 @@ pub(in crate::app) async fn drive_controller(
                             }
                             // Fenced before this pane heard the pause: the
                             // rest of the batch is dropped, not queued.
-                            Err(error) if handoff_refused(&error) => {
-                                fenced = true;
-                                break;
-                            }
+                            Err(error) if handoff_refused(&error) => break,
                             // Plan 0072 M2b: another Window took the lease, so
                             // the rest is dropped, as a viewer's input is.
                             Err(error) => {
                                 let Some(reclaimed) = lost_lease(&error) else {
-                                    return Err(error);
+                                    interrupted = Some((error, length));
+                                    break;
                                 };
                                 forget_lost_lease(
                                     &mut active_controller,
@@ -1344,34 +1393,39 @@ pub(in crate::app) async fn drive_controller(
                                     reclaimed,
                                 )
                                 .await;
-                                lost = true;
                                 break;
                             }
                         }
                     }
-                    // A closing marker put ahead of this input that did not
-                    // get through is still owed.
-                    let close_owed = close_prepended && sent < PASTE_END.len();
-                    if cut {
-                        // The Window says so, unless only a generated focus
-                        // report was refused; a full update queue loses only
-                        // the notice.
+                    if let Some((error, length)) = interrupted {
                         if !focus_report {
-                            let _ = outputs.updates.try_send(WindowUpdate::InputDropped);
+                            state.input_interrupted = true;
+                            // A transport failure can lose the reply after delivery.
+                            // Repair only when the paste is open both before and
+                            // after the unconfirmed chunk. Never replay its body
+                            // or duplicate a closing marker it may have delivered.
+                            let open_at = |end| {
+                                (close_prepended && end < PASTE_END.len())
+                                    || bracketed_paste_left_open(&bytes[..end])
+                            };
+                            state.paste_close_pending = open_at(sent)
+                                && (protocol_error(&error).is_some() || open_at(sent + length));
                         }
-                        if bracketed_paste_left_open(&bytes[..sent]) {
-                            paste_close_pending =
-                                !close_cut_paste(&mut control, controller_id, splint_id, incarnation)
-                                    .await?;
-                        } else if close_owed {
-                            paste_close_pending = true;
-                        }
-                    } else if fenced || lost {
-                        // Input stays paused through the handoff, or the pane
-                        // views; the marker goes ahead of the first input
-                        // after it.
-                        paste_close_pending =
-                            close_owed || bracketed_paste_left_open(&bytes[..sent]);
+                        return Err(error);
+                    }
+                    if focus_report {
+                        continue;
+                    }
+                    // A refusal leaves the acknowledged prefix intact. A
+                    // fenced or lost lease must wait for the next input.
+                    state.paste_close_pending = close_prepended && sent < PASTE_END.len();
+                    if cut {
+                        let _ = outputs.updates.try_send(WindowUpdate::InputDropped);
+                    }
+                    if sent < bytes.len() && bracketed_paste_left_open(&bytes[..sent]) {
+                        state.paste_close_pending = !cut
+                            || !close_cut_paste(&mut control, controller_id, splint_id, incarnation)
+                                .await?;
                     }
                     continue;
                 }
@@ -1689,7 +1743,11 @@ pub(in crate::app) async fn drive_controller(
     if let Some(pending) = pending_resize {
         *requested_resize = Some(pending.size);
     }
-    if let Some(controller_id) = active_controller {
+    // Commands already taken out of the queue are also lost on failure.
+    if result.is_err() {
+        state.input_interrupted |= matches!(coalescing_barrier, Some(WindowCommand::Input(_)))
+            || matches!(deferred_command, Some(WindowCommand::Input(_)));
+    } else if let Some(controller_id) = active_controller {
         let _ = control.release_control(controller_id).await;
     }
     // A pane closed or cancelled withdraws its handoff report when `outputs`
@@ -2198,8 +2256,7 @@ fn pane_controller_failure_codes(
 const PANE_STREAM_RETRY_INITIAL: Duration = Duration::from_millis(250);
 /// Plan 0073: the longest pause between a pane's display reconnections.
 const PANE_STREAM_RETRY_MAX: Duration = Duration::from_secs(5);
-/// Plan 0073: bounds one display reconnection, as when a remote link stalls
-/// mid-handshake.
+/// Bounds one display or control attempt, including the subscription.
 const PANE_STREAM_ATTEMPT_DEADLINE: Duration = Duration::from_secs(15);
 /// Plan 0073: how long a pane's display may stay lost before the pane says so.
 const PANE_STREAM_NOTICE_DELAY: Duration = Duration::from_secs(2);
@@ -2902,7 +2959,7 @@ impl PaneControl {
 
 /// What one attempt to give a pane a new control connection found.
 enum ControlReconnect {
-    Connected(Box<Connection>),
+    Connected(Box<SubscribedControl>),
     /// Retrying cannot help, for the reason given: the Splint is gone or
     /// runs another process, splinterd restarted, or it refuses this client.
     Stop(&'static str),
@@ -2946,7 +3003,8 @@ async fn reconnect_pane_control(
     if runtime.live_incarnation != Some(incarnation) {
         return Ok(ControlReconnect::Stop("the pane's process ended"));
     }
-    Ok(ControlReconnect::Connected(Box::new(control)))
+    let subscribed = subscribe_pane_control(control, splint_id, incarnation).await?;
+    Ok(ControlReconnect::Connected(Box::new(subscribed)))
 }
 
 /// A pane's command queue while it has no controller. Every command is
@@ -3024,28 +3082,35 @@ impl ControlOutage<'_> {
 
     /// Tells the Window, after what it is owed, that the pane has a new
     /// controller; `false` when the pane closes or its Window goes first.
-    /// The last commands queued are dropped just before, so whatever the
-    /// Window sends once it has heard is served by the new controller.
+    /// Retire the old queue before publishing the replacement. Even a
+    /// frontend flush racing this notice can only reach the old queue.
     async fn restart(&mut self) -> bool {
         let updates = self.updates;
-        loop {
-            let Some(Ok(permit)) = self.meanwhile(updates.reserve()).await else {
-                return false;
+        let Some(Ok(mut permit)) = self.meanwhile(updates.reserve()).await else {
+            return false;
+        };
+        self.commands.close();
+        self.drop_queued();
+        while self.owes() {
+            self.send_owed(permit);
+            permit = tokio::select! {
+                () = self.cancellation.cancelled() => return false,
+                next = updates.reserve() => match next {
+                    Ok(next) => next,
+                    Err(_) => return false,
+                }
             };
-            self.drop_queued();
-            if self.owes() {
-                self.send_owed(permit);
-                continue;
-            }
-            permit.send(WindowUpdate::ControlRestarted);
-            return true;
         }
+        let (sender, receiver) = mpsc::channel(self.commands.max_capacity());
+        *self.commands = receiver;
+        permit.send(WindowUpdate::ControlRestarted(sender));
+        true
     }
 }
 
 /// How a pane's controller outage ended.
 enum ControlOutcome {
-    Reconnected(Box<Connection>),
+    Reconnected(Box<SubscribedControl>),
     /// The pane closed, or its Window or command queue went.
     Closed,
     /// The controller cannot come back.
@@ -3069,7 +3134,7 @@ enum ControlOutcome {
 async fn wait_out_control_outage<C, F>(
     pane: &PaneControl,
     commands: &mut mpsc::Receiver<WindowCommand>,
-    requested_resize: &mut Option<PaneResize>,
+    state: &mut ControllerState,
     retry: &mut StreamRetry,
     connect: &mut C,
 ) -> ControlOutcome
@@ -3078,14 +3143,15 @@ where
     F: Future<Output = Result<Connection>>,
 {
     let splint_id = pane.splint_id;
+    let interrupted = std::mem::take(&mut state.input_interrupted);
     let mut outage = ControlOutage {
         commands,
         updates: &pane.updates,
         cancellation: &pane.cancellation,
-        requested_resize,
+        requested_resize: &mut state.requested_resize,
         control_lost_owed: true,
-        input_dropped: false,
-        input_dropped_owed: false,
+        input_dropped: interrupted,
+        input_dropped_owed: interrupted,
     };
     let lost_at = tokio::time::Instant::now();
     retry.lost(lost_at);
@@ -3145,8 +3211,8 @@ where
     }
 }
 
-/// A pane's controller supervisor. It owns the pane's command queue for the
-/// pane's lifetime and serves it with [`drive_controller`]. When a
+/// A pane's controller supervisor. It serves each controller's command
+/// queue with [`drive_controller`]. When a
 /// controller fails, as when its control connection drops or the daemon
 /// refuses a request, the failure is reported and the pane gets a new
 /// controller on a new connection from `connect` (see
@@ -3161,9 +3227,9 @@ where
 /// failure when the controller cannot come back; the queue's receiver then
 /// drops, so the Window stops sending to the pane.
 pub(in crate::app) async fn run_pane_controller<C, F>(
-    mut control: Connection,
+    control: Connection,
     mut commands: mpsc::Receiver<WindowCommand>,
-    mut controller_id: Option<u64>,
+    controller_id: Option<u64>,
     pane: PaneControl,
     mut connect: C,
 ) -> Result<()>
@@ -3172,14 +3238,14 @@ where
     F: Future<Output = Result<Connection>>,
 {
     let mut retry = StreamRetry::default();
-    let mut requested_resize = None;
+    let mut state = ControllerState::default();
+    let mut start = ControllerStart::Initial(control, controller_id);
     loop {
         let Err(error) = drive_controller(
-            control,
+            start,
             &mut commands,
-            &mut requested_resize,
+            &mut state,
             pane.outputs(),
-            controller_id,
             pane.splint_id,
             pane.incarnation,
             pane.forced_control_transfer,
@@ -3198,18 +3264,11 @@ where
         if closing {
             return Err(error);
         }
-        match wait_out_control_outage(
-            &pane,
-            &mut commands,
-            &mut requested_resize,
-            &mut retry,
-            &mut connect,
-        )
-        .await
+        match wait_out_control_outage(&pane, &mut commands, &mut state, &mut retry, &mut connect)
+            .await
         {
             ControlOutcome::Reconnected(next) => {
-                control = *next;
-                controller_id = None;
+                start = ControllerStart::Reconnected(*next);
             }
             ControlOutcome::Closed => return Ok(()),
             ControlOutcome::Stopped => return Err(error),
