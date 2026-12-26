@@ -601,9 +601,9 @@ explicit collision-safe workflow. See [Presets](presets.md) for exact behavior.
 - If a pane loses its control connection, Splinterm discards queued input
   for that pane, including Enter. Check the line before continuing. When the
   same process reconnects with a bracketed paste known to be open, Splinterm
-  sends the closing marker before your next input. If the connection failed
-  while sending the opening or closing marker, delivery is uncertain and
-  Splinterm avoids repeating it. It never replays the paste.
+  sends the closing marker before your next input. If the daemon could not
+  confirm delivery of the opening or closing marker, Splinterm avoids
+  repeating it. It never replays the paste.
 - A middle click pastes the primary selection. Set
   `[clipboard] middle-click-paste=no` to make it an ordinary button, reported
   to programs that track the mouse.

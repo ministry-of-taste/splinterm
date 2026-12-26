@@ -3034,13 +3034,7 @@ async fn a_reclaim_answered_with_anything_but_a_grant_or_a_refusal_is_fatal() {
     assert!(result.is_err());
 }
 
-/// Reads the client's next request, checks it, and answers `result`.
-async fn expect_request(
-    reader: &mut (impl AsyncRead + Unpin),
-    writer: &mut (impl AsyncWrite + Unpin),
-    expected: Request,
-    result: Response,
-) {
+async fn take_request(reader: &mut (impl AsyncRead + Unpin), expected: Request) -> u64 {
     let ClientFrame::Request {
         request_id,
         request,
@@ -3050,6 +3044,17 @@ async fn expect_request(
         panic!("expected a request");
     };
     assert_eq!(request, expected);
+    request_id
+}
+
+/// Reads the client's next request, checks it, and answers `result`.
+async fn expect_request(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    expected: Request,
+    result: Response,
+) {
+    let request_id = take_request(reader, expected).await;
     send_frame(writer, ServerFrame::Response { request_id, result }).await;
 }
 
@@ -3354,13 +3359,6 @@ async fn close_pane(pane: SupervisedPane) {
         .unwrap();
 }
 
-async fn unanswered_request(reader: &mut DuplexReader, expected: Request) {
-    let ClientFrame::Request { request, .. } = read_client(reader).await else {
-        panic!("expected a request");
-    };
-    assert_eq!(request, expected);
-}
-
 #[tokio::test(start_paused = true)]
 async fn a_silent_control_subscription_is_cancellable_on_first_connection_and_reconnect() {
     for reconnect in [false, true] {
@@ -3388,7 +3386,7 @@ async fn a_silent_control_subscription_is_cancellable_on_first_connection_and_re
             )
             .await;
         }
-        unanswered_request(&mut reader, subscribe_control(id)).await;
+        take_request(&mut reader, subscribe_control(id)).await;
         assert_eq!(restarts(&window_updates(&mut pane.window)), 0);
         close_pane(pane).await;
     }
@@ -3426,7 +3424,7 @@ async fn a_silent_subscription_shares_the_attempt_deadline_and_never_announces_r
         live_splint(id, Some(7)),
     )
     .await;
-    unanswered_request(&mut reader, subscribe_control(id)).await;
+    take_request(&mut reader, subscribe_control(id)).await;
     pane.commands
         .try_send(WindowCommand::Input(vec![b'\r']))
         .unwrap();
@@ -3451,32 +3449,55 @@ async fn a_silent_subscription_shares_the_attempt_deadline_and_never_announces_r
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_controller_subscribed_to_the_wrong_process_is_never_published() {
+async fn an_inconsistent_control_subscription_is_never_published() {
     let id = SplintId::new();
-    let (wrong, server) = scripted_control(vec![
-        (inspect_splint(id), Ok(live_splint(id, Some(7)))),
-        (
-            subscribe_control(id),
-            Ok(control_subscribed(SplintId::new(), false)),
-        ),
-    ])
-    .await;
-    let mut pane = supervise(
-        id,
-        failed_control().await,
-        None,
-        daemon_at(1),
-        &HandoffStatusHub::default(),
-        scripted_connections(vec![Ok(wrong)], &AttemptTimes::default()),
-    );
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(restarts(&window_updates(&mut pane.window)), 0);
-    close_pane(pane).await;
-    assert_eq!(server.await.unwrap(), 2);
+    let Response::ControlSubscribed { status, .. } = control_subscribed(id, false) else {
+        unreachable!();
+    };
+    for invalid in [
+        control_subscribed(SplintId::new(), false),
+        Response::ControlSubscribed {
+            subscription_id: 9,
+            status: ControlStatus {
+                incarnation: 8,
+                ..status
+            },
+        },
+        Response::ControlSubscribed {
+            subscription_id: 0,
+            status,
+        },
+        Response::ControlSubscribed {
+            subscription_id: 9,
+            status: ControlStatus {
+                locally_owned: true,
+                ..status
+            },
+        },
+        // A new connection has never acquired a controller.
+        control_subscribed(id, true),
+    ] {
+        let (wrong, server) = scripted_control(vec![
+            (inspect_splint(id), Ok(live_splint(id, Some(7)))),
+            (subscribe_control(id), Ok(invalid)),
+        ])
+        .await;
+        let mut pane = supervise(
+            id,
+            failed_control().await,
+            None,
+            daemon_at(1),
+            &HandoffStatusHub::default(),
+            scripted_connections(vec![Ok(wrong)], &AttemptTimes::default()),
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(restarts(&window_updates(&mut pane.window)), 0);
+        close_pane(pane).await;
+        assert_eq!(server.await.unwrap(), 2);
+    }
 }
 
-/// Acknowledge the complete prefix, then drop the socket with the chosen
-/// chunk in flight. Its delivery is unknown to the controller.
+/// Acknowledge the complete prefix, then lose a reply or fail to build it.
 async fn interrupt_paste(
     pane: &SupervisedPane,
     id: SplintId,
@@ -3484,6 +3505,7 @@ async fn interrupt_paste(
     mut writer: DuplexWriter,
     limit: usize,
     failed_chunk: usize,
+    failure: Option<ErrorCode>,
 ) {
     let bytes = [PASTE_START, &vec![b'a'; 33_000], PASTE_END].concat();
     pane.commands
@@ -3495,11 +3517,21 @@ async fn interrupt_paste(
         let request = controlled_input(id, chunk, false);
         expect_request(&mut reader, &mut writer, request, input_acknowledged(id)).await;
     }
-    unanswered_request(
+    let request_id = take_request(
         &mut reader,
         controlled_input(id, chunks.next().unwrap(), false),
     )
     .await;
+    if let Some(code) = failure {
+        send_frame(
+            &mut writer,
+            ServerFrame::Error {
+                request_id: Some(request_id),
+                error: ProtocolError::new(code, "could not construct input acknowledgement"),
+            },
+        )
+        .await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3507,7 +3539,13 @@ async fn an_interrupted_paste_only_repairs_a_definitely_open_paste_before_human_
     const LIMIT: usize = 16_384;
     // Lose the opening, middle or final reply, respectively. The first and
     // last leave the paste state ambiguous, so no extra marker is safe.
-    for failed_chunk in 0..3 {
+    let cases = [
+        (0, None),
+        (1, None),
+        (2, None),
+        (2, Some(ErrorCode::Internal)),
+    ];
+    for (failed_chunk, failure) in cases {
         let id = SplintId::new();
         let (first, mut reader, mut writer) = daemon_end_with_limits(
             65536,
@@ -3560,7 +3598,7 @@ async fn an_interrupted_paste_only_repairs_a_definitely_open_paste_before_human_
             next_update(&mut pane.window).await,
             WindowUpdate::Control(true)
         ));
-        interrupt_paste(&pane, id, reader, writer, LIMIT, failed_chunk).await;
+        interrupt_paste(&pane, id, reader, writer, LIMIT, failed_chunk, failure).await;
         assert!(matches!(
             next_update(&mut pane.window).await,
             WindowUpdate::Control(false)

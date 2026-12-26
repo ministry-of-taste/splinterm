@@ -1107,6 +1107,9 @@ async fn subscribe_pane_control(
     if status.splint_id != splint_id || status.incarnation != incarnation {
         bail!("splinterd subscribed to a different Splint or process");
     }
+    if subscription_id == 0 || status.validate().is_err() {
+        bail!("splinterd returned an invalid control subscription");
+    }
     Ok(SubscribedControl {
         control,
         subscription_id,
@@ -1400,16 +1403,15 @@ pub(in crate::app) async fn drive_controller(
                     if let Some((error, length)) = interrupted {
                         if !focus_report {
                             state.input_interrupted = true;
-                            // A transport failure can lose the reply after delivery.
-                            // Repair only when the paste is open both before and
-                            // after the unconfirmed chunk. Never replay its body
-                            // or duplicate a closing marker it may have delivered.
+                            // Even an internal error can come after delivery,
+                            // while the daemon builds the acknowledgement.
+                            // Repair only if the paste is open both before and
+                            // after the unconfirmed chunk.
                             let open_at = |end| {
                                 (close_prepended && end < PASTE_END.len())
                                     || bracketed_paste_left_open(&bytes[..end])
                             };
-                            state.paste_close_pending = open_at(sent)
-                                && (protocol_error(&error).is_some() || open_at(sent + length));
+                            state.paste_close_pending = open_at(sent) && open_at(sent + length);
                         }
                         return Err(error);
                     }
@@ -3004,6 +3006,9 @@ async fn reconnect_pane_control(
         return Ok(ControlReconnect::Stop("the pane's process ended"));
     }
     let subscribed = subscribe_pane_control(control, splint_id, incarnation).await?;
+    if subscribed.locally_owned {
+        bail!("splinterd reported control on a new connection without a lease");
+    }
     Ok(ControlReconnect::Connected(Box::new(subscribed)))
 }
 
