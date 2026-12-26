@@ -28,6 +28,12 @@ fn output(command: &mut Command) -> Output {
 }
 
 fn install_fake_ssh(directory: &std::path::Path) {
+    // Only the stand-in and its interpreter belong on the test's PATH.
+    let python = env::split_paths(&env::var_os("PATH").unwrap())
+        .map(|dir| dir.join("python3"))
+        .find(|path| path.is_file())
+        .expect("python3 on PATH");
+    symlink(python, directory.join("python3")).unwrap();
     let path = directory.join("ssh");
     fs::write(&path, include_str!("fixtures/fake_ssh.py")).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();

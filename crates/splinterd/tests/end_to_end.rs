@@ -1533,7 +1533,7 @@ async fn mcp_controller_registry_owns_handled_and_atomic_actions() {
                 name: "mcp-controller".to_owned(),
                 launch: LaunchParameters {
                     cwd: daemon.runtime.clone(),
-                    command: vec!["/bin/cat".to_owned()],
+                    command: vec!["cat".to_owned()],
                     shell: None,
                     login_shell: false,
                     scrollback_lines: 100,
@@ -2869,7 +2869,7 @@ async fn sigterm_shutdown_ends_a_restored_splint_whose_job_outlives_its_shell() 
         let launch = LaunchParameters {
             cwd: home.clone(),
             command: Vec::new(),
-            shell: Some("/bin/bash".into()),
+            shell: Some("bash".into()),
             login_shell: false,
             scrollback_lines: 100,
         };
@@ -5331,7 +5331,7 @@ fn phase8_completion_markers_are_output_only_and_preserve_workload() {
         let output = Command::new("/bin/sh")
             .args(["-c", command])
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", std::env::var_os("PATH").expect("PATH for sleep"))
             .output()
             .expect("run the exact pressure fixture");
         assert!(output.status.success());

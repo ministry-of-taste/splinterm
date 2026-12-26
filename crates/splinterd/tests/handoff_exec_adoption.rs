@@ -475,14 +475,14 @@ const SALT: [u8; BUILD_SALT_BYTES] = *b"m3.10b-exec-salt";
 /// interpreter, not as the snapshot), and a process executing the
 /// pre-upgrade inode is the stale client, with the very same bytes.
 fn forward_client() -> Vec<u8> {
-    let python = env::var_os("PATH")
-        .and_then(|path| {
-            env::split_paths(&path)
-                .map(|directory| directory.join("python3"))
-                .find(|candidate| candidate.is_file())
-        })
-        .expect("python3 is on PATH");
-    fs::read(python).unwrap()
+    // A PATH entry can be a wrapper (e.g. in a Nix shell). Copy the
+    // interpreter that will actually hold the trusted connection.
+    let output = Command::new("python3")
+        .args(["-c", "import os; print(os.readlink('/proc/self/exe'))"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    fs::read(String::from_utf8(output.stdout).unwrap().trim()).unwrap()
 }
 /// Each carried Splint first fills its screen and scrollback with the
 /// terminal-body sentinel (Plan 0037 M5), so every capture seals it into a
@@ -3819,7 +3819,7 @@ fn replaced_client_keeps_its_connection_case() {
         ClientRole::TrustedUi,
         &[dry_run.clone(), dry_run.clone()],
         1,
-        Some(&[dry_run.clone()]),
+        Some(std::slice::from_ref(&dry_run)),
         |before| {
             assert!(
                 matches!(before, [Some(ServerFrame::Hello { .. }), answer] if reported(answer)),
