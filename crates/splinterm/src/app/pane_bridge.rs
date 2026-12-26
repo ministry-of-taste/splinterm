@@ -2683,10 +2683,11 @@ impl PaneSubscription {
                             })
                         }
                     };
-                    if !hub.input_paused() && !matches!(attempt, Ok(StreamReconnect::Handoff)) {
-                        if let Some(error) = loss.take() {
-                            report_pane_stream_loss(splint_id, error);
-                        }
+                    if !hub.input_paused()
+                        && !matches!(attempt, Ok(StreamReconnect::Handoff))
+                        && let Some(error) = loss.take()
+                    {
+                        report_pane_stream_loss(splint_id, error);
                     }
                     match attempt {
                         Ok(StreamReconnect::Attached(stream)) => {
