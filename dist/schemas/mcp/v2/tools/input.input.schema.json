@@ -10,6 +10,18 @@
         "splint_id",
         "incarnation"
       ],
+      "anyOf": [
+        {
+          "required": [
+            "text"
+          ]
+        },
+        {
+          "required": [
+            "keys"
+          ]
+        }
+      ],
       "properties": {
         "splint_id": {
           "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/uuid"

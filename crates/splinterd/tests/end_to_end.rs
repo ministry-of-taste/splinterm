@@ -4717,6 +4717,49 @@ async fn bounded_scrollback_search_pages_and_cursors_outlive_new_output() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_client_that_cannot_receive_replies_releases_control_while_its_socket_is_open() {
+    time::timeout(TEST_TIMEOUT, async {
+        let daemon = Daemon::start().await;
+        let mut owner = daemon.connect().await;
+        let Response::LairCreated { lair, incarnation, .. } = owner
+            .request(Request::CreateLair {
+                expected_topology_revision: TopologyRevision::default(),
+                name: "half-closed".into(),
+                launch: plain_shell_launch(Path::new("/bin/sh")),
+                generated_name: false,
+            })
+            .await
+        else {
+            panic!("expected a live Lair");
+        };
+        let splint_id = lair.dojos[0].default_focus;
+        let original = owner.acquire_control(splint_id, incarnation).await;
+        let mut other = daemon.connect().await;
+        let subscription = other.subscribe_control(splint_id, incarnation).await;
+
+        // Only the response to this ping fails. No EOF or further request
+        // will wake a daemon still waiting for the next client frame.
+        rustix::net::shutdown(&owner.stream, rustix::net::Shutdown::Read).unwrap();
+        write_frame(&mut owner.stream, &ClientFrame::Request {
+            request_id: owner.request_id,
+            diagnostic_correlation: None,
+            request: Request::Ping,
+        }).await;
+        assert!(matches!(
+            other.next_event(subscription).await.1,
+            SubscriptionEvent::ControlStatusChanged { status }
+                if status.splint_id == splint_id && status.incarnation == incarnation && !status.controlled
+        ));
+        assert_ne!(other.acquire_control(splint_id, incarnation).await, original);
+        other.release_control().await;
+        drop(owner);
+        daemon.shutdown();
+    })
+    .await
+    .expect("the failed writer must release control without a peer EOF");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[allow(
     clippy::too_many_lines,
     reason = "one connection-level scenario proves denial, acceptance, stale ownership, input, and disconnect"

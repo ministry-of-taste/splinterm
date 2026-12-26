@@ -1,20 +1,20 @@
 use serde::Serialize;
 
-/// Closed, sanitized MCP v1 tool failure envelope.
+/// Closed, sanitized MCP v2 tool failure envelope.
 #[derive(Debug, Serialize)]
 pub(crate) struct ToolFailure<'a> {
     schema: &'static str,
     tool: &'a str,
     ok: bool,
-    error: ToolError,
+    error: ToolError<'a>,
     truncated: bool,
     content_trust: &'static str,
 }
 
 #[derive(Debug, Serialize)]
-struct ToolError {
+struct ToolError<'a> {
     code: &'static str,
-    message: &'static str,
+    message: &'a str,
     retryable: bool,
 }
 
@@ -46,7 +46,7 @@ impl<'a> ToolFailure<'a> {
     pub(crate) fn execution(
         tool: &'a str,
         code: &'static str,
-        message: &'static str,
+        message: &'a str,
         retryable: bool,
     ) -> Self {
         let mut failure = Self::new(tool, code, message);
@@ -54,7 +54,7 @@ impl<'a> ToolFailure<'a> {
         failure
     }
 
-    fn new(tool: &'a str, code: &'static str, message: &'static str) -> Self {
+    fn new(tool: &'a str, code: &'static str, message: &'a str) -> Self {
         Self {
             schema: "splinterm.mcp.v2",
             tool,

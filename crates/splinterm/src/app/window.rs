@@ -33,13 +33,14 @@ use tokio::sync::{mpsc, watch};
 use super::{
     font_watch::{FontUpdateSink, watch_font},
     pane_bridge::{
-        Attachment, ControllerOutputs, EventAction, UNTRUSTED_AFTER_UPGRADE, WINDOW_COMMAND_QUEUE,
-        WINDOW_UPDATE_QUEUE, attach, classify_subscription_event, drive_controller,
-        handoff_refused, layout_splint_ids, lease_snapshot_images, lease_update_images,
-        load_authority_status, optional_pane_controller, pane_access_scopes,
-        pane_claims_initial_control, prepare_live_pane, refused_as_untrusted,
-        resolve_image_contents, resolve_update_images, resynchronize, terminal_grid_limits,
-        unless_splint_gone, update_advances_from, validate_attached_snapshot,
+        Attachment, ControllerOutputs, ControllerStart, ControllerState, EventAction,
+        UNTRUSTED_AFTER_UPGRADE, WINDOW_COMMAND_QUEUE, WINDOW_UPDATE_QUEUE, attach,
+        classify_subscription_event, drive_controller, handoff_refused, layout_splint_ids,
+        lease_snapshot_images, lease_update_images, load_authority_status,
+        optional_pane_controller, pane_access_scopes, pane_claims_initial_control,
+        prepare_live_pane, refused_as_untrusted, resolve_image_contents, resolve_update_images,
+        resynchronize, terminal_grid_limits, unless_splint_gone, update_advances_from,
+        validate_attached_snapshot,
     },
     remote_consent::spawn_remote_consent_responder,
     theme_watch::{ThemeOverrides, ThemeUpdateSink, load_startup_theme_for_watch, watch_theme},
@@ -184,11 +185,10 @@ fn spawn_single_pane_controller(
     let task = tokio::spawn(async move {
         let mut commands = commands;
         let result = drive_controller(
-            control,
+            ControllerStart::Initial(control, controller_id),
             &mut commands,
-            &mut None,
+            &mut ControllerState::default(),
             outputs,
-            controller_id,
             splint_id,
             incarnation,
             forced_control_transfer,

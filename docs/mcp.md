@@ -331,10 +331,14 @@ cursors expire with the adapter process and are not portable.
 
 ### Sending terminal input
 
-`splinterm.input` sends `text` as UTF-8 bytes unchanged, then any `keys` in
-order. It does not trim whitespace, remove control characters, translate LF to
-CR, or wrap text in bracketed-paste markers. Input requires the same scoped
-grant and exclusive controller authority either way.
+`splinterm.input` sends `text` as UTF-8 bytes unchanged. It preserves whitespace,
+control characters and line endings and adds no bracketed-paste markers.
+Input requires a scoped grant and exclusive controller authority.
+
+**Check `tools/list` before using named keys.** The example below requires an
+adapter whose `splinterm.input` schema advertises `keys`. The v0.2.0 adapter
+accepts only `text` as input. On builds with named keys, the adapter sends
+them in order after any text.
 
 Press Enter with `keys: ["enter"]`. Agent hosts cannot reliably put a carriage
 return (CR, U+000D) in a tool argument: a model's line break arrives as LF, and
@@ -365,11 +369,16 @@ The keys send the same bytes as the graphical client for the same key press:
 | `backspace` | DEL (`7f`) |
 | `ctrl-a` … `ctrl-z` | `01` … `1a` (`ctrl-c` is `03`) |
 
-A call needs `text`, `keys`, or both. `text` must not be empty, `keys` holds 1
-to 64 names, and text plus keys together are capped at 64 KiB. Arrow and other
-cursor keys are not offered yet, because their bytes depend on the
-terminal's cursor-key mode. A `\r` inside `text` stays a backslash followed by
-`r`; only a JSON-escaped CR that survives the host reaches the terminal as CR.
+Supply non-empty `text`, 1 to 64 `keys`, or both. Each call must fit one daemon
+request. Count the UTF-8 bytes plus the encoded key bytes. The adapter caps
+the total at 64 KiB and the daemon can advertise a smaller limit, currently
+16,384 bytes. For example, 16,383 ASCII bytes plus Enter fit exactly. An
+oversized call returns `invalid_argument` before any input is sent. Shorten
+the input and reuse the same controller handle.
+
+Arrow and other cursor keys depend on the terminal's cursor-key mode and are
+unavailable. A literal `\r` stays a backslash followed by `r`. Only a JSON-escaped
+CR that survives the host reaches the terminal as CR.
 
 `accepted_bytes` counts the bytes written, text and keys together. It does not
 mean the foreground program interpreted them as a key or accepted the command:

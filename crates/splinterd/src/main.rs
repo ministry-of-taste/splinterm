@@ -4814,6 +4814,10 @@ async fn serve_authenticated(
     loop {
         let frame = tokio::select! {
             biased;
+            // A peer can stop reading while keeping its sending half open.
+            // Once replies are impossible, retire its subscriptions and
+            // leases even if the next request never arrives.
+            _ = writer_closed.changed() => break,
             reload = policy_reloads.recv(), if policy_reload_disconnects(role) => {
                 if !matches!(reload, Err(broadcast::error::RecvError::Closed)) {
                     send_control(
@@ -5055,10 +5059,7 @@ async fn serve_authenticated(
                                 .await?;
                                 break None;
                             }
-                            changed = writer_closed.changed() => {
-                                let _ = changed;
-                                break None;
-                            }
+                            _ = writer_closed.changed() => break None,
                         }
                     }
                 } else {
@@ -17023,12 +17024,24 @@ async fn write_control_item(
 /// [`WRITE_TIMEOUT`], then reports through `written` whether all of them
 /// were written. The caller holds whatever memory the frame needs.
 ///
-/// Returns whether the writer goes on: a frame that cannot be encoded, or a
-/// write that times out, ends it.
+/// A failed write may leave a partial frame on the socket. End the writer
+/// on the first failure and report that same result to any waiter.
 async fn write_admitted_frame(
     writer: &mut OwnedWriteHalf,
     frame: &ServerFrame,
     written: Option<tokio::sync::oneshot::Sender<bool>>,
+    connection_id: u64,
+) -> bool {
+    let complete = write_frame_transaction(writer, frame, connection_id).await;
+    if let Some(written) = written {
+        let _ = written.send(complete);
+    }
+    complete
+}
+
+async fn write_frame_transaction(
+    writer: &mut OwnedWriteHalf,
+    frame: &ServerFrame,
     connection_id: u64,
 ) -> bool {
     let identity = frame_trace_identity(frame);
@@ -17063,7 +17076,6 @@ async fn write_admitted_frame(
         );
     }
     let write_started = perf_trace_enabled().then(Instant::now);
-    let mut complete = true;
     for encoded in &encoded_frames {
         let Ok(result) = time::timeout(WRITE_TIMEOUT, writer.write_all(encoded)).await else {
             warn!(
@@ -17074,10 +17086,15 @@ async fn write_admitted_frame(
             );
             return false;
         };
-        complete &= result.is_ok();
-    }
-    if let Some(written) = written {
-        let _ = written.send(complete);
+        if let Err(error) = result {
+            warn!(
+                connection_id,
+                subscription_id = identity.map(|(subscription_id, ..)| subscription_id),
+                kind = ?error.kind(),
+                "closing a connection: frame write failed"
+            );
+            return false;
+        }
     }
     if let (Some(started), Some((subscription_id, sequence, base_revision, revision))) =
         (write_started, identity)
@@ -29537,6 +29554,26 @@ mod tests {
         assert_eq!(exec.windows.windows.len(), 1);
         exec.cancel(HandoffCancelReason::Failed).await;
         assert!(continuation_closed(descriptors.continuation()));
+    }
+
+    #[tokio::test]
+    async fn a_failed_frame_write_stops_the_writer_and_reports_failure() {
+        let (client, server) = UnixStream::pair().unwrap();
+        rustix::net::shutdown(&client, rustix::net::Shutdown::Read).unwrap();
+        let (_reader, mut writer) = server.into_split();
+        let (written, completed) = tokio::sync::oneshot::channel();
+        let keep_writing = write_admitted_frame(
+            &mut writer,
+            &ServerFrame::Response {
+                request_id: 15,
+                result: Response::Acknowledged,
+            },
+            Some(written),
+            95,
+        )
+        .await;
+        assert!(!completed.await.unwrap());
+        assert!(!keep_writing);
     }
 
     /// Plan 0073: a client that reads nothing for [`WRITE_TIMEOUT`] loses

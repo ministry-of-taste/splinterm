@@ -250,7 +250,7 @@ const DEFINITIONS: &[ToolDefinition] = &[
     ),
     tool_definition!(
         "input",
-        "Sends bounded UTF-8 text unchanged, then any named keys, to one exact controlled Splint incarnation. Press Enter with keys [\"enter\"]; a line break in text is LF, which TUIs such as Pi treat as a new line, not submit.",
+        "Sends text, named keys or both to one controlled Splint incarnation. UTF-8 text and encoded keys together must fit one daemon request (up to 64 KiB, typically 16 KiB). Keys follow text. Use keys [\"enter\"] to submit. A line break in text sends LF.",
         false,
         false,
         false
@@ -556,6 +556,13 @@ fn validate_schema(
         for child in all_of {
             validate_schema(child, instance, common_schema, depth + 1)?;
         }
+    }
+    if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array)
+        && !any_of
+            .iter()
+            .any(|child| validate_schema(child, instance, common_schema, depth + 1).is_ok())
+    {
+        return Err(ValidationError::InvalidArgument);
     }
     if let Some(one_of) = schema.get("oneOf").and_then(Value::as_array)
         && one_of
@@ -972,6 +979,33 @@ mod tests {
             validate_arguments("splinterm.input", &input("é".repeat(40_000))),
             Err(ValidationError::InvalidArgument)
         );
+    }
+
+    #[test]
+    fn input_discovery_and_runtime_require_text_or_keys_and_accept_both() {
+        let tool = find("splinterm.input").unwrap();
+        let wire = Value::Object((*tool.input_schema).clone());
+        for (text, keys) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut arguments = json!({
+                "splint_id": "11111111-2222-4333-8444-555555555555",
+                "incarnation": 1,
+            });
+            if text {
+                arguments["text"] = json!("hello");
+            }
+            if keys {
+                arguments["keys"] = json!(["enter"]);
+            }
+            let accepted = text || keys;
+            assert_eq!(
+                validate_schema(&wire, &arguments, &wire, 0).is_ok(),
+                accepted
+            );
+            assert_eq!(
+                validate_arguments("splinterm.input", &arguments).is_ok(),
+                accepted
+            );
+        }
     }
 
     #[test]

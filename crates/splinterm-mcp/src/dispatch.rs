@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap, HashSet, VecDeque, hash_map::RandomState},
     env,
     hash::BuildHasher,
@@ -217,10 +218,10 @@ impl CursorRegistry {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(crate) struct DispatchFailure {
     pub(crate) code: &'static str,
-    pub(crate) message: &'static str,
+    pub(crate) message: Cow<'static, str>,
     pub(crate) retryable: bool,
 }
 
@@ -228,7 +229,7 @@ impl DispatchFailure {
     pub(crate) const fn new(code: &'static str, message: &'static str, retryable: bool) -> Self {
         Self {
             code,
-            message,
+            message: Cow::Borrowed(message),
             retryable,
         }
     }
@@ -1604,12 +1605,15 @@ async fn mutation_preflight(
     session: &mut DaemonSession<'_>,
     mutation: MutationPreflight,
 ) -> Result<MutationPreparation, DispatchFailure> {
+    // An empty topology starts at revision zero. Only creation can
+    // proceed without an existing target.
+    let creating_lair = matches!(mutation, MutationPreflight::CreateLair);
     match session
         .request(Request::PrepareMutation { mutation })
         .await?
     {
         Response::MutationPrepared { preparation }
-            if preparation.topology_revision.get() > 0
+            if (creating_lair || preparation.topology_revision.get() > 0)
                 && preparation.targets.len() <= 4096
                 && preparation
                     .incarnation

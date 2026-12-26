@@ -1407,6 +1407,13 @@ type ScriptedAttempts = Arc<std::sync::Mutex<std::collections::VecDeque<Result<S
 /// One daemon connection after its handshake, `buffer` bytes buffered each
 /// way, with the daemon's ends for the test to script.
 async fn daemon_end(buffer: usize) -> (Connection, DuplexReader, DuplexWriter) {
+    daemon_end_with_limits(buffer, ServerLimits::default()).await
+}
+
+async fn daemon_end_with_limits(
+    buffer: usize,
+    limits: ServerLimits,
+) -> (Connection, DuplexReader, DuplexWriter) {
     let (client, server) = tokio::io::duplex(buffer);
     let (mut reader, mut writer) = tokio::io::split(server);
     let (client_reader, client_writer) = tokio::io::split(client);
@@ -1414,7 +1421,7 @@ async fn daemon_end(buffer: usize) -> (Connection, DuplexReader, DuplexWriter) {
         Connection::connect_remote_interactive_transport(client_reader, client_writer),
         async {
             let _hello = read_client(&mut reader).await;
-            send_frame(&mut writer, server_hello(ServerLimits::default())).await;
+            send_frame(&mut writer, server_hello(limits)).await;
         },
     );
     (connection.unwrap(), reader, writer)
@@ -3027,13 +3034,7 @@ async fn a_reclaim_answered_with_anything_but_a_grant_or_a_refusal_is_fatal() {
     assert!(result.is_err());
 }
 
-/// Reads the client's next request, checks it, and answers `result`.
-async fn expect_request(
-    reader: &mut (impl AsyncRead + Unpin),
-    writer: &mut (impl AsyncWrite + Unpin),
-    expected: Request,
-    result: Response,
-) {
+async fn take_request(reader: &mut (impl AsyncRead + Unpin), expected: Request) -> u64 {
     let ClientFrame::Request {
         request_id,
         request,
@@ -3043,6 +3044,17 @@ async fn expect_request(
         panic!("expected a request");
     };
     assert_eq!(request, expected);
+    request_id
+}
+
+/// Reads the client's next request, checks it, and answers `result`.
+async fn expect_request(
+    reader: &mut (impl AsyncRead + Unpin),
+    writer: &mut (impl AsyncWrite + Unpin),
+    expected: Request,
+    result: Response,
+) {
+    let request_id = take_request(reader, expected).await;
     send_frame(writer, ServerFrame::Response { request_id, result }).await;
 }
 
@@ -3229,6 +3241,17 @@ struct SupervisedPane {
     cancellation: tokio_util::sync::CancellationToken,
 }
 
+impl SupervisedPane {
+    async fn accept_restart(&mut self) {
+        let WindowUpdate::ControlRestarted(commands) = next_update(&mut self.window).await else {
+            panic!("expected a replacement command queue");
+        };
+        assert!(self.commands.is_closed());
+        assert!(!commands.same_channel(&self.commands));
+        self.commands = commands;
+    }
+}
+
 /// Supervises the controller of a pane of `splint_id` on `control`, its
 /// first control connection, to the daemon `daemon`, in a Window whose
 /// handoff status is `hub`.
@@ -3321,7 +3344,7 @@ fn window_updates(window: &mut mpsc::Receiver<WindowUpdate>) -> Vec<WindowUpdate
 fn restarts(updates: &[WindowUpdate]) -> usize {
     updates
         .iter()
-        .filter(|update| matches!(update, WindowUpdate::ControlRestarted))
+        .filter(|update| matches!(update, WindowUpdate::ControlRestarted(_)))
         .count()
 }
 
@@ -3334,6 +3357,284 @@ async fn close_pane(pane: SupervisedPane) {
         .expect("a cancelled pane stops")
         .unwrap()
         .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_control_subscription_is_cancellable_on_first_connection_and_reconnect() {
+    for reconnect in [false, true] {
+        let id = SplintId::new();
+        let (silent, mut reader, mut writer) = daemon_end(65536).await;
+        let (initial, later) = if reconnect {
+            (failed_control().await, vec![Ok(silent)])
+        } else {
+            (silent, Vec::new())
+        };
+        let mut pane = supervise(
+            id,
+            initial,
+            None,
+            daemon_at(1),
+            &HandoffStatusHub::default(),
+            scripted_connections(later, &AttemptTimes::default()),
+        );
+        if reconnect {
+            expect_request(
+                &mut reader,
+                &mut writer,
+                inspect_splint(id),
+                live_splint(id, Some(7)),
+            )
+            .await;
+        }
+        take_request(&mut reader, subscribe_control(id)).await;
+        assert_eq!(restarts(&window_updates(&mut pane.window)), 0);
+        close_pane(pane).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_silent_subscription_shares_the_attempt_deadline_and_never_announces_recovery() {
+    let id = SplintId::new();
+    let (silent, mut reader, mut writer) = daemon_end(65536).await;
+    let (next, server) = scripted_control(vec![
+        (inspect_splint(id), Ok(live_splint(id, Some(7)))),
+        (subscribe_control(id), Ok(control_subscribed(id, false))),
+    ])
+    .await;
+    let attempted_at = AttemptTimes::default();
+    let mut pane = supervise(
+        id,
+        failed_control().await,
+        None,
+        daemon_at(1),
+        &HandoffStatusHub::default(),
+        scripted_connections(vec![Ok(silent), Ok(next)], &attempted_at),
+    );
+    assert!(matches!(
+        next_update(&mut pane.window).await,
+        WindowUpdate::Control(false)
+    ));
+    // Spend most of the attempt on inspection. A fresh timeout for the
+    // subscription would let this connection stall well beyond 15 seconds.
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    expect_request(
+        &mut reader,
+        &mut writer,
+        inspect_splint(id),
+        live_splint(id, Some(7)),
+    )
+    .await;
+    take_request(&mut reader, subscribe_control(id)).await;
+    pane.commands
+        .try_send(WindowCommand::Input(vec![b'\r']))
+        .unwrap();
+    assert!(matches!(
+        next_update(&mut pane.window).await,
+        WindowUpdate::InputDropped
+    ));
+    assert_eq!(pane.commands.capacity(), WINDOW_COMMAND_QUEUE);
+    pane.accept_restart().await;
+    assert!(matches!(
+        next_update(&mut pane.window).await,
+        WindowUpdate::Control(false)
+    ));
+    let attempts = attempted_at.lock().unwrap().clone();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(
+        attempts[1] - attempts[0],
+        PANE_STREAM_ATTEMPT_DEADLINE + 2 * PANE_STREAM_RETRY_INITIAL
+    );
+    close_pane(pane).await;
+    assert_eq!(server.await.unwrap(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_inconsistent_control_subscription_is_never_published() {
+    let id = SplintId::new();
+    let Response::ControlSubscribed { status, .. } = control_subscribed(id, false) else {
+        unreachable!();
+    };
+    for invalid in [
+        control_subscribed(SplintId::new(), false),
+        Response::ControlSubscribed {
+            subscription_id: 9,
+            status: ControlStatus {
+                incarnation: 8,
+                ..status
+            },
+        },
+        Response::ControlSubscribed {
+            subscription_id: 0,
+            status,
+        },
+        Response::ControlSubscribed {
+            subscription_id: 9,
+            status: ControlStatus {
+                locally_owned: true,
+                ..status
+            },
+        },
+        // A new connection has never acquired a controller.
+        control_subscribed(id, true),
+    ] {
+        let (wrong, server) = scripted_control(vec![
+            (inspect_splint(id), Ok(live_splint(id, Some(7)))),
+            (subscribe_control(id), Ok(invalid)),
+        ])
+        .await;
+        let mut pane = supervise(
+            id,
+            failed_control().await,
+            None,
+            daemon_at(1),
+            &HandoffStatusHub::default(),
+            scripted_connections(vec![Ok(wrong)], &AttemptTimes::default()),
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(restarts(&window_updates(&mut pane.window)), 0);
+        close_pane(pane).await;
+        assert_eq!(server.await.unwrap(), 2);
+    }
+}
+
+/// Acknowledge the complete prefix, then lose a reply or fail to build it.
+async fn interrupt_paste(
+    pane: &SupervisedPane,
+    id: SplintId,
+    mut reader: DuplexReader,
+    mut writer: DuplexWriter,
+    limit: usize,
+    failed_chunk: usize,
+    failure: Option<ErrorCode>,
+) {
+    let bytes = [PASTE_START, &vec![b'a'; 33_000], PASTE_END].concat();
+    pane.commands
+        .send(WindowCommand::Input(bytes.clone()))
+        .await
+        .unwrap();
+    let mut chunks = bytes.chunks(limit);
+    for chunk in chunks.by_ref().take(failed_chunk) {
+        let request = controlled_input(id, chunk, false);
+        expect_request(&mut reader, &mut writer, request, input_acknowledged(id)).await;
+    }
+    let request_id = take_request(
+        &mut reader,
+        controlled_input(id, chunks.next().unwrap(), false),
+    )
+    .await;
+    if let Some(code) = failure {
+        send_frame(
+            &mut writer,
+            ServerFrame::Error {
+                request_id: Some(request_id),
+                error: ProtocolError::new(code, "could not construct input acknowledgement"),
+            },
+        )
+        .await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_paste_only_repairs_a_definitely_open_paste_before_human_input() {
+    const LIMIT: usize = 16_384;
+    // Lose the opening, middle or final reply, respectively. The first and
+    // last leave the paste state ambiguous, so no extra marker is safe.
+    let cases = [
+        (0, None),
+        (1, None),
+        (2, None),
+        (2, Some(ErrorCode::Internal)),
+    ];
+    for (failed_chunk, failure) in cases {
+        let id = SplintId::new();
+        let (first, mut reader, mut writer) = daemon_end_with_limits(
+            65536,
+            ServerLimits {
+                maximum_input_bytes: LIMIT,
+                ..ServerLimits::default()
+            },
+        )
+        .await;
+        let input = |bytes: &[u8], focus_report| Request::Input {
+            controller_id: 2,
+            splint_id: id,
+            incarnation: 7,
+            bytes: bytes.to_vec(),
+            focus_report,
+        };
+        let expected = if failed_chunk == 1 {
+            b"\x1b[201~x".as_slice()
+        } else {
+            b"x"
+        };
+        let (next, server) = scripted_control(vec![
+            (inspect_splint(id), Ok(live_splint(id, Some(7)))),
+            (subscribe_control(id), Ok(control_subscribed(id, false))),
+            (acquire(id), Ok(granted())),
+            (input(b"\x1b[I", true), Ok(input_acknowledged(id))),
+            (input(expected, false), Ok(input_acknowledged(id))),
+            (
+                Request::ReleaseControl { controller_id: 2 },
+                Ok(Response::Acknowledged),
+            ),
+        ])
+        .await;
+        let mut pane = supervise(
+            id,
+            first,
+            Some(1),
+            daemon_at(1),
+            &HandoffStatusHub::default(),
+            scripted_connections(vec![Ok(next)], &AttemptTimes::default()),
+        );
+        expect_request(
+            &mut reader,
+            &mut writer,
+            subscribe_control(id),
+            control_subscribed(id, true),
+        )
+        .await;
+        assert!(matches!(
+            next_update(&mut pane.window).await,
+            WindowUpdate::Control(true)
+        ));
+        interrupt_paste(&pane, id, reader, writer, LIMIT, failed_chunk, failure).await;
+        assert!(matches!(
+            next_update(&mut pane.window).await,
+            WindowUpdate::Control(false)
+        ));
+        assert!(matches!(
+            next_update(&mut pane.window).await,
+            WindowUpdate::InputDropped
+        ));
+        pane.accept_restart().await;
+        assert!(matches!(
+            next_update(&mut pane.window).await,
+            WindowUpdate::Control(false)
+        ));
+        pane.commands
+            .send(WindowCommand::FocusReport(true))
+            .await
+            .unwrap();
+        pane.commands
+            .send(WindowCommand::Input(vec![b'x']))
+            .await
+            .unwrap();
+        pane.commands
+            .send(WindowCommand::ReleaseControl)
+            .await
+            .unwrap();
+        assert!(matches!(
+            next_update(&mut pane.window).await,
+            WindowUpdate::Control(true)
+        ));
+        assert!(matches!(
+            next_update(&mut pane.window).await,
+            WindowUpdate::Control(false)
+        ));
+        close_pane(pane).await;
+        assert_eq!(server.await.unwrap(), 6);
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -3379,10 +3680,7 @@ async fn a_controller_whose_connection_ends_is_replaced_by_a_viewer_on_a_new_one
         WindowUpdate::Control(false)
     ));
     // Then that nothing the pane sent before is answered.
-    assert!(matches!(
-        next_update(&mut pane.window).await,
-        WindowUpdate::ControlRestarted
-    ));
+    pane.accept_restart().await;
     // The new controller reports the pane's status: a viewer.
     assert!(matches!(
         next_update(&mut pane.window).await,
@@ -3560,10 +3858,7 @@ async fn size_after_a_controller_outage(
             .await
             .unwrap();
     }
-    assert!(matches!(
-        next_update(&mut pane.window).await,
-        WindowUpdate::ControlRestarted
-    ));
+    pane.accept_restart().await;
     assert!(matches!(
         next_update(&mut pane.window).await,
         WindowUpdate::Control(false)
@@ -3687,7 +3982,7 @@ async fn a_controller_back_while_notices_are_owed_gives_them_first() {
                 WindowUpdate::ScrollbackResyncRequired,
                 WindowUpdate::Control(false),
                 WindowUpdate::InputDropped,
-                WindowUpdate::ControlRestarted,
+                WindowUpdate::ControlRestarted(_),
                 WindowUpdate::Control(false),
             ]
         ),
@@ -3755,10 +4050,7 @@ async fn a_command_sent_while_a_reconnection_is_under_way_is_dropped() {
         next_update(&mut pane.window).await,
         WindowUpdate::InputDropped
     ));
-    assert!(matches!(
-        next_update(&mut pane.window).await,
-        WindowUpdate::ControlRestarted
-    ));
+    pane.accept_restart().await;
     assert!(matches!(
         next_update(&mut pane.window).await,
         WindowUpdate::Control(false)
@@ -4022,7 +4314,11 @@ async fn a_controller_that_fails_right_after_each_reconnection_backs_off() {
     );
     while attempted_at.lock().unwrap().len() < 7 {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        window_updates(&mut pane.window);
+        for update in window_updates(&mut pane.window) {
+            if let WindowUpdate::ControlRestarted(commands) = update {
+                pane.commands = commands;
+            }
+        }
     }
     let gaps: Vec<Duration> = std::iter::once(started)
         .chain(attempted_at.lock().unwrap().iter().copied())

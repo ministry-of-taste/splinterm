@@ -1455,6 +1455,13 @@ mod tests {
     /// hostname, the profile names the host.
     #[test]
     fn a_remote_prompt_always_names_its_host_and_says_remote() {
+        // The same-name case has its own test below. The workstation
+        // running this one may itself be named "neuromancer" or "work".
+        let render = |prompt: &ConsentPrompt| {
+            (0..prompt.durations.len())
+                .map(|selected| consent_text(prompt, selected, Some("wintermute")))
+                .collect::<Vec<_>>()
+        };
         for (prompt, host, row) in [
             (
                 remote_prompt("work", Some("neuromancer")),
@@ -1468,9 +1475,10 @@ mod tests {
             ),
         ] {
             assert_eq!(prompt.validate(), Ok(()));
-            for (selected, variant) in variants(&prompt).iter().enumerate() {
+            let variants = render(&prompt);
+            for (selected, variant) in variants.iter().enumerate() {
                 assert_eq!(variant.title(), "remote agent access request");
-                let layout = laid_out(&prompt, selected);
+                let layout = natural_layout(&variants, selected);
                 let text = layout.rows.join("\n");
                 let order = [
                     format!("'Claude Code' on {host} wants Manage access to 'Workspace'"),
@@ -1502,7 +1510,7 @@ mod tests {
         // Without a reported name, the host still follows the agent.
         let mut anonymous = remote_prompt("work", Some("neuromancer"));
         anonymous.agent_name = None;
-        let text = laid_out(&anonymous, 0).rows.join("\n");
+        let text = natural_layout(&render(&anonymous), 0).rows.join("\n");
         assert!(
             text.starts_with("An agent on neuromancer wants Manage access to 'Workspace'"),
             "{text}"

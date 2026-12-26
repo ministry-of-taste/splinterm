@@ -269,6 +269,10 @@ fn write_private_frame(stream: &mut impl Write, frame: &ServerFrame) {
 }
 
 fn accept_automation(listener: &UnixListener) -> UnixStream {
+    accept_automation_with_limits(listener, ServerLimits::default())
+}
+
+fn accept_automation_with_limits(listener: &UnixListener, limits: ServerLimits) -> UnixStream {
     let (mut stream, _) = listener.accept().unwrap();
     assert!(matches!(
         read_private_frame::<ClientFrame>(&mut stream),
@@ -281,7 +285,7 @@ fn accept_automation(listener: &UnixListener) -> UnixStream {
         &mut stream,
         &ServerFrame::Hello {
             version: splinterm_protocol::PROTOCOL_VERSION,
-            limits: ServerLimits::default(),
+            limits,
             development_terminal_access: false,
             daemon_hostname: None,
             daemon_generation: 1,
@@ -4598,6 +4602,7 @@ fn controller_modes_overlay_control_resources_and_clear_on_release() {
     reason = "one isolated fake-daemon exchange checks exact bytes under atomic and retained control"
 )]
 fn input_text_and_keys_reach_the_daemon_as_exact_bytes() {
+    const LIMIT: usize = 23;
     let texts = [
         "\r",
         " \r",
@@ -4615,6 +4620,10 @@ fn input_text_and_keys_reach_the_daemon_as_exact_bytes() {
         .iter()
         .map(|text| (json!({"text": text}), text.as_bytes().to_vec()))
         .chain([
+            (
+                json!({"text": "é".repeat(10), "keys": ["shift-tab"]}),
+                ["é".repeat(10).as_bytes(), b"\x1b[Z"].concat(),
+            ),
             (json!({"keys": ["enter"]}), b"\r".to_vec()),
             (
                 json!({"text": "MCP_CONTROL_BYTES", "keys": ["enter"]}),
@@ -4634,10 +4643,21 @@ fn input_text_and_keys_reach_the_daemon_as_exact_bytes() {
         let dojo_id: DojoId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77102".parse().unwrap();
         let all_expected: Vec<Vec<u8>> = cases.iter().map(|(_, bytes)| bytes.clone()).collect();
         let daemon = thread::spawn(move || {
+            let limits = ServerLimits {
+                maximum_input_bytes: LIMIT,
+                ..ServerLimits::default()
+            };
+            if !retained {
+                // The oversized one-shot call can read Hello, but must
+                // close before taking control or sending any input.
+                let mut rejected = accept_automation_with_limits(&listener, limits);
+                rejected.set_read_timeout(Some(TIMEOUT)).unwrap();
+                assert_eq!(rejected.read(&mut [0]).unwrap(), 0);
+            }
             let mut connection = None;
             for (index, expected) in all_expected.iter().enumerate() {
                 if connection.is_none() {
-                    let mut stream = accept_automation(&listener);
+                    let mut stream = accept_automation_with_limits(&listener, limits);
                     stream.set_read_timeout(Some(TIMEOUT)).unwrap();
                     let ClientFrame::Request {
                         request_id,
@@ -4733,6 +4753,23 @@ fn input_text_and_keys_reach_the_daemon_as_exact_bytes() {
         } else {
             None
         };
+        // 20 UTF-8 bytes and four key bytes. The next calls reuse the
+        // very same handle and include an exact-limit payload.
+        let mut oversized = json!({
+            "splint_id": splint_id.to_string(),
+            "incarnation": 2,
+            "text": "é".repeat(10),
+            "keys": ["shift-tab", "enter"],
+        });
+        if let Some(handle) = &controller {
+            oversized["controller_handle"] = handle.clone();
+        }
+        let response = call_tool(&mut server, 3, "splinterm.input", oversized);
+        let error = &response["structuredContent"]["error"];
+        assert_eq!(error["code"], "invalid_argument");
+        assert_eq!(error["retryable"], false);
+        assert!(error["message"].as_str().unwrap().contains("23 bytes"));
+        assert!(!response.to_string().contains('é'));
         for (index, (input, expected)) in cases.iter().enumerate() {
             let id = i64::try_from(index).unwrap() + 10;
             let mut arguments = input.clone();
@@ -5592,6 +5629,88 @@ fn restoring_a_running_splint_says_it_is_already_running() {
         error["message"],
         "this Splint is already running; there is nothing to restore"
     );
+    server.close_input();
+    assert!(server.wait().success());
+    daemon.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn creating_the_first_lair_still_requires_exactly_one_revision_advance() {
+    let (directory, socket) = isolated_socket("first-lair");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let cases = [(0, 1), (0, 0), (0, 2), (u64::MAX, 0)];
+    let daemon = thread::spawn(move || {
+        for (before, after) in cases {
+            let mut stream = accept_automation(&listener);
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            let ClientFrame::Request {
+                request_id,
+                request:
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::CreateLair,
+                    },
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected a creation preflight");
+            };
+            let mut preparation = mutation_preparation(MutationPreflight::CreateLair);
+            preparation.topology_revision = TopologyRevision::new(before);
+            write_private_frame(
+                &mut stream,
+                &ServerFrame::Response {
+                    request_id,
+                    result: Response::MutationPrepared { preparation },
+                },
+            );
+            let ClientFrame::Request {
+                request_id,
+                request:
+                    Request::CreateLairAutomation {
+                        expected_topology_revision,
+                        name,
+                        ..
+                    },
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected creation at the preflight revision");
+            };
+            assert_eq!(expected_topology_revision.get(), before);
+            let mut lair = reviewed_topology().topology.lairs().next().unwrap().clone();
+            lair.name = name;
+            write_private_frame(
+                &mut stream,
+                &ServerFrame::Response {
+                    request_id,
+                    result: Response::LairCreated {
+                        lair,
+                        incarnation: 2,
+                        topology_revision: TopologyRevision::new(after),
+                    },
+                },
+            );
+        }
+    });
+    let mut server = Harness::spawn_with_socket(&socket, None);
+    server.initialize();
+    server.initialized();
+    for (index, (_, after)) in cases.iter().enumerate() {
+        let response = call_tool(
+            &mut server,
+            i64::try_from(index).unwrap() + 2,
+            "splinterm.create_lair",
+            json!({"name":"first"}),
+        );
+        let result = &response["structuredContent"];
+        if index == 0 {
+            assert_eq!(result["data"]["committed"], true, "{response}");
+            assert_eq!(result["resource"]["topology_revision"], *after);
+        } else {
+            assert_eq!(result["error"]["code"], "internal", "{response}");
+        }
+    }
     server.close_input();
     assert!(server.wait().success());
     daemon.join().unwrap();

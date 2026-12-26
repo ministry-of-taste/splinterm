@@ -94,6 +94,7 @@ enum TransferCommand {
 struct ControllerEntry {
     metadata: Metadata,
     private_id: u64,
+    maximum_input_bytes: usize,
     sender: mpsc::Sender<ControllerCommand>,
     task: JoinHandle<()>,
 }
@@ -764,6 +765,7 @@ impl ControlRegistry {
         let _gate = self.0.gate.lock().await;
         let splint_id = parse_splint(arguments)?;
         let incarnation = parse_incarnation(arguments)?;
+        let input_size = input.as_ref().map(Vec::len);
         let needed = if input.is_some() {
             ControlMode::Input
         } else {
@@ -785,6 +787,9 @@ impl ControlRegistry {
                 {
                     return Err(invalid_handle());
                 }
+                // Reject locally before arming the guard that tears down a
+                // handle after a failed or cancelled daemon request.
+                check_input_size(input_size, entry.maximum_input_bytes)?;
                 (
                     entry.metadata.clone(),
                     entry.sender.clone(),
@@ -796,7 +801,7 @@ impl ControlRegistry {
                 handle.to_owned(),
                 RegisteredKind::Controller,
             ));
-            let request = action_request(private_id, &metadata, input.clone(), resize)?;
+            let request = action_request(private_id, &metadata, input, resize)?;
             let response = match actor_request(&sender, request, cancellation, false).await {
                 Ok(response) => response,
                 Err(failure) => return Err(self.expired_or(handle, failure).await),
@@ -806,6 +811,7 @@ impl ControlRegistry {
         } else {
             let modes = vec![needed];
             let mut connection = self.connect(cancellation).await?;
+            check_input_size(input_size, connection.limits().maximum_input_bytes)?;
             let granted = request(
                 &mut connection,
                 Request::AcquireControl {
@@ -833,7 +839,7 @@ impl ControlRegistry {
             };
             let response = request(
                 &mut connection,
-                action_request(controller_id, &metadata, input.clone(), resize)?,
+                action_request(controller_id, &metadata, input, resize)?,
                 cancellation,
             )
             .await?;
@@ -864,13 +870,13 @@ impl ControlRegistry {
             return Err(dispatch::DispatchFailure::internal());
         }
         let revision = self.revision().await?;
-        let (tool, data) = if let Some(bytes) = input {
+        let (tool, data) = if let Some(accepted_bytes) = input_size {
             (
                 "splinterm.input",
                 json!({
                     "committed": true,
                     "terminal_revision": terminal_revision,
-                    "accepted_bytes": bytes.len(),
+                    "accepted_bytes": accepted_bytes,
                 }),
             )
         } else {
@@ -1004,6 +1010,7 @@ impl ControlRegistry {
         let (sender, receiver) = mpsc::channel(4);
         let weak = Arc::downgrade(&self.0);
         let actor_token = token.clone();
+        let maximum_input_bytes = connection.limits().maximum_input_bytes;
         let task = tokio::spawn(controller_actor(
             connection,
             private_id,
@@ -1016,6 +1023,7 @@ impl ControlRegistry {
             ControllerEntry {
                 metadata,
                 private_id,
+                maximum_input_bytes,
                 sender,
                 task,
             },
@@ -1379,6 +1387,22 @@ fn mode_names(modes: &[ControlMode]) -> Vec<String> {
             ControlMode::Resize => "resize".to_owned(),
         })
         .collect()
+}
+
+/// One tool call is one daemon input request. Only the negotiated numeric
+/// limit may appear in the error, never the submitted text or keys.
+fn check_input_size(size: Option<usize>, maximum: usize) -> Result<(), dispatch::DispatchFailure> {
+    if size.is_some_and(|bytes| bytes > maximum) {
+        return Err(dispatch::DispatchFailure {
+            code: "invalid_argument",
+            message: format!(
+                "text and keys together exceed the daemon limit of {maximum} bytes per call"
+            )
+            .into(),
+            retryable: false,
+        });
+    }
+    Ok(())
 }
 
 fn action_request(
@@ -1840,7 +1864,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert_eq!(
-                (failure.code, failure.message, failure.retryable),
+                (failure.code, failure.message.as_ref(), failure.retryable),
                 (
                     "controller_unavailable",
                     dispatch::RECLAIMED_BY_WINDOW,
@@ -2431,25 +2455,28 @@ mod tests {
     /// takeover, the accept key, and the grant to ask for.
     #[test]
     fn an_unanswered_transfer_says_the_next_step() {
-        let failure = |outcome| {
+        let check = |outcome, expected| {
             let mapped = unanswered_transfer(outcome);
-            (mapped.code, mapped.message, mapped.retryable)
+            assert_eq!(
+                (mapped.code, mapped.message.as_ref(), mapped.retryable),
+                expected
+            );
         };
-        assert_eq!(
-            failure(ControlTransferOutcome::Denied),
-            ("control_transfer_unavailable", TRANSFER_DENIED, true)
+        check(
+            ControlTransferOutcome::Denied,
+            ("control_transfer_unavailable", TRANSFER_DENIED, true),
         );
-        assert_eq!(
-            failure(ControlTransferOutcome::Cancelled),
-            ("control_transfer_unavailable", TRANSFER_CANCELLED, true)
+        check(
+            ControlTransferOutcome::Cancelled,
+            ("control_transfer_unavailable", TRANSFER_CANCELLED, true),
         );
-        assert_eq!(
-            failure(ControlTransferOutcome::Granted),
-            ("control_transfer_unavailable", TRANSFER_CANCELLED, true)
+        check(
+            ControlTransferOutcome::Granted,
+            ("control_transfer_unavailable", TRANSFER_CANCELLED, true),
         );
-        assert_eq!(
-            failure(ControlTransferOutcome::TimedOut),
-            ("timeout", TRANSFER_TIMED_OUT, true)
+        check(
+            ControlTransferOutcome::TimedOut,
+            ("timeout", TRANSFER_TIMED_OUT, true),
         );
         for message in [TRANSFER_CANCELLED, TRANSFER_TIMED_OUT] {
             assert!(message.contains("acquire_control with takeover: true"));
@@ -2469,12 +2496,12 @@ mod tests {
         let closed = || anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
         let timed_out = ended_transfer_failure(&closed(), DAEMON_TRANSFER_TIMEOUT);
         assert_eq!(
-            (timed_out.code, timed_out.message),
+            (timed_out.code, timed_out.message.as_ref()),
             ("timeout", TRANSFER_TIMED_OUT)
         );
         let lost = ended_transfer_failure(&closed(), Duration::from_secs(3));
         assert_eq!(
-            (lost.code, lost.message),
+            (lost.code, lost.message.as_ref()),
             ("internal", dispatch::CONNECTION_LOST_DURING_CALL)
         );
         let other = ended_transfer_failure(&anyhow::anyhow!("bad frame"), Duration::from_secs(20));
@@ -2575,7 +2602,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(
-            (failure.code, failure.message),
+            (failure.code, failure.message.as_ref()),
             ("control_transfer_unavailable", TRANSFER_DENIED)
         );
         registry.shutdown().await;

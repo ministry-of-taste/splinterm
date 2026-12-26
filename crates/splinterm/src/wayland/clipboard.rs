@@ -17,9 +17,10 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use smithay_client_toolkit::seat::keyboard::{Keysym, Modifiers};
 use splinterm_protocol::TerminalInputModes;
+use tokio::sync::mpsc::{Sender, WeakSender};
 
 use super::{
-    DragOffer,
+    DragOffer, WindowCommand,
     file_drop::{FileDropTarget, MAX_DROP_BYTES},
     key_input,
 };
@@ -59,8 +60,42 @@ pub(super) enum PasteTarget {
 pub(super) struct ClipboardRead {
     pub(super) target: PasteTarget,
     pub(super) input_generation: u64,
+    // A slow clipboard owner must not keep a pane's command queue alive.
+    commands: Option<WeakSender<WindowCommand>>,
     pub(super) drag_offer: Option<DragOffer>,
     pub(super) bytes: io::Result<Vec<u8>>,
+}
+
+impl ClipboardRead {
+    /// Focus can stay unchanged while the pane replaces its controller.
+    /// Window-owned editors receive text independently of terminal control.
+    pub(super) fn controller_is_current(&self, current: Option<&Sender<WindowCommand>>) -> bool {
+        if matches!(self.target, PasteTarget::OwnedField(_)) {
+            return true;
+        }
+        let Some(original) = self.commands.as_ref().and_then(WeakSender::upgrade) else {
+            return false;
+        };
+        !original.is_closed() && current.is_some_and(|sender| sender.same_channel(&original))
+    }
+
+    /// Check the destination before making clipboard text available for input.
+    pub(super) fn paste_text(
+        &self,
+        terminal_blocked: bool,
+        generation: u64,
+        commands: Option<&Sender<WindowCommand>>,
+    ) -> Result<Cow<'_, str>, PasteDrop> {
+        let blocked = terminal_blocked && !matches!(self.target, PasteTarget::OwnedField(_));
+        if let Some(dropped) = clipboard_read_drop(blocked, generation, self.input_generation) {
+            return Err(dropped);
+        }
+        if !self.controller_is_current(commands) {
+            return Err(PasteDrop::ControlChanged);
+        }
+        let bytes = self.bytes.as_ref().map_err(PasteDrop::from_read_error)?;
+        sanitize_paste(bytes)
+    }
 }
 
 pub(super) struct ClipboardWorkerPermit<'a> {
@@ -120,6 +155,7 @@ pub(super) enum PasteDrop {
     ReadFailed,
     NoText,
     FocusChanged,
+    ControlChanged,
     InputPaused,
     NoInput,
     Backlog,
@@ -136,6 +172,7 @@ impl PasteDrop {
             Self::ReadFailed => "Paste dropped: the clipboard could not be read",
             Self::NoText => "Nothing pasted: the clipboard holds no text",
             Self::FocusChanged => "Paste dropped: focus changed while it was read",
+            Self::ControlChanged => "Paste dropped: control changed while it was read",
             Self::InputPaused => "Paste dropped: input is paused",
             Self::NoInput => "Paste dropped: this pane takes no input",
             Self::Backlog => "Paste dropped: earlier input is still being sent",
@@ -210,7 +247,7 @@ pub(super) fn image_paste_key(modes: TerminalInputModes) -> Vec<u8> {
 /// Removing ESC (and the C1 controls) means pasted text cannot end a
 /// bracketed paste early or send an escape sequence of its own. Text over
 /// 1 MiB or not UTF-8 is still refused.
-pub(super) fn sanitize_paste(bytes: &[u8]) -> Result<Cow<'_, str>, PasteDrop> {
+fn sanitize_paste(bytes: &[u8]) -> Result<Cow<'_, str>, PasteDrop> {
     if bytes.len() > MAX_CLIPBOARD_BYTES {
         return Err(PasteDrop::TooLarge);
     }
@@ -355,6 +392,7 @@ pub(super) fn spawn_clipboard_read(
     fd: OwnedFd,
     target: PasteTarget,
     input_generation: u64,
+    commands: Option<WeakSender<WindowCommand>>,
     drag_offer: Option<DragOffer>,
     tx: StdSender<ClipboardRead>,
     waker: Waker,
@@ -363,6 +401,7 @@ pub(super) fn spawn_clipboard_read(
         let _ = tx.send(ClipboardRead {
             target,
             input_generation,
+            commands,
             drag_offer,
             bytes: Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -384,6 +423,7 @@ pub(super) fn spawn_clipboard_read(
         let _ = tx.send(ClipboardRead {
             target,
             input_generation,
+            commands,
             drag_offer,
             bytes,
         });
@@ -476,6 +516,7 @@ mod tests {
             PasteDrop::ReadFailed,
             PasteDrop::NoText,
             PasteDrop::FocusChanged,
+            PasteDrop::ControlChanged,
             PasteDrop::InputPaused,
             PasteDrop::NoInput,
             PasteDrop::Backlog,

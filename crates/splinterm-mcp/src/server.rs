@@ -329,7 +329,7 @@ impl ServerHandler for SplintermServer {
                 return Ok(structured_failure(ToolFailure::execution(
                     &request.name,
                     failure.code,
-                    failure.message,
+                    &failure.message,
                     failure.retryable,
                 )));
             }
@@ -339,7 +339,7 @@ impl ServerHandler for SplintermServer {
             return Ok(structured_failure(ToolFailure::execution(
                 &request.name,
                 failure.code,
-                failure.message,
+                &failure.message,
                 failure.retryable,
             )));
         }
@@ -351,7 +351,7 @@ impl ServerHandler for SplintermServer {
             return Ok(structured_failure(ToolFailure::execution(
                 &request.name,
                 failure.code,
-                failure.message,
+                &failure.message,
                 failure.retryable,
             )));
         }

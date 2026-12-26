@@ -126,7 +126,7 @@ impl DataDeviceHandler for App {
             self.clipboard.drag_target = None;
             return;
         };
-        let Some(target) = self.clipboard.drag_target.take() else {
+        let Some((target, commands)) = self.clipboard.drag_target.take() else {
             reject_dropped_offer(&offer, "target unavailable");
             return;
         };
@@ -152,6 +152,7 @@ impl DataDeviceHandler for App {
             pipe.into(),
             PasteTarget::FileDrop(target),
             target.input_generation,
+            Some(commands),
             Some(offer),
             self.clipboard.clipboard_tx.clone(),
             self.platform.update_waker.clone(),
