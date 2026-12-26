@@ -1,7 +1,14 @@
 use std::process::ExitCode;
 
+fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(splinterm_mcp::code::RUNNER.as_ref()) {
+        return splinterm_mcp::code::child();
+    }
+    serve()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
+async fn serve() -> ExitCode {
     if splinterm_mcp::run_stdio().await.is_ok() {
         ExitCode::SUCCESS
     } else {

@@ -359,6 +359,28 @@ fn process_thread_count() -> Result<usize, InheritedFdError> {
         })
 }
 
+/// Verify that a freshly executed pipe worker has no inherited capabilities
+/// beyond standard I/O. Inspect only, without claiming or closing any raw fd.
+///
+/// # Errors
+/// Fails closed on a second thread, an unexpected inherited descriptor, or
+/// a procfs inspection failure.
+pub fn require_stdio_only() -> Result<(), InheritedFdError> {
+    let threads = process_thread_count()?;
+    if threads != 1 {
+        return Err(InheritedFdError::MultiThreaded(threads));
+    }
+    if observe_process_descriptors()?
+        .values()
+        .any(|cloexec| !cloexec)
+    {
+        return Err(InheritedFdError::Inspect(io::Error::other(
+            "unexpected inherited descriptor in pipe worker",
+        )));
+    }
+    Ok(())
+}
+
 fn observe_process_descriptors() -> Result<BTreeMap<RawFd, bool>, InheritedFdError> {
     let directory = fs::read_dir("/proc/self/fd").map_err(InheritedFdError::Inspect)?;
     let mut entries = Vec::new();

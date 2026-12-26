@@ -6,6 +6,8 @@
 //! policy-scoped daemon connections. Adversarial behavior and packaging remain
 //! regression-covered by the adapter and package test suites.
 
+#[doc(hidden)]
+pub mod code;
 mod control;
 mod dispatch;
 mod dto;

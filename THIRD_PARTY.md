@@ -448,3 +448,17 @@ The MIT license applies to all non-font and non-icon files.
    WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
    See the License for the specific language governing permissions and
    limitations under the License.
+
+## QuickJS-ng and rquickjs
+
+The optional MCP adapter embeds [QuickJS-ng](https://github.com/quickjs-ng/quickjs)
+through [rquickjs](https://github.com/DelSkayn/rquickjs) 0.15.0. Both use
+the MIT license. The permission and warranty terms in [LICENSE](LICENSE)
+apply with the following copyright notices.
+
+- Copyright (c) 2017-2026 Fabrice Bellard
+- Copyright (c) 2017-2024 Charlie Gordon
+- Copyright (c) 2023-2026 Ben Noordhuis
+- Copyright (c) 2023-2026 Saúl Ibarra Corretgé
+- Copyright (c) 2020 Mees Delzenne
+- Copyright (c) 2025 Rquickjs Contributors

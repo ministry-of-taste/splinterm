@@ -8,12 +8,21 @@ edition = "2024"
 cargo-fuzz = true
 
 [dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
 libfuzzer-sys = "0.4"
 splinterm-terminal = { path = "../crates/splinterm-terminal" }
 
 [[bin]]
 name = "terminal-advance"
 path = "fuzz_targets/terminal_advance.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "mcp-bridge"
+path = "fuzz_targets/mcp_bridge.rs"
 test = false
 doc = false
 bench = false

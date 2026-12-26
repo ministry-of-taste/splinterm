@@ -230,7 +230,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --frozen -p splinterm-mcp \
-            --test schema_inventory --test stdio_protocol -- --test-threads=1 \
+            --test code_runner --test schema_inventory --test stdio_protocol -- --test-threads=1 \
             2>&1 | tee mcp-protocol.log
       - name: Build the staged binaries for the headless MCP preflight
         run: cargo build --frozen --bin splinterd --bin splinterm --bin splinterm-mcp

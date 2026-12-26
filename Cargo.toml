@@ -37,6 +37,7 @@ freetype-rs = "0.38.0"
 pixman-sys = "0.1.0"
 png = "0.18"
 rmcp = { version = "=2.2.0", default-features = false, features = ["server", "transport-io"] }
+rquickjs = "0.15.0"
 seccompiler = { version = "0.5.0", default-features = false }
 libc = "0.2"
 memmap2 = "0.9.11"
