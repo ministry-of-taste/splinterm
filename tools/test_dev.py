@@ -150,6 +150,20 @@ class PrivateRepo(unittest.TestCase):
         os.utime(self.repo / "site/node_modules/.package-lock.json", (1, 1))
         self.assertIn("npm --prefix site ci", self.check("--plan"))
 
+    def test_harness_changes_include_their_own_unit_tests_without_rust_or_site(self):
+        for area in ("benchmark", "foot-oracle", "image-spike"):
+            with self.subTest(area=area):
+                path = f"tools/{area}/test_helper.py"
+                self.write(path)
+                plan = self.check("--plan")
+                (self.repo / path).unlink()
+                self.assertIn(
+                    "+ python3 -m pytest -q tools/benchmark tools/foot-oracle tools/image-spike",
+                    plan,
+                )
+                self.assertNotIn("cargo", plan)
+                self.assertNotIn("npm", plan)
+
     def test_unknown_paths_and_missing_history_select_full_checks(self):
         for options in (["--full"], ["--base", "absent"]):
             self.assertIn("cargo test --locked --workspace", self.check("--plan", *options))
@@ -163,6 +177,7 @@ class PrivateRepo(unittest.TestCase):
             "tools/test_dev.py",
             "discover -s tools/release",
             "validate-contract-fixtures.py",
+            "pytest -q tools/benchmark tools/foot-oracle tools/image-spike",
             "site run validate",
         ):
             self.assertIn(expected, plan)

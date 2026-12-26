@@ -10,6 +10,7 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = ("agents", "automation", "mcp", "package", "release", "testbed")
+PYTEST_DIRS = ("tools/benchmark", "tools/foot-oracle", "tools/image-spike")
 SHELL_SCRIPTS = (
     "dev",
     "install.sh",
@@ -63,7 +64,7 @@ def checks(paths: list[str], start: str, full: bool) -> list[list[str]]:
         elif path.startswith("crates/") and "/".join(parts[:2]) in members and path.endswith(".rs"):
             packages.add(parts[1])
         elif (
-            path.startswith(("tools/benchmark/", "tools/foot-oracle/"))
+            "/".join(parts[:2]) in PYTEST_DIRS
             or path == "tools/automation/validate-contract-fixtures.py"
         ):
             contracts = True
@@ -93,14 +94,7 @@ def checks(paths: list[str], start: str, full: bool) -> list[list[str]]:
                 ["python3", "tools/benchmark/generate-semantic-fixture-vectors.py", "--check"],
                 ["python3", "tools/foot-oracle/validate-fixtures.py"],
                 ["python3", "tools/automation/validate-contract-fixtures.py"],
-                [
-                    "python3",
-                    "-m",
-                    "pytest",
-                    "-q",
-                    "tools/benchmark/test_benchmark.py",
-                    "tools/foot-oracle/test_run_final_buffer_comparison.py",
-                ],
+                ["python3", "-m", "pytest", "-q", *PYTEST_DIRS],
             ]
         )
     if full or site:
