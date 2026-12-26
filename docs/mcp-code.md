@@ -75,8 +75,11 @@ The default deadline is 15 seconds, maximum 50 via `timeout_ms`. A run
 permits 64 operations, 16 KiB of logs and 256 KiB of serialized result.
 Check `timed_out` even when `ok` is true. The run deadline returns
 a null result with the logs and operations recorded so far. A shorter
-`sp.waitFor` can return `timedOut:true` with the latest screen.
-`truncated` also marks paged data.
+`sp.waitFor` can return `timedOut:true` with the latest screen. When a
+reset or resize invalidates that screen, the wait requests a fresh
+snapshot of the same process and keeps its original deadline.
+
+For paged data, `truncated` can mean that more rows are available.
 Use the returned cursor for the next page. Start over if `resyncRequired`.
 
 A failed run keeps completed effects. If an action succeeded or its
