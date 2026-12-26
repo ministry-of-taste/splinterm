@@ -5,11 +5,11 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use splinterm_core::SplintId;
-use splinterm_protocol::{Request, Response, ServerFrame, SubscriptionEvent};
+use splinterm_protocol::{HistoryTransition, Request, Response, ServerFrame, SubscriptionEvent};
 use tokio::time::{Instant, timeout_at};
 
 use crate::{
-    dispatch::{self, DispatchFailure},
+    dispatch::{self, Client, DispatchFailure},
     resources::{ResourceUri, Retained, update_retained},
     terminal_text::TerminalFormat,
 };
@@ -23,7 +23,7 @@ use super::{
 const TOOL: &str = "splinterm.read_terminal";
 
 pub(super) struct Wait {
-    subscription: u64,
+    subscription: Option<u64>,
     sequence: u64,
     splint: SplintId,
     retained: Retained,
@@ -46,6 +46,117 @@ fn millis(value: Option<Value>) -> Result<Option<Duration>, DispatchFailure> {
 }
 
 impl Wait {
+    async fn attach(
+        client: &mut Client<'_>,
+        splint: SplintId,
+        incarnation: u64,
+        until: Instant,
+        idle: Option<Duration>,
+    ) -> Result<Self, DispatchFailure> {
+        let Response::Attached {
+            subscription_id,
+            provenance,
+            snapshot,
+        } = client
+            .request(Request::Attach {
+                splint_id: splint,
+                incarnation: Some(incarnation),
+                scrollback_rows: 0,
+            })
+            .await?
+        else {
+            return Err(DispatchFailure::internal());
+        };
+        if subscription_id == 0 {
+            return Err(DispatchFailure::internal());
+        }
+        let received = provenance.incarnation;
+        let mut wait = Self {
+            subscription: Some(subscription_id),
+            sequence: 0,
+            splint,
+            retained: Retained::Terminal {
+                provenance,
+                snapshot: Box::new(snapshot),
+            },
+            until,
+            idle,
+            changed: Instant::now(),
+            finished: false,
+        };
+        if let Err(error) = dispatch::check_incarnation(Some(incarnation), Some(received)) {
+            wait.detach(client).await?;
+            return Err(error);
+        }
+        Ok(wait)
+    }
+
+    async fn detach(&mut self, client: &mut Client<'_>) -> Result<(), DispatchFailure> {
+        // The JS finally block still ends a wait if a fresh attach failed.
+        let Some(subscription_id) = self.subscription.take() else {
+            return Ok(());
+        };
+        match client.request(Request::Detach { subscription_id }).await? {
+            Response::Acknowledged => Ok(()),
+            _ => Err(DispatchFailure::internal()),
+        }
+    }
+
+    async fn advance(
+        &mut self,
+        client: &mut Client<'_>,
+        event: SubscriptionEvent,
+    ) -> Result<(), DispatchFailure> {
+        let Retained::Terminal { snapshot, .. } = &self.retained else {
+            return Err(DispatchFailure::internal());
+        };
+        let (revision, generation) = match &event {
+            SubscriptionEvent::ResyncRequired { current_revision } => (
+                snapshot.revision.max(*current_revision),
+                snapshot.history_generation,
+            ),
+            SubscriptionEvent::Update { update }
+                if update.scrollback.as_ref().is_some_and(|change| {
+                    !matches!(change.transition, HistoryTransition::Append { .. })
+                }) =>
+            {
+                update
+                    .validate_against(
+                        snapshot.revision,
+                        snapshot.history_generation,
+                        snapshot.columns,
+                        snapshot.rows,
+                    )
+                    .map_err(|_| DispatchFailure::internal())?;
+                let history = update
+                    .scrollback
+                    .as_ref()
+                    .ok_or_else(DispatchFailure::internal)?;
+                (update.revision, history.history_generation)
+            }
+            _ => {
+                return update_retained(
+                    &mut self.retained,
+                    ResourceUri::Terminal(self.splint),
+                    event,
+                )
+                .map_err(|()| DispatchFailure::internal());
+            }
+        };
+        // A clear, reflow or replacement invalidates the retained projection.
+        // Reauthorize the same process without extending the wait or polling.
+        let incarnation = snapshot.incarnation;
+        self.detach(client).await?;
+        *self = Self::attach(client, self.splint, incarnation, self.until, self.idle).await?;
+        let Retained::Terminal { provenance, .. } = &self.retained else {
+            return Err(DispatchFailure::internal());
+        };
+        if provenance.terminal_revision < revision || provenance.history_generation < generation {
+            return Err(DispatchFailure::internal());
+        }
+        Ok(())
+    }
+
     fn sample(
         &mut self,
         report: &mut Report,
@@ -101,40 +212,8 @@ impl Api<'_> {
             .saturating_duration_since(now)
             .saturating_sub(Duration::from_millis(25));
         let until = now + limit.unwrap_or(budget).min(budget);
-        let Response::Attached {
-            subscription_id,
-            provenance,
-            snapshot,
-        } = self
-            .client
-            .request(Request::Attach {
-                splint_id: splint,
-                incarnation: Some(incarnation),
-                scrollback_rows: 0,
-            })
-            .await?
-        else {
-            return Err(DispatchFailure::internal());
-        };
-        if subscription_id == 0 {
-            return Err(DispatchFailure::internal());
-        }
-        let received = provenance.incarnation;
-        let mut wait = Wait {
-            subscription: subscription_id,
-            sequence: 0,
-            splint,
-            retained: Retained::Terminal {
-                provenance,
-                snapshot: Box::new(snapshot),
-            },
-            until,
-            idle,
-            changed: Instant::now(),
-            finished: false,
-        };
-        let initial = dispatch::check_incarnation(Some(incarnation), Some(received))
-            .and_then(|()| wait.sample(report, false, false));
+        let mut wait = Wait::attach(&mut self.client, splint, incarnation, until, idle).await?;
+        let initial = wait.sample(report, false, false);
         self.wait = Some(wait);
         if initial.is_err() {
             self.end_wait().await?;
@@ -173,7 +252,7 @@ impl Api<'_> {
             };
             // A request may already have buffered events for an earlier
             // terminal subscription that has since been detached.
-            if subscription_id != wait.subscription {
+            if Some(subscription_id) != wait.subscription {
                 continue;
             }
             wait.sequence += 1;
@@ -191,28 +270,16 @@ impl Api<'_> {
                 }
                 _ => {}
             }
-            update_retained(
-                &mut wait.retained,
-                ResourceUri::Terminal(wait.splint),
-                event,
-            )
-            .map_err(|()| DispatchFailure::internal())?;
+            wait.advance(&mut self.client, event).await?;
             wait.changed = Instant::now();
-            return wait.sample(report, false, false);
+            let expired = wait.changed >= wait.until;
+            return wait.sample(report, expired, expired);
         }
     }
 
     pub(super) async fn end_wait(&mut self) -> Result<Value, DispatchFailure> {
-        let wait = self.wait.take().ok_or_else(invalid)?;
-        match self
-            .client
-            .request(Request::Detach {
-                subscription_id: wait.subscription,
-            })
-            .await?
-        {
-            Response::Acknowledged => Ok(Value::Null),
-            _ => Err(DispatchFailure::internal()),
-        }
+        let mut wait = self.wait.take().ok_or_else(invalid)?;
+        wait.detach(&mut self.client).await?;
+        Ok(Value::Null)
     }
 }
