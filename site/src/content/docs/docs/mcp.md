@@ -113,9 +113,9 @@ Lair and Dojo selectors in `policy.json` snapshot only descendants present when 
 
 ## Sending terminal input (`splinterm.input`)
 
-`splinterm.input` writes `text` as raw UTF-8 bytes unchanged, followed by any named `keys` in order. It never trims whitespace, translates LF to CR, or wraps text in bracketed paste.
+`splinterm.input` writes `text` as UTF-8 bytes unchanged, preserving whitespace and line endings without adding bracketed-paste markers.
 
-Always use `keys: ["enter"]` to submit a command or TUI prompt. Model tool arguments turn newlines into LF and often strip raw carriage returns (CR), whereas TUIs like Claude Code, Codex, and Pi treat LF as "insert newline" and only CR as "submit":
+**Check `tools/list` before using this example.** The v0.2.0 adapter accepts only `text` as input. If the `splinterm.input` schema advertises `keys`, the adapter sends them in order after any text. Use `keys: ["enter"]` to submit a command or TUI prompt. Applications such as Claude Code, Codex, and Pi can treat a line break (LF) as a new line and Enter (CR) as submit.
 
 ```json
 {
@@ -140,7 +140,9 @@ Supported named keys emit the exact bytes the graphical client sends:
 | `backspace` | DEL (`7f`) |
 | `ctrl-a` … `ctrl-z` | `01` … `1a` (`ctrl-c` is `03`) |
 
-Each call needs `text` (non-empty), `keys` (1–64 names), or both, up to 64 KiB total. Cursor/arrow keys aren't included yet because their sequences depend on terminal cursor-key mode. `accepted_bytes` reports bytes written to the PTY (`hello` + `enter` = 6), not whether the foreground program accepted them.
+Supply non-empty `text`, 1 to 64 `keys`, or both. The combined UTF-8 and key bytes must fit one daemon request. The adapter caps the total at 64 KiB and the daemon currently advertises a smaller limit of 16,384 bytes. An oversized call returns `invalid_argument` before sending any input. Shorten the input and reuse the same controller handle.
+
+Arrow keys depend on terminal cursor-key mode and are unavailable. `accepted_bytes` counts the bytes written (`hello` plus `enter` is six bytes). The foreground program may still reject the command.
 
 ## Reporting agent status
 
