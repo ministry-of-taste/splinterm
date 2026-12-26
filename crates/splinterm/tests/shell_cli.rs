@@ -42,20 +42,25 @@ fn generate(directory: &Path) -> PathBuf {
 
 fn fake_splinterm(directory: &Path) -> PathBuf {
     let path = directory.join("splinterm");
-    fs::write(&path, "#!/bin/bash\nprintf '%s\\0' \"$@\" > \"$CAPTURE\"\n").unwrap();
+    fs::write(&path, "#!/bin/sh\nprintf '%s\\0' \"$@\" > \"$CAPTURE\"\n").unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     path
 }
 
+fn bash(directory: &Path, integration: &Path, body: &str) -> Command {
+    // Resolve Bash before restricting the generated functions to our fixtures.
+    let mut command = Command::new("bash");
+    command
+        .args(["--noprofile", "--norc", "-c"])
+        .arg(format!("PATH=\"$TEST_PATH\"\n{body}"))
+        .env("INTEGRATION", integration)
+        .env("TEST_PATH", directory);
+    command
+}
+
 fn invoke(directory: &Path, integration: &Path, body: &str) -> (Output, Vec<String>) {
     let capture = directory.join("argv.bin");
-    let result = output(
-        Command::new("/bin/bash")
-            .args(["--noprofile", "--norc", "-c", body])
-            .env("INTEGRATION", integration)
-            .env("CAPTURE", &capture)
-            .env("PATH", directory),
-    );
+    let result = output(bash(directory, integration, body).env("CAPTURE", &capture));
     let argv = fs::read(&capture).map_or_else(
         |_| Vec::new(),
         |bytes| {
@@ -197,7 +202,7 @@ fn sourcing_reports_every_conflict_and_defines_none_of_the_new_functions() {
     let integration = generate(&directory);
     fake_splinterm(&directory);
     let executable_conflict = directory.join("sdl");
-    fs::write(&executable_conflict, "#!/bin/bash\nexit 0\n").unwrap();
+    fs::write(&executable_conflict, "#!/bin/sh\nexit 0\n").unwrap();
     fs::set_permissions(&executable_conflict, fs::Permissions::from_mode(0o755)).unwrap();
 
     let body = r#"
@@ -213,12 +218,7 @@ status=$?
 [[ -z $(type -t s 2>/dev/null) ]]
 [[ -z $(type -t sdlm 2>/dev/null) ]]
 "#;
-    let result = output(
-        Command::new("/bin/bash")
-            .args(["--noprofile", "--norc", "-c", body])
-            .env("INTEGRATION", &integration)
-            .env("PATH", &directory),
-    );
+    let result = output(&mut bash(&directory, &integration, body));
     assert!(result.status.success(), "{:?}", result.stderr);
     let stderr = String::from_utf8(result.stderr).unwrap();
     assert!(stderr.contains("sdl (file)"));

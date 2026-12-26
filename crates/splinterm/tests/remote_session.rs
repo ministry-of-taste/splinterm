@@ -200,7 +200,7 @@ async fn stalled_relay_negotiation_times_out_and_reaps_the_child() {
     let stalled = directory.join("ssh-stalled");
     fs::write(
         &stalled,
-        "#!/usr/bin/python3\nimport os,time\nopen(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'pid'), 'w').write(str(os.getpid()))\ntime.sleep(30)\n",
+        "#!/usr/bin/env python3\nimport os,time\nopen(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'pid'), 'w').write(str(os.getpid()))\ntime.sleep(30)\n",
     )
     .unwrap();
     fs::set_permissions(&stalled, fs::Permissions::from_mode(0o700)).unwrap();
@@ -850,5 +850,5 @@ fn incoming_channel_budget_covers_one_maximum_private_frame() {
 fn fake_ssh_script_has_no_shell_interpolated_profile_values() {
     assert!(!FAKE_SSH.contains("eval"));
     assert!(!FAKE_SSH.contains("shell=True"));
-    assert!(FAKE_SSH.starts_with("#!/usr/bin/python3\n"));
+    assert!(FAKE_SSH.starts_with("#!/usr/bin/env python3\n"));
 }

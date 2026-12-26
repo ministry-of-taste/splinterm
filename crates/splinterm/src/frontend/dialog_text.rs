@@ -1319,7 +1319,7 @@ mod tests {
     #[test]
     fn wrapping_keeps_inner_spaces_indents_and_splits_only_overlong_words() {
         let key = DialogLine::hint("[D / Esc / Enter  Cancel]     [G  Proceed]");
-        assert_eq!(wrap_line(&key, 80), [key.text.clone()]);
+        assert_eq!(wrap_line(&key, 80), [key.text.as_str()]);
         assert_eq!(
             wrap_line(&key, 30),
             ["[D / Esc / Enter  Cancel]", "[G  Proceed]"]

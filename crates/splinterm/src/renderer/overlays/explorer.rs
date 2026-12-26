@@ -125,7 +125,7 @@ pub(crate) fn lair_explorer_rail_width(chrome_cell: u32, scale_120: u32) -> u32 
     let buffer = chrome_cell
         .saturating_mul(RAIL_CELLS)
         .saturating_add(border.saturating_mul(RAIL_BAR_AND_BORDER));
-    let slack = u32::from(scale_120 % 120 != 0);
+    let slack = u32::from(!scale_120.is_multiple_of(120));
     RAIL_WIDTH.max(
         buffer
             .saturating_mul(120)
@@ -227,7 +227,7 @@ impl LairExplorerMetrics {
         buffer
             .saturating_mul(120)
             .div_ceil(self.scale_120)
-            .saturating_add(u32::from(self.scale_120 % 120 != 0))
+            .saturating_add(u32::from(!self.scale_120.is_multiple_of(120)))
     }
 
     /// An action target's width in logical px: its word in measured chrome

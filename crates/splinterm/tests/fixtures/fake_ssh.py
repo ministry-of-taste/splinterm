@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 import json, os, struct, sys
 
 base = os.path.dirname(os.path.realpath(sys.argv[0]))

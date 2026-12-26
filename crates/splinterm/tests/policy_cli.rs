@@ -7,7 +7,13 @@ use std::{
 };
 
 fn binary() -> Command {
-    Command::new(env!("CARGO_BIN_EXE_splinterm"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_splinterm"));
+    // Only the fake systemctl may use the host's tools. Never let a
+    // missing fixture fall through to the real service manager.
+    command
+        .env("PATH", "/nonexistent")
+        .env("SPLINTERM_TEST_PATH", env::var_os("PATH").unwrap());
+    command
 }
 
 fn test_directory(label: &str) -> PathBuf {
@@ -100,18 +106,10 @@ fn policy_reload_invokes_only_the_canonical_user_unit() {
     .unwrap();
     fs::set_permissions(&systemctl, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let existing_path = env::var_os("PATH").unwrap_or_default();
     let reloaded = output(
         binary()
             .args(["policy", "reload"])
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    directory.display(),
-                    PathBuf::from(existing_path).display()
-                ),
-            )
+            .env("PATH", &directory)
             .env("SPLINTERM_TEST_RECORD", &record),
     );
     assert!(reloaded.status.success(), "{:?}", reloaded.stderr);
@@ -181,8 +179,9 @@ fn reset_backup_failure_restarts_service_and_preserves_state() {
 set -eu
 printf '%s\n' "$*" >>"$SPLINTERM_TEST_RECORD"
 if [ "$2" = start ]; then
+  PATH="$SPLINTERM_TEST_PATH"
   mkdir -p "$XDG_RUNTIME_DIR/splinterm"
-  /usr/bin/python -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$XDG_RUNTIME_DIR/splinterm/splinterd.sock"
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$XDG_RUNTIME_DIR/splinterm/splinterd.sock"
 fi
 "#,
     )
@@ -192,7 +191,7 @@ fi
     let reset = output(
         binary()
             .args(["reset", "--yes"])
-            .env("PATH", format!("{}:/usr/bin", fake_bin.display()))
+            .env("PATH", &fake_bin)
             .env("XDG_STATE_HOME", &state_home)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("SPLINTERM_TEST_RECORD", &record),
@@ -229,7 +228,7 @@ fn reset_start_failure_reports_the_completed_backup() {
     let reset = output(
         binary()
             .args(["reset", "--yes"])
-            .env("PATH", format!("{}:/usr/bin", fake_bin.display()))
+            .env("PATH", &fake_bin)
             .env("XDG_STATE_HOME", &state_home)
             .env("XDG_RUNTIME_DIR", &runtime),
     );
@@ -266,10 +265,11 @@ fn reset_is_one_guarded_stop_backup_start_sequence() {
         r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >>"$SPLINTERM_TEST_RECORD"
+PATH="$SPLINTERM_TEST_PATH"
 if [ "$2" = stop ]; then
   rm -f "$SPLINTERM_SOCKET"
 elif [ "$2" = start ]; then
-  /usr/bin/python -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$SPLINTERM_SOCKET"
+  python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1]); s.close()' "$SPLINTERM_SOCKET"
 fi
 "#,
     )
@@ -279,7 +279,7 @@ fi
     let reset = output(
         binary()
             .args(["reset", "--yes"])
-            .env("PATH", format!("{}:/usr/bin", fake_bin.display()))
+            .env("PATH", &fake_bin)
             .env("XDG_STATE_HOME", &state_home)
             .env("XDG_RUNTIME_DIR", &runtime)
             .env("SPLINTERM_SOCKET", &socket)

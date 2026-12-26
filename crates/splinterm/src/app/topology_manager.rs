@@ -1324,7 +1324,7 @@ fn saved_layout_preview(
         leaves(&label, &shown.root, restoring, home, &mut lines);
     }
     if let Some(provenance) = &lair.provenance {
-        lines.push(format!("Origin: {}", single_line(&provenance.to_string())));
+        lines.push(format!("Origin: {}", single_line(provenance)));
     }
     lines.push(
         "Not restored: scrollback, running programs' state, shell state, environment, clipboard, images."

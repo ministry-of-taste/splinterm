@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$(realpath "$0")")"
+# Keep previews offline even on NixOS hosts without Python on PATH.
+if ! command -v python3 >/dev/null && command -v nix >/dev/null; then
+    case " $* " in
+        *" --plan "*|*" --help "*|*" -h "*)
+            exec nix shell --offline nixpkgs#python3 -c python3 tools/dev.py "$@" ;;
+    esac
+    exec nix develop --no-write-lock-file --command python3 tools/dev.py "$@"
+fi
+exec python3 tools/dev.py "$@"

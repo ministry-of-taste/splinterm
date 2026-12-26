@@ -2184,15 +2184,6 @@ mod tests {
             .expect("a shell")
     }
 
-    /// Run only under its own name; see `system_shell`.
-    fn system_sleep() -> &'static Path {
-        ["/usr/bin/sleep", "/bin/sleep"]
-            .into_iter()
-            .map(Path::new)
-            .find(|path| path.is_file())
-            .expect("a sleep executable")
-    }
-
     fn scratch_prefix() -> InstallPrefix {
         // Parallel tests can read the same clock value.
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2398,7 +2389,7 @@ mod tests {
         let mut child = spawn_owned(
             Command::new(&client)
                 .arg("-c")
-                .arg(format!("read line; exec {} 30", system_sleep().display()))
+                .arg("read line; exec sleep 30")
                 .stdin(Stdio::piped()),
         );
         let pid = child.pid();
@@ -2635,7 +2626,7 @@ mod tests {
 
     #[test]
     fn a_pidfd_for_another_or_exited_process_fails_closed() {
-        let mut child = Command::new(system_sleep()).arg("30").spawn().unwrap();
+        let mut child = Command::new("sleep").arg("30").spawn().unwrap();
         let child_pid = child.id();
         let pidfd = rustix::process::pidfd_open(
             rustix::process::Pid::from_raw(i32::try_from(child_pid).unwrap()).unwrap(),

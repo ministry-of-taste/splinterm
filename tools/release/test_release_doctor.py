@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -82,6 +83,22 @@ class ReleaseDoctorTests(unittest.TestCase):
             errors = MODULE.check_markdown(root)
             self.assertTrue(any("missing local link" in error for error in errors))
             self.assertTrue(any("prohibited private path" in error for error in errors))
+
+    def test_worktree_checks_new_markdown_without_reading_deleted_or_ignored_files(self) -> None:
+        with tempfile.TemporaryDirectory() as value:
+            root = Path(value)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "old.md").touch()
+            subprocess.run(["git", "add", "old.md"], cwd=root, check=True)
+            (root / "old.md").unlink()
+            (root / ".gitignore").write_text("ignored.md\n")
+            for name in ["new page.md", "ignored.md"]:
+                (root / name).write_text("[missing](missing.md)")
+            self.assertEqual(MODULE.markdown_files(root), [root / "old.md"])
+            self.assertEqual(
+                MODULE.check_markdown(root, worktree=True),
+                ["new page.md has missing local link: missing.md"],
+            )
 
     def test_generated_srcinfo_is_compared_when_makepkg_exists(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")

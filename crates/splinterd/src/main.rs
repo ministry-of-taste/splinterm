@@ -16843,8 +16843,7 @@ fn terminal_transaction_bytes(frame: &ServerFrame) -> usize {
     const _: () = assert!(
         BYTES_PER_BODY_BYTE >= 3
             && TERMINAL_TRANSACTION_MEMORY_BYTES
-                % splinterm_protocol::MAX_TERMINAL_TRANSACTION_BYTES
-                == 0
+                .is_multiple_of(splinterm_protocol::MAX_TERMINAL_TRANSACTION_BYTES)
     );
     struct ByteCount(usize);
     impl std::io::Write for ByteCount {

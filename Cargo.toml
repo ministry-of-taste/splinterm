@@ -66,6 +66,10 @@ wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
 [profile.test]
 debug = 0
 
+# The handoff tests repeatedly verify entire daemon executables.
+[profile.test.package.sha2]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

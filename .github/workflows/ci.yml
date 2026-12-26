@@ -99,7 +99,7 @@ jobs:
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - run: cargo fmt --all --check
-      - run: shellcheck install.sh tools/package/build-local-package.sh tools/package/upgrade-local-package.sh tools/testbed/omarchy-vm.sh tools/agents/provision-arch-worker.sh
+      - run: shellcheck dev install.sh tools/package/build-local-package.sh tools/package/upgrade-local-package.sh tools/testbed/omarchy-vm.sh tools/agents/provision-arch-worker.sh
       - run: cargo clippy --frozen --workspace --all-targets -- -D warnings
 
   workspace-tests:
@@ -121,6 +121,7 @@ jobs:
           mkdir -p "$font_dir"
           for style in Regular Bold Italic BoldItalic; do
             curl --fail --location --silent --show-error \
+              --retry 3 --retry-max-time 30 --max-time 60 \
               "$base/$style/JetBrainsMonoNerdFont-$style.ttf" \
               --output "$font_dir/JetBrainsMonoNerdFont-$style.ttf"
           done
@@ -175,7 +176,7 @@ jobs:
               -- --test-threads=1
           } 2>&1 | tee -a workspace-tests.log
       - name: Upload focused workspace failure evidence
-        if: ${{ failure() }}
+        if: ${{ failure() && hashFiles('workspace-tests.log') != '' }}
         uses: actions/upload-artifact@v6
         with:
           name: workspace-test-failure-${{ github.run_id }}
@@ -266,12 +267,14 @@ jobs:
         run: |
           set -o pipefail
           python -m unittest \
+            tools/test_dev.py \
             tools/automation/test_dojo_picker.py \
             tools/testbed/test_font_fixture.py \
             tools/testbed/test_guest_window.py \
             tools/testbed/test_handoff_vm_acceptance.py \
             tools/testbed/test_omarchy_vm.py \
             tools/testbed/test_qmp_input.py \
+            tools/testbed/test_splinterm_test.py \
             tools/package/test_release_manifest.py \
             tools/package/test_installer_safety.py \
             tools/package/test_package_provenance.py \

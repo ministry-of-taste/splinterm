@@ -42,7 +42,29 @@
           pkgs = import nixpkgs { inherit system; };
         in
         {
-          default = pkgs.mkShell { inputsFrom = [ self.packages.${system}.default ]; };
+          default = pkgs.mkShell {
+            inputsFrom = [ self.packages.${system}.default ];
+            packages = with pkgs; [
+              clippy
+              dbus
+              rustfmt
+              shellcheck
+              nodejs_22
+              (python3.withPackages (ps: [
+                ps.jsonschema
+                ps.referencing
+                ps.pillow
+                ps.pytest
+              ]))
+            ];
+            FONTCONFIG_FILE = pkgs.makeFontsConf {
+              fontDirectories = with pkgs; [
+                nerd-fonts.jetbrains-mono
+                noto-fonts-cjk-sans
+                noto-fonts-color-emoji
+              ];
+            };
+          };
         }
       );
 

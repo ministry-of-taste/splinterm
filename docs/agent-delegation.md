@@ -1,8 +1,53 @@
-# Remote agent delegation
+# Agent delegation
 
-Claude Code and Pi can offload bounded work through the same CLI:
-`tools/agents/remote`. The parent remains the coordinator; the remote process is
-an explicitly assigned delegate, not another autonomous coordinator.
+## Assignment and review
+
+These rules apply to local and remote work under [AGENTS.md](../AGENTS.md) §1.
+The parent owns scope, approvals, acceptance and publication. Keep one writer
+per task across tools and machines. Give every child a role, a bounded task,
+the files it may read or edit, acceptance criteria and the validation command.
+Announce those details before launch and report scope, outcome and limitations
+afterward. Do not introduce a second confirmation step.
+
+Before launching a reviewer or verifier, the parent must do the following.
+
+1. Finish a coherent milestone. Debug it, inspect the actual diff and address
+   obvious missing cases, error handling, cleanup and requirement mismatches.
+2. Pass the relevant focused tests, formatting, lint and `git diff --check`,
+   or identify and bound the known failure in the review request.
+3. Check that every referenced file and artifact exists and is readable.
+   Supply the evidence or a bounded reading list, exact commands permitted,
+   constraints and the decision required. Allow enough time and tools to finish.
+4. Ask fresh reviewers for blockers and fixes worth making in this milestone.
+   Keep scouts and reviewers read-only. If any prerequisite is missing, the
+   parent continues the work before requesting review.
+
+Timeout, crash, inaccessible inputs, exhausted tools or incomplete work count
+as execution failures. A reviewer who identifies defects or rejects a milestone
+has completed the review. Apply in-scope fixes in the owning worktree, repeat
+the appropriate non-graphical checks and ask only when §1.2 or §2.4 applies.
+For a watchdog warning, reconstruct authorization from the whole conversation,
+including messages around the event. Report false positives and proceed only
+within the authority actually granted.
+
+## Remote assignments
+
+Also specify the exact source commit and runtime limit. Use a private,
+job-owned checkout and durable job identity. Never repurpose, clean or sync
+an existing checkout with changes the job does not own. After a disconnect,
+query the original job before retrying. Preserve command exit codes separately
+from model reports. Submission or a zero exit alone cannot establish acceptance.
+
+Children may neither delegate recursively nor escalate permissions. Return
+blockers to the coordinator. A remote writer would need exclusive ownership
+of that task. The current runner disables writing. Validators may run only
+declared Cargo checks in the build sandbox under a configured restricted UID.
+Pi gets no shell or write tools. Its read tools provide no filesystem isolation.
+The credential-bearing model process remains unsuitable for hostile tasks.
+Keep VM credentials and graphics with the coordinator. Never grant children
+unrestricted SSH, QMP, desktop sockets or sudo to bypass those boundaries.
+
+Claude Code and Pi use the same CLI, `tools/agents/remote`.
 
 ## Current boundary
 
