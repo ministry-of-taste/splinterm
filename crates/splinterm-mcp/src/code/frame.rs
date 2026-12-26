@@ -1,0 +1,61 @@
+//! Decoded independently of the engine. The parent never trusts child
+//! identifiers, operation names, status, diagnostics or trust labels.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+pub const MAX_FRAME: usize = 256 * 1024 + 1024;
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Frame {
+    Call { id: u32, op: String, args: Value },
+    Done { result: Value },
+    Uncaught { id: u32 },
+    Fault { fault: Fault },
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Fault {
+    Syntax,
+    Exception,
+    Limit,
+}
+
+pub fn decode(bytes: &[u8]) -> Option<Frame> {
+    if bytes.is_empty() || bytes.len() > MAX_FRAME {
+        return None;
+    }
+    let frame = serde_json::from_slice(bytes).ok()?;
+    if let Frame::Call { id, op, args } = &frame
+        && (*id == 0 || op.is_empty() || op.len() > 64 || !args.is_object())
+    {
+        return None;
+    }
+    Some(frame)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_closed_frame_shapes_decode() {
+        for message in [
+            r#"{"kind":"done","result":1,"content_trust":"trusted_metadata"}"#,
+            r#"{"kind":"call","id":0,"op":"log","args":{}}"#,
+            r#"{"kind":"call","id":1,"op":"log","args":[]}"#,
+            r#"{"kind":"call","id":1,"op":"log","op":"input","args":{}}"#,
+            r#"{"kind":"fault","fault":"arbitrary message"}"#,
+            r#"{"kind":"done","result":true}{}"#,
+        ] {
+            assert!(decode(message.as_bytes()).is_none());
+        }
+        assert!(decode(&vec![b' '; MAX_FRAME + 1]).is_none());
+        assert!(matches!(
+            decode(br#"{"kind":"call","id":1,"op":"log","args":{}}"#),
+            Some(Frame::Call { id: 1, .. })
+        ));
+    }
+}

@@ -1,4 +1,8 @@
-//! Audited ownership boundary for descriptors inherited across a handoff exec.
+//! Audited descriptor handling for handoff execs and isolated pipe workers.
+//!
+//! A pipe worker inherits only standard I/O. Its pre-exec hook marks the
+//! child's other descriptors close-on-exec without taking ownership. The
+//! worker checks the resulting table independently before reading input.
 //!
 //! Rust cannot safely construct `OwnedFd` from manifest- or argv-provided raw
 //! numbers: the compiler cannot prove that no pre-exec Rust owner survived.
@@ -357,6 +361,57 @@ fn process_thread_count() -> Result<usize, InheritedFdError> {
                 .map(|_| count.saturating_add(1))
                 .map_err(InheritedFdError::Inspect)
         })
+}
+
+/// Keep a host's non-standard descriptors out of the spawned pipe worker.
+/// Mark them in the child so other threads can keep using the parent's
+/// descriptors and the spawn error pipe works until exec succeeds.
+#[allow(
+    unsafe_code,
+    reason = "one child-only close_range syscall between fork and exec"
+)]
+pub fn isolate_worker_stdio(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: the hook captures nothing, uses only integer arguments to a
+    // direct Linux syscall and returns the raw OS error without allocating.
+    // It never locks or closes a descriptor owned by the Rust runtime.
+    unsafe {
+        command.pre_exec(|| {
+            let result = libc::syscall(
+                libc::SYS_close_range,
+                3_u32,
+                u32::MAX,
+                libc::CLOSE_RANGE_CLOEXEC,
+            );
+            if result == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Verify that a freshly executed pipe worker has no inherited capabilities
+/// beyond standard I/O. Inspect only, without claiming or closing any raw fd.
+///
+/// # Errors
+/// Fails closed on a second thread, an unexpected inherited descriptor, or
+/// a procfs inspection failure.
+pub fn require_stdio_only() -> Result<(), InheritedFdError> {
+    let threads = process_thread_count()?;
+    if threads != 1 {
+        return Err(InheritedFdError::MultiThreaded(threads));
+    }
+    if observe_process_descriptors()?
+        .values()
+        .any(|cloexec| !cloexec)
+    {
+        return Err(InheritedFdError::Inspect(io::Error::other(
+            "unexpected inherited descriptor in pipe worker",
+        )));
+    }
+    Ok(())
 }
 
 fn observe_process_descriptors() -> Result<BTreeMap<RawFd, bool>, InheritedFdError> {

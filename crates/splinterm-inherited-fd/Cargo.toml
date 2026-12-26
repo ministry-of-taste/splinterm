@@ -13,6 +13,7 @@ repository.workspace = true
 test-support = []
 
 [dependencies]
+libc.workspace = true
 rustix.workspace = true
 thiserror.workspace = true
 
