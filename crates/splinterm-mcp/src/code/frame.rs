@@ -24,6 +24,33 @@ pub enum Op {
     WaitFor,
     WaitNext,
     WaitEnd,
+    Acquire,
+    Transfer,
+    Decide,
+    Release,
+    Input,
+    Resize,
+    Transfers,
+    RequestAccess,
+    AuthorizationStatus,
+    Audit,
+    Kill,
+    Revoke,
+    Close,
+    CloseDojo,
+    Status,
+    Relaunch,
+    Restore,
+    RestoreLair,
+    RestoreDojo,
+    CreateLair,
+    NewDojo,
+    Split,
+    Rename,
+    RenameDojo,
+    RenameLair,
+    SetRatio,
+    SetDefaultFocus,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,10 +75,17 @@ pub fn decode(bytes: &[u8]) -> Option<Frame> {
         return None;
     }
     let frame = serde_json::from_slice(bytes).ok()?;
-    if let Frame::Call { id, args, .. } = &frame
-        && (*id == 0 || !args.is_object())
-    {
-        return None;
+    if let Frame::Call { id, op, args } = &frame {
+        let fields = args.as_object()?;
+        if *id == 0
+            || match op {
+                Op::Log | Op::Sleep => fields.len() != 1,
+                Op::WaitNext | Op::WaitEnd => !fields.is_empty(),
+                _ => false,
+            }
+        {
+            return None;
+        }
     }
     Some(frame)
 }
@@ -67,6 +101,8 @@ mod tests {
             r#"{"kind":"call","id":1,"op":"unknown","args":{}}"#,
             r#"{"kind":"call","id":0,"op":"log","args":{}}"#,
             r#"{"kind":"call","id":1,"op":"log","args":[]}"#,
+            r#"{"kind":"call","id":1,"op":"sleep","args":{"ms":0,"other":true}}"#,
+            r#"{"kind":"call","id":2,"op":"waitEnd","args":{"subscription_id":3}}"#,
             r#"{"kind":"call","id":1,"op":"log","op":"input","args":{}}"#,
             r#"{"kind":"fault","fault":"arbitrary message"}"#,
             r#"{"kind":"done","result":true}{}"#,

@@ -8914,3 +8914,146 @@ async fn an_agent_dojo_is_granted_to_exactly_one_of_two_relayed_windows() {
     .await
     .expect("the agent Dojo offer scenario timed out");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_delivers_transfer_offers_to_the_owner_only_and_releases_the_grant() {
+    use serde_json::json;
+    use splinterm_mcp::code::test_run;
+
+    time::timeout(TEST_TIMEOUT, async {
+        let daemon = Daemon::start().await;
+        let mut admin = daemon.connect().await;
+        let Response::LairCreated {lair, incarnation, ..} = admin.request(Request::CreateLair {
+            expected_topology_revision: TopologyRevision::default(),
+            name:"Code control".to_owned(),
+            launch:LaunchParameters {
+                cwd:daemon.runtime.clone(), command:vec!["/bin/sh".into(),"-c".into(),"exec cat".into()],
+                shell:None, login_shell:false, scrollback_lines:100,
+            },
+            generated_name:false,
+        }).await else {panic!("failed to create the control target")};
+        let splint = lair.dojos[0].default_focus;
+        let pane = json!({"splint_id":splint.to_string(), "incarnation":incarnation,"modes":["input","resize"]});
+        test_run(&daemon.socket, async |owner| {
+            let held = owner.call("acquire", pane.clone()).await.unwrap();
+            let control = json!({"controller_handle":held});
+            let mut first = None;
+            for decision in ["deny", "accept"] {
+                test_run(&daemon.socket, async |requester| {
+                    let transfer = requester.call("transfer",pane.clone());
+                    let resolve = async {
+                        let offer = loop {
+                            let pending = owner.call("transfers",control.clone()).await.unwrap();
+                            if let Some(offer) = pending[0]["id"].as_str(){break offer.to_owned()}
+                            time::sleep(Duration::from_millis(5)).await;
+                        };
+                        assert!(offer.starts_with("xfer_"));
+                        let choose = |id: &str| json!({"controller_handle":held,"transfer_handle":id,"decision":decision});
+                        if let Some(old) = first.as_deref() {
+                            assert_ne!(old,offer);
+                            assert_eq!(owner.call("decide",choose(old)).await,Err("controller_unavailable"));
+                        }
+                        owner.call("decide",choose(&offer)).await.unwrap();
+                        first = Some(offer);
+                    };
+                    let (result, ()) = tokio::join!(transfer, resolve);
+                    if decision == "deny" {
+                        assert_eq!(result,Err("control_transfer_unavailable"));
+                        assert_eq!(owner.call("transfers",control.clone()).await.unwrap(),json!([]));
+                        return;
+                    }
+                    let granted = result.unwrap();
+                    assert_ne!(granted,held);
+                    let send = |token:&serde_json::Value| json!({"controller_handle":token,
+                        "splint_id":splint.to_string(),"incarnation":incarnation,"text":"new-owner","keys":["enter"]});
+                    assert_eq!(owner.call("input",send(&held)).await,Err("controller_unavailable"));
+                    assert_eq!(requester.call("input",send(&held)).await,Err("controller_unavailable"));
+                    requester.call("input",send(&granted)).await.unwrap();
+                    visible_snapshot_until(&mut admin,splint,incarnation,"new-owner").await;
+                    requester.call("release",json!({"controller_handle":granted})).await.unwrap();
+                }).await;
+            }
+            owner.call("release",control).await.unwrap();
+            admin.acquire_control(splint, incarnation).await;
+        }).await;
+        daemon.shutdown();
+    }).await.expect("Code Mode transfer scenario timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_checks_mutation_targets_and_confirmation_before_commit() {
+    use serde_json::json;
+    use splinterm_mcp::code::test_run;
+    time::timeout(TEST_TIMEOUT, async {
+        let daemon = Daemon::start().await;
+        let mut setup = daemon.connect().await;
+        test_run(&daemon.socket, async |api| {
+            let created = api
+                .call(
+                    "createLair",
+                    json!({"name":"Lifecycle","argv":["/bin/sh"],"cwd":daemon.runtime}),
+                )
+                .await
+                .unwrap();
+            let data = &created["data"];
+            let id = &data["splint_id"];
+            let splint: SplintId = id.as_str().unwrap().parse().unwrap();
+            let inc = data["incarnation"].as_u64().unwrap();
+            let stale = json!({"splint_id":id,"incarnation":inc+1});
+            let pane = json!({"splint_id":id,"incarnation":inc});
+            let revision = setup.topology_revision().await;
+            for (op, fields) in [
+                ("rename", json!({"title":"wrong"})),
+                ("close", json!({"confirm":true})),
+                ("setDefaultFocus", json!({"dojo_id":data["dojo_id"]})),
+                (
+                    "split",
+                    json!({"axis":"horizontal","side":"after","ratio":0.5}),
+                ),
+                ("kill", json!({"confirm":true})),
+                ("relaunch", json!({"argv":["/bin/sh"]})),
+                ("restore", json!({})),
+                ("setRatio", json!({"ratio":0.4})),
+            ] {
+                let mut args = stale.clone();
+                args.as_object_mut()
+                    .unwrap()
+                    .extend(fields.as_object().unwrap().clone());
+                assert_eq!(api.call(op, args).await, Err("stale_incarnation"), "{op}");
+            }
+            for op in ["kill", "close", "closeDojo", "revoke"] {
+                for confirm in [json!(false), json!("true"), json!(1), json!(null)] {
+                    let mut args = pane.clone();
+                    args["confirm"] = confirm;
+                    assert_eq!(
+                        api.call(op, args).await,
+                        Err("confirmation_required"),
+                        "{op}"
+                    );
+                }
+            }
+            assert_eq!(setup.topology_revision().await, revision);
+            assert_eq!(setup.live_incarnation(splint).await, inc);
+            let mut rename = pane.clone();
+            rename["title"] = json!("new name");
+            api.call("rename", rename).await.unwrap();
+            assert_eq!(
+                api.call("splint", pane.clone()).await.unwrap()["data"]["title"],
+                "new name"
+            );
+            let mut kill = pane.clone();
+            kill["confirm"] = json!(true);
+            api.call("kill", kill).await.unwrap();
+            wait_for_exited_lifecycle(&mut setup, splint).await;
+            let mut launch = pane.clone();
+            launch["argv"] = json!(["/bin/sh"]);
+            let replacement = api.call("relaunch", launch).await.unwrap();
+            assert_ne!(replacement["resource"]["incarnation"], inc);
+            assert_eq!(api.call("screen", pane).await, Err("stale_incarnation"));
+        })
+        .await;
+        daemon.shutdown();
+    })
+    .await
+    .expect("Code Mode lifecycle scenario timed out");
+}

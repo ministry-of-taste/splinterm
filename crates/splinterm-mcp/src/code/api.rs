@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 
 use super::{Op, Report, invalid, wait::Wait};
 use crate::{
+    control::run::RunControls,
     dispatch::{self, Client, CursorRegistry, DispatchFailure},
     tools,
 };
@@ -15,6 +16,8 @@ pub(super) struct Api<'a> {
     pub(super) client: Client<'a>,
     pub(super) cursors: &'a Mutex<CursorRegistry>,
     pub(super) wait: Option<Wait>,
+    pub(super) controls: RunControls,
+    requested: bool,
 }
 
 pub(super) fn target(arguments: &mut Value) -> Result<u64, DispatchFailure> {
@@ -40,7 +43,21 @@ pub(super) fn lair_hint(args: &mut Value) -> Result<(), DispatchFailure> {
     Ok(())
 }
 
-pub(super) fn validate(tool: &str, args: &Value) -> Result<(), DispatchFailure> {
+pub(crate) fn validate(tool: &str, args: &Value) -> Result<(), DispatchFailure> {
+    if tools::requires_confirmation(tool) && args["confirm"] != true {
+        return Err(DispatchFailure::new(
+            "confirmation_required",
+            "pass {confirm:true} to confirm this destructive operation",
+            false,
+        ));
+    }
+    if args
+        .get("incarnation")
+        .and_then(Value::as_u64)
+        .is_some_and(|n| n > 9_007_199_254_740_991)
+    {
+        return Err(invalid());
+    }
     tools::validate_arguments(tool, args).map_err(|_| invalid())
 }
 
@@ -55,7 +72,64 @@ pub(super) fn checked_output(
     Ok(value)
 }
 
-impl Api<'_> {
+impl<'a> Api<'a> {
+    pub(super) fn new(client: Client<'a>, cursors: &'a Mutex<CursorRegistry>) -> Self {
+        Self {
+            client,
+            cursors,
+            wait: None,
+            controls: RunControls::default(),
+            requested: false,
+        }
+    }
+
+    fn mutation(&mut self, op: Op, args: &mut Value) -> Result<&'static str, DispatchFailure> {
+        let tool = match op {
+            Op::AuthorizationStatus
+            | Op::Split
+            | Op::Relaunch
+            | Op::Restore
+            | Op::Close
+            | Op::Rename
+            | Op::SetRatio
+            | Op::SetDefaultFocus => {
+                self.client.incarnation = Some(target(args)?);
+                match op {
+                    Op::AuthorizationStatus => "splinterm.authorization_status",
+                    Op::Split => "splinterm.split_splint",
+                    Op::Relaunch => "splinterm.relaunch_splint",
+                    Op::Restore => "splinterm.restore_splint",
+                    Op::Close => "splinterm.close_splint",
+                    Op::Rename => "splinterm.rename_splint",
+                    Op::SetRatio => "splinterm.set_split_ratio",
+                    _ => "splinterm.set_dojo_default_focus",
+                }
+            }
+            Op::RequestAccess => {
+                if self.requested {
+                    return Err(super::limit());
+                }
+                lair_hint(args)?;
+                validate("splinterm.request_lair_access", args)?;
+                self.requested = true;
+                "splinterm.request_lair_access"
+            }
+            Op::Audit => "splinterm.inspect_audit",
+            Op::Revoke => "splinterm.revoke_access",
+            Op::CreateLair => "splinterm.create_lair",
+            Op::NewDojo => "splinterm.new_dojo",
+            Op::RestoreDojo => "splinterm.restore_dojo",
+            Op::RestoreLair => "splinterm.restore_lair",
+            Op::CloseDojo => "splinterm.close_dojo",
+            Op::Kill => "splinterm.kill_splint",
+            Op::RenameLair => "splinterm.rename_lair",
+            Op::RenameDojo => "splinterm.rename_dojo",
+            Op::Status => "splinterm.report_agent_status",
+            _ => return Err(invalid()),
+        };
+        Ok(tool)
+    }
+
     pub(super) async fn call(
         &mut self,
         report: &mut Report,
@@ -108,7 +182,19 @@ impl Api<'_> {
             Op::WaitFor => return self.start_wait(report, args).await,
             Op::WaitNext => return self.next_wait(report).await,
             Op::WaitEnd => return self.end_wait().await,
-            Op::Sleep | Op::Log => return Err(invalid()),
+            Op::Acquire
+            | Op::Transfer
+            | Op::Input
+            | Op::Resize
+            | Op::Transfers
+            | Op::Decide
+            | Op::Release => {
+                return self
+                    .controls
+                    .call(&mut self.client, op, args, report.calls.last_mut())
+                    .await;
+            }
+            _ => self.mutation(op, &mut args)?,
         };
         validate(tool, &args)?;
         let output = dispatch::dispatch_on(tool, &args, &mut self.client, self.cursors).await?;

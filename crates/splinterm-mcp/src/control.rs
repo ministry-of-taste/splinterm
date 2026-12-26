@@ -1,3 +1,5 @@
+pub(crate) mod run;
+
 use std::{
     collections::{HashMap, VecDeque, hash_map::RandomState},
     hash::BuildHasher,
@@ -49,14 +51,14 @@ macro_rules! after_unanswered_transfer {
 
 /// A denied transfer respects the person's answer (operator decision
 /// 2026-10-28): no retry or takeover unless they agree.
-const TRANSFER_DENIED: &str = "the pane's controller denied the transfer; do not ask again or take the pane unless the person tells you to. If they do: call request_control_transfer and have them press Ctrl+Shift+Y (the default key) in that pane within 15 seconds, or, with a Look and type or Manage grant, call acquire_control with takeover: true";
-const TRANSFER_CANCELLED: &str = after_unanswered_transfer!(
+pub(crate) const TRANSFER_DENIED: &str = "the pane's controller denied the transfer; do not ask again or take the pane unless the person tells you to. If they do: call request_control_transfer and have them press Ctrl+Shift+Y (the default key) in that pane within 15 seconds, or, with a Look and type or Manage grant, call acquire_control with takeover: true";
+pub(crate) const TRANSFER_CANCELLED: &str = after_unanswered_transfer!(
     "the transfer was cancelled before an answer, as when control of the pane changed"
 );
-const TRANSFER_TIMED_OUT: &str =
+pub(crate) const TRANSFER_TIMED_OUT: &str =
     after_unanswered_transfer!("nobody answered the transfer within 15 seconds");
 /// A transfer request or takeover no grant covers (Plan 0067 M4).
-const TAKEOVER_NEEDS_GRANT: &str = "this needs a Look and type or Manage grant for this Splint's Lair; call request_lair_access with level look_and_type";
+pub(crate) const TAKEOVER_NEEDS_GRANT: &str = "this needs a Look and type or Manage grant for this Splint's Lair; call request_lair_access with level look_and_type";
 
 #[derive(Debug, Clone)]
 struct Metadata {
@@ -109,39 +111,21 @@ struct TransferEntry {
 }
 
 #[derive(Debug)]
-struct State {
-    controllers: HashMap<String, ControllerEntry>,
-    transfers: HashMap<String, TransferEntry>,
-    /// Handles whose daemon connection ended, as when splinterd is upgraded:
-    /// the daemon released their authority, so they stay invalid. Newest last.
-    expired: VecDeque<String>,
-    /// Handles whose controller a Window took when a person resized the
-    /// pane (Plan 0072), so a later use says why. Newest last.
-    reclaimed: VecDeque<String>,
+struct Tokens {
     next_token: u64,
-    next_revision: u64,
     hashers: [RandomState; 2],
 }
 
-impl Default for State {
+impl Default for Tokens {
     fn default() -> Self {
         Self {
-            controllers: HashMap::new(),
-            transfers: HashMap::new(),
-            expired: VecDeque::new(),
-            reclaimed: VecDeque::new(),
             next_token: 1,
-            next_revision: 1,
             hashers: [RandomState::new(), RandomState::new()],
         }
     }
 }
 
-impl State {
-    fn count(&self) -> usize {
-        self.controllers.len() + self.transfers.len()
-    }
-
+impl Tokens {
     fn token(&mut self, prefix: &str) -> Result<String, dispatch::DispatchFailure> {
         let counter = self.next_token;
         self.next_token = self
@@ -151,6 +135,39 @@ impl State {
         let first = self.hashers[0].hash_one(("splinterm-mcp-control-v1", prefix, counter));
         let second = self.hashers[1].hash_one(("splinterm-mcp-control-v1", prefix, counter));
         Ok(format!("{prefix}_{counter:016x}{first:016x}{second:016x}"))
+    }
+}
+
+#[derive(Debug)]
+struct State {
+    controllers: HashMap<String, ControllerEntry>,
+    transfers: HashMap<String, TransferEntry>,
+    /// Handles whose daemon connection ended, as when splinterd is upgraded:
+    /// the daemon released their authority, so they stay invalid. Newest last.
+    expired: VecDeque<String>,
+    /// Handles whose controller a Window took when a person resized the
+    /// pane (Plan 0072), so a later use says why. Newest last.
+    reclaimed: VecDeque<String>,
+    tokens: Tokens,
+    next_revision: u64,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            controllers: HashMap::new(),
+            transfers: HashMap::new(),
+            expired: VecDeque::new(),
+            reclaimed: VecDeque::new(),
+            tokens: Tokens::default(),
+            next_revision: 1,
+        }
+    }
+}
+
+impl State {
+    fn count(&self) -> usize {
+        self.controllers.len() + self.transfers.len()
     }
 
     /// Remembers that `token` expired with its daemon connection.
@@ -1006,7 +1023,7 @@ impl ControlRegistry {
         if state.count() >= MAXIMUM_CONTROL_HANDLES {
             return Err(dispatch::DispatchFailure::resource_limit());
         }
-        let token = state.token("ctl")?;
+        let token = state.tokens.token("ctl")?;
         let (sender, receiver) = mpsc::channel(4);
         let weak = Arc::downgrade(&self.0);
         let actor_token = token.clone();
@@ -1042,7 +1059,7 @@ impl ControlRegistry {
         if state.count() >= MAXIMUM_CONTROL_HANDLES {
             return Err(dispatch::DispatchFailure::resource_limit());
         }
-        let token = state.token("xfer")?;
+        let token = state.tokens.token("xfer")?;
         let (sender, receiver) = mpsc::channel(2);
         let weak = Arc::downgrade(&self.0);
         let actor_token = token.clone();

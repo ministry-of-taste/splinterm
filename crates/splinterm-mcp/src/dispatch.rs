@@ -294,6 +294,7 @@ impl<'a> Client<'a> {
         };
         session.started = started;
         session.deadline = duration;
+        session.expected = self.incarnation;
         Ok(session)
     }
 
@@ -304,6 +305,7 @@ impl<'a> Client<'a> {
 
 pub(crate) struct DaemonSession<'a> {
     pub(crate) connection: Connection,
+    expected: Option<u64>,
     cancellation: &'a CancellationToken,
     started: tokio::time::Instant,
     deadline: Duration,
@@ -342,6 +344,7 @@ impl<'a> DaemonSession<'a> {
         };
         Ok(Self {
             connection,
+            expected: None,
             cancellation,
             started,
             deadline,
@@ -1667,6 +1670,7 @@ async fn mutation_preflight(
             if unique.len() != preparation.targets.len() {
                 return Err(DispatchFailure::internal());
             }
+            check_incarnation(session.expected, preparation.incarnation)?;
             Ok(preparation)
         }
         _ => Err(DispatchFailure::internal()),
@@ -2784,7 +2788,7 @@ pub(crate) async fn dispatch_on(
             match client
                 .request(Request::AuthorizationStatus {
                     splint_id,
-                    incarnation: None,
+                    incarnation: client.incarnation,
                 })
                 .await?
             {
@@ -2799,6 +2803,7 @@ pub(crate) async fn dispatch_on(
                     persistent,
                     development_bypass,
                 } if incarnation > 0 => {
+                    check_incarnation(client.incarnation, Some(incarnation))?;
                     let mut scopes = BTreeSet::new();
                     for grant in grants {
                         if grant.splint_id != splint_id || grant.incarnation != incarnation {

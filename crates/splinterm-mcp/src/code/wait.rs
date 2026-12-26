@@ -259,6 +259,7 @@ impl Api<'_> {
             // A request may already have buffered events for an earlier
             // terminal subscription that has since been detached.
             if Some(subscription_id) != wait.subscription {
+                self.controls.event(subscription_id, sequence, &event)?;
                 continue;
             }
             wait.sequence += 1;

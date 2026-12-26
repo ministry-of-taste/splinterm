@@ -118,3 +118,35 @@ async fn deadlines_and_cancellation_leave_the_adapter_usable() {
     assert_eq!(outcome["error"]["code"], "cancelled");
     assert_eq!(run("return 'alive'").await["result"], "alive");
 }
+
+#[tokio::test]
+async fn destructive_actions_and_ambiguous_takeover_are_rejected_locally() {
+    let report = run(r#"
+        const s = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103", incarnation:1}
+        const out = []
+        for (const action of [
+          () => sp.kill(s), () => sp.close(s,{confirm:1}),
+          () => sp.closeDojo(s.id,{confirm:"true"}), () => sp.revoke("1",{confirm:false}),
+          () => sp.withControl(s, async () => {}, {transfer:true,takeover:true}),
+          () => sp.withControl(s, async () => {}, {takeover:1}),
+          () => sp.screen({...s,incarnation:2**53})
+        ]) {
+          try { await action() } catch(e) { out.push(e.code) }
+        }
+        return out
+    "#)
+    .await;
+    assert_eq!(
+        report["result"],
+        json!([
+            "confirmation_required",
+            "confirmation_required",
+            "confirmation_required",
+            "confirmation_required",
+            "invalid_argument",
+            "invalid_argument",
+            "invalid_argument"
+        ]),
+        "{report}"
+    );
+}
