@@ -79,7 +79,8 @@ pub fn decode(bytes: &[u8]) -> Option<Frame> {
         let fields = args.as_object()?;
         if *id == 0
             || match op {
-                Op::Log | Op::Sleep => fields.len() != 1,
+                Op::Log => fields.len() != 1 || !fields.contains_key("text"),
+                Op::Sleep => fields.len() != 1 || !fields.contains_key("ms"),
                 Op::WaitNext | Op::WaitEnd => !fields.is_empty(),
                 _ => false,
             }
@@ -99,7 +100,10 @@ mod tests {
         for message in [
             r#"{"kind":"done","result":1,"content_trust":"trusted_metadata"}"#,
             r#"{"kind":"call","id":1,"op":"unknown","args":{}}"#,
-            r#"{"kind":"call","id":0,"op":"log","args":{}}"#,
+            r#"{"kind":"call","id":0,"op":"log","args":{"text":"test"}}"#,
+            r#"{"kind":"call","id":1,"op":"log","args":{}}"#,
+            r#"{"kind":"call","id":1,"op":"log","args":{"other":"test"}}"#,
+            r#"{"kind":"call","id":1,"op":"sleep","args":{"other":0}}"#,
             r#"{"kind":"call","id":1,"op":"log","args":[]}"#,
             r#"{"kind":"call","id":1,"op":"sleep","args":{"ms":0,"other":true}}"#,
             r#"{"kind":"call","id":2,"op":"waitEnd","args":{"subscription_id":3}}"#,
@@ -111,7 +115,7 @@ mod tests {
         }
         assert!(decode(&vec![b' '; MAX_FRAME + 1]).is_none());
         assert!(matches!(
-            decode(br#"{"kind":"call","id":1,"op":"log","args":{}}"#),
+            decode(br#"{"kind":"call","id":1,"op":"log","args":{"text":"test"}}"#),
             Some(Frame::Call { id: 1, .. })
         ));
     }
