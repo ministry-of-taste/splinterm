@@ -11,6 +11,18 @@ async fn run(source: &str) -> Value {
 }
 
 #[tokio::test]
+async fn an_inheritable_host_descriptor_stays_in_the_parent() {
+    use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
+
+    // A host can pass open files to the adapter along with its stdio pipes.
+    let file = std::fs::File::open("/dev/null").unwrap();
+    fcntl_setfd(&file, FdFlags::empty()).unwrap();
+    let report = run("return 42").await;
+    assert_eq!(report["result"], 42, "{report}");
+    assert_eq!(fcntl_getfd(&file).unwrap(), FdFlags::empty());
+}
+
+#[tokio::test]
 async fn a_fresh_worker_has_only_the_explicit_host_api() {
     let report = run(r#"
         sp.log("ready", 42)

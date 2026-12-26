@@ -223,7 +223,9 @@ pub async fn execute(
     {
         return report.finish(Err(invalid()));
     }
-    let Ok(mut child) = Command::new(binary)
+    let mut command = Command::new(binary);
+    splinterm_inherited_fd::isolate_worker_stdio(command.as_std_mut());
+    let Ok(mut child) = command
         .arg(RUNNER)
         .env_clear()
         .current_dir("/")
