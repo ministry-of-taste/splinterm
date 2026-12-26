@@ -57,7 +57,22 @@ impl Harness {
         timeout_ms: Option<u64>,
         environment: &[(&str, &str)],
     ) -> Self {
+        Self::configured(socket, timeout_ms, environment, Some("classic"))
+    }
+
+    fn configured(
+        socket: &Path,
+        timeout_ms: Option<u64>,
+        environment: &[(&str, &str)],
+        surface: Option<&str>,
+    ) -> Self {
         let mut command = Command::new(SERVER);
+        command
+            .env_remove("SPLINTERM_MCP_SURFACE")
+            .env_remove("SPLINTERM_LAIR_ID");
+        if let Some(surface) = surface {
+            command.env("SPLINTERM_MCP_SURFACE", surface);
+        }
         command
             .env("SPLINTERM_SOCKET", socket)
             .env_remove("SPLINTERM_SPLINT_ID")
@@ -5115,6 +5130,7 @@ fn broken_stdout_awaits_live_resource_cleanup() {
     });
 
     let mut child = Command::new(SERVER)
+        .env("SPLINTERM_MCP_SURFACE", "classic")
         .env("SPLINTERM_SOCKET", &socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -5228,6 +5244,7 @@ fn broken_stdout_awaits_live_controller_cleanup() {
     });
 
     let mut child = Command::new(SERVER)
+        .env("SPLINTERM_MCP_SURFACE", "classic")
         .env("SPLINTERM_SOCKET", &socket)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -5298,6 +5315,7 @@ fn broken_stdout_awaits_live_controller_cleanup() {
 #[test]
 fn broken_stdout_after_initialization_terminates_with_stdin_open() {
     let mut child = Command::new(SERVER)
+        .env_remove("SPLINTERM_MCP_SURFACE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -7266,5 +7284,240 @@ async fn code_consent_is_bounded_and_pending_requests_can_be_cancelled_in_a_late
         );
     }
     fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn code_catalog_is_default_bounded_and_exclusive() {
+    for mode in [None, Some("code"), Some("classic")] {
+        let mut server = Harness::configured(Path::new("/no-daemon.sock"), None, &[], mode);
+        server.initialize();
+        server.initialized();
+        server.send(&request(2, "tools/list", json!({})));
+        let (response, size) = server.receive_id_with_size(2);
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let hidden = if mode == Some("classic") {
+            assert_eq!(tools.len(), 34);
+            "splinterm.run"
+        } else {
+            assert!(size < 8192, "discovery was {size} bytes");
+            assert_eq!(tools.len(), 2);
+            assert_eq!(tools[0]["name"], "splinterm.run");
+            assert_eq!(tools[1]["name"], "splinterm.docs");
+            assert_eq!(
+                tools[0]["description"],
+                include_str!("../../../tools/mcp/sp.d.ts")
+            );
+            assert_eq!(tools[0]["annotations"]["destructiveHint"], true);
+            assert_eq!(tools[1]["annotations"]["readOnlyHint"], true);
+            let root =
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/schemas/mcp/v3/tools");
+            for (tool, stem) in tools.iter().zip(["run", "docs"]) {
+                let mut input = schema(&root, &format!("{stem}.input.schema.json"));
+                input
+                    .as_object_mut()
+                    .unwrap()
+                    .retain(|key, _| !key.starts_with('$'));
+                assert_eq!(tool["inputSchema"], input);
+                assert!(tool.get("outputSchema").is_none());
+                assert_eq!(tool["execution"]["taskSupport"], "forbidden");
+            }
+            for (n, topic) in ["consent", "control", "keys", "errors", "admin"]
+                .iter()
+                .enumerate()
+            {
+                let result = call_tool(
+                    &mut server,
+                    10 + i64::try_from(n).unwrap(),
+                    "splinterm.docs",
+                    json!({"topic":topic}),
+                );
+                let data = &result["structuredContent"];
+                assert_eq!(data["ok"], true, "{data}");
+                assert!(data["result"].as_str().unwrap().len() > 100);
+                assert_eq!(data["calls"], json!([]));
+                assert_eq!(data["content_trust"], "trusted_metadata");
+            }
+            "splinterm.ping"
+        };
+        server.send(&request(
+            3,
+            "tools/call",
+            json!({"name":hidden,"arguments":{}}),
+        ));
+        assert_eq!(server.receive_id(3)["error"]["code"], -32601);
+        for (id, method, key, expected) in [
+            (4, "resources/list", "resources", 1),
+            (5, "resources/templates/list", "resourceTemplates", 2),
+        ] {
+            server.send(&request(id, method, json!({})));
+            assert_eq!(
+                server.receive_id(id)["result"][key]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                expected
+            );
+        }
+        server.close_input();
+        assert!(server.wait().success());
+    }
+}
+
+#[test]
+fn unknown_surface_never_silently_selects_a_catalog() {
+    let mut server = Harness::configured(Path::new("/no-daemon.sock"), None, &[], Some("mixed"));
+    // Keep stdin open so an EOF error cannot satisfy this check.
+    assert!(!server.wait().success());
+    assert!(server.seen().is_empty());
+}
+
+#[test]
+fn code_runs_return_structured_results_and_private_errors() {
+    let mut server = Harness::configured(Path::new("/no-daemon.sock"), None, &[], None);
+    server.initialize();
+    server.initialized();
+    let value = call_tool(
+        &mut server,
+        2,
+        "splinterm.run",
+        json!({"code":"sp.log('started'); await sp.sleep(1); return {ok:42}"}),
+    );
+    let result = &value["structuredContent"];
+    assert_eq!(result["schema"], "splinterm.mcp.v3");
+    assert_eq!(result["result"], json!({"ok":42}), "{result}");
+    assert_eq!(
+        result["calls"],
+        json!([{"op":"log","ok":true},{"op":"sleep","ok":true}])
+    );
+    assert_eq!(result["logs"], json!(["started"]));
+    assert_eq!(
+        serde_json::from_str::<Value>(value["content"][0]["text"].as_str().unwrap()).unwrap(),
+        *result
+    );
+
+    for (index, args) in [
+        json!({}),
+        json!({"code":""}),
+        json!({"code":42}),
+        json!({"code":"return 0","extra":true}),
+        json!({"code":"return 1","timeout_ms":0}),
+        json!({"code":"return 1","timeout_ms":50001}),
+        json!({"code":"return 1","timeout_ms":10.5}),
+        json!({"code":"throw Error('SECRET')"}),
+        json!({"code":"const x: string = 'SECRET'"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let error = call_tool(
+            &mut server,
+            10 + i64::try_from(index).unwrap(),
+            "splinterm.run",
+            args,
+        );
+        assert_eq!(error["isError"], true, "{error}");
+        assert_eq!(
+            error["structuredContent"]["error"]["code"],
+            "invalid_argument"
+        );
+        assert!(!error.to_string().contains("SECRET"));
+    }
+    let missing = call_tool(&mut server, 20, "splinterm.docs", json!({"topic":"SECRET"}));
+    assert_eq!(missing["isError"], true);
+    let timed = call_tool(
+        &mut server,
+        21,
+        "splinterm.run",
+        json!({"code":"sp.log('partial'); for(;;){}","timeout_ms":300}),
+    );
+    assert_eq!(timed["isError"], false, "{timed}");
+    assert_eq!(timed["structuredContent"]["ok"], true, "{timed}");
+    assert_eq!(timed["structuredContent"]["result"], Value::Null);
+    assert_eq!(timed["structuredContent"]["timed_out"], true, "{timed}");
+    assert_eq!(timed["structuredContent"]["logs"], json!(["partial"]));
+    let again = call_tool(
+        &mut server,
+        22,
+        "splinterm.run",
+        json!({"code":"return await sp.self()"}),
+    );
+    assert_eq!(again["structuredContent"]["ok"], true);
+    assert_eq!(again["structuredContent"]["result"], Value::Null);
+    server.close_input();
+    assert!(server.wait().success());
+}
+
+#[test]
+fn code_run_capacity_cancellation_and_resources_are_independent() {
+    let (directory, socket) = isolated_socket("code-capacity");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (ready, connected) = mpsc::channel();
+    let fake = thread::spawn(move || {
+        let mut streams = Vec::new();
+        for _ in 0..2 {
+            let mut stream = accept_automation(&listener);
+            let ClientFrame::Request {
+                request_id,
+                request: Request::Ping,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected a ping from each run")
+            };
+            write_private_frame(
+                &mut stream,
+                &ServerFrame::Response {
+                    request_id,
+                    result: Response::Pong,
+                },
+            );
+            stream.set_read_timeout(Some(TIMEOUT)).unwrap();
+            streams.push(stream);
+        }
+        ready.send(()).unwrap();
+        for mut stream in streams {
+            assert_eq!(
+                stream.read(&mut [0_u8; 1]).unwrap(),
+                0,
+                "cancelled run kept its socket"
+            );
+        }
+    });
+    let mut server = Harness::configured(&socket, None, &[], None);
+    server.initialize();
+    server.initialized();
+    for id in [11, 12] {
+        server.send(&request(id,"tools/call",json!({"name":"splinterm.run","arguments":{"code":"await sp.ping(); await sp.sleep(30000)","timeout_ms":40000}})));
+    }
+    connected.recv_timeout(TIMEOUT).unwrap();
+    let busy = call_tool(
+        &mut server,
+        13,
+        "splinterm.run",
+        json!({"code":"return 'never'"}),
+    );
+    assert_eq!(
+        busy["structuredContent"]["error"]["code"], "resource_limit",
+        "{busy}"
+    );
+    server.send(&request(14, "resources/list", json!({})));
+    assert_eq!(
+        server.receive_id(14)["result"]["resources"][0]["uri"],
+        "splinterm://topology"
+    );
+    for id in [11, 12] {
+        server.send(&json!({"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":id,"reason":"test"}}));
+    }
+    fake.join().unwrap();
+    let again = call_tool(
+        &mut server,
+        15,
+        "splinterm.run",
+        json!({"code":"return 42"}),
+    );
+    assert_eq!(again["structuredContent"]["result"], 42, "{again}");
+    server.close_input();
+    assert!(server.wait().success());
     fs::remove_dir_all(directory).unwrap();
 }

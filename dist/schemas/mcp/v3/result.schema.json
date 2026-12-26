@@ -1,0 +1,72 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://splinterm.oldjobobo.com/schemas/mcp/v3/result.schema.json",
+  "title": "Splinterm Code Mode result",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "ok", "result", "logs", "calls", "truncated", "timed_out", "content_trust"],
+  "properties": {
+    "schema": {"const": "splinterm.mcp.v3"},
+    "ok": {"type": "boolean"},
+    "result": true,
+    "logs": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {"type": "string", "maxLength": 16384}
+    },
+    "calls": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["op", "ok"],
+        "properties": {
+          "op": {
+            "enum": [
+              "sleep", "log", "ping", "self", "listLairs", "lair", "lairs", "splint",
+              "screen", "scrollback", "search", "waitFor", "acquire", "transfer", "decide",
+              "release", "input", "resize", "transfers", "requestAccess", "authorizationStatus",
+              "audit", "kill", "revoke", "close", "closeDojo", "status", "relaunch", "restore",
+              "restoreLair", "restoreDojo", "createLair", "newDojo", "split", "rename",
+              "renameDojo", "renameLair", "setRatio", "setDefaultFocus"
+            ]
+          },
+          "ok": {"type": "boolean"},
+          "bytes": {"type": "integer", "minimum": 0, "maximum": 65536}
+        },
+        "anyOf": [
+          {"properties": {"bytes": false}},
+          {"properties": {"op": {"const": "input"}, "ok": {"const": true}}}
+        ]
+      }
+    },
+    "truncated": {"type": "boolean"},
+    "timed_out": {"type": "boolean"},
+    "content_trust": {"enum": ["trusted_metadata", "untrusted_terminal_data"]},
+    "error": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {
+        "code": {
+          "enum": [
+            "authentication_failed", "handshake_required", "incompatible_version",
+            "invalid_request", "unsupported_schema", "consent_unavailable", "consent_denied",
+            "unauthorized", "confirmation_required", "controller_unavailable",
+            "control_transfer_unavailable", "stale_topology", "not_found",
+            "stale_incarnation", "invalid_argument", "resource_limit", "cancelled",
+            "timeout", "internal"
+          ]
+        },
+        "message": {"type": "string", "minLength": 1, "maxLength": 1024},
+        "retryable": {"type": "boolean"},
+        "next": {"type": "string", "minLength": 1, "maxLength": 1024}
+      }
+    }
+  },
+  "oneOf": [
+    {"properties": {"ok": {"const": true}, "error": false}},
+    {"required": ["error"], "properties": {"ok": {"const": false}, "result": {"type": "null"}}}
+  ]
+}

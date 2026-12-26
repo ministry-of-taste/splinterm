@@ -544,7 +544,7 @@ pub(crate) enum ValidationError {
     clippy::too_many_lines,
     reason = "the bounded frozen-keyword interpreter is kept contiguous for review"
 )]
-fn validate_schema(
+pub(crate) fn validate_schema(
     schema: &Value,
     instance: &Value,
     common_schema: &Value,

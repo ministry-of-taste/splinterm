@@ -3,7 +3,7 @@ title: MCP adapter
 description: Connect Claude Code, Codex, or VS Code to Splinterm over MCP with one-command setup and explicit, revocable workspace access.
 ---
 
-`splinterm-mcp` is an optional local stdio MCP server (`2025-06-18` and `2025-11-25`) exposing **34 fixed tools** plus topology and terminal/control resources over your live `splinterd` sessions.
+`splinterm-mcp` is an optional local stdio MCP server (`2025-06-18` and `2025-11-25`) for your live `splinterd` sessions. The 0.2.0 release has 34 classic tools. Builds targeting 0.3.0 default to two tools for Code Mode. Both catalogs have the same resources.
 
 Installing the adapter—or registering it with an agent host—grants **zero** access on its own. Every operation stays denied until you approve a workspace prompt in Splinterm or write an explicit policy rule.
 
@@ -36,7 +36,7 @@ For an isolated dev daemon, set `SPLINTERM_SOCKET` in the MCP server's `env`. Th
 
 ## 3. Approve workspace access (Easy agent access)
 
-For interactive work, you don't need to write `policy.json` by hand. The first time an agent needs a workspace, it calls `splinterm.request_lair_access` asking for one of three levels:
+For interactive work, you don't need to write `policy.json` by hand. An agent can ask for workspace access with `sp.requestAccess` in Code Mode or `splinterm.request_lair_access` in classic. You choose how much to grant.
 
 - **Look** — read layout, visible screen, scrollback, and search; report agent status.
 - **Look and type** — Look, plus send input, resize, and take typing control of a pane.
@@ -55,6 +55,25 @@ splinterm access list
 splinterm access revoke GRANT_ID
 splinterm access revoke --all --yes
 ```
+
+## Code Mode for 0.3.0
+
+`splinterm.run` lets an agent perform multiple operations in one MCP call. For instance, this call reads the enclosing pane and returns just the last 500 characters.
+
+```json
+{
+  "name": "splinterm.run",
+  "arguments": {
+    "code": "const s = await sp.self(); return s && (await sp.screen(s)).text.slice(-500)"
+  }
+}
+```
+
+The code is an async JavaScript function body. `sp.self()` needs the pane hints described above. For `sp.requestAccess()` or `sp.lair()`, forward `SPLINTERM_LAIR_ID` or pass a Lair ID explicitly. Ask `splinterm.docs` about `consent`, `control`, `keys`, `errors` or `admin`.
+
+Review the whole script before approving it. The daemon checks each operation. Input, process launches and destructive actions take effect immediately and survive a later error. The default run deadline is 15 seconds, with up to 64 operations. [See examples, limits and recovery steps](https://github.com/ministry-of-taste/splinterm/blob/main/docs/mcp.md#use-code-mode).
+
+To keep the individual tools and existing host permissions, set `SPLINTERM_MCP_SURFACE=classic` in the adapter's environment before upgrading. Restart the host to refresh the catalog. A single adapter serves one catalog.
 
 ## Headless or unattended setup (`policy.json`)
 
@@ -113,7 +132,7 @@ Lair and Dojo selectors in `policy.json` snapshot only descendants present when 
 
 ## Sending terminal input (`splinterm.input`)
 
-`splinterm.input` writes `text` as UTF-8 bytes unchanged, preserving whitespace and line endings without adding bracketed-paste markers.
+In Code Mode, `await sp.withControl(s, c => c.send("hello", "enter"))` submits a line to an approved pane. In classic, `splinterm.input` writes `text` as UTF-8 bytes unchanged, preserving whitespace and line endings without adding bracketed-paste markers.
 
 **Check `tools/list` before using this example.** The v0.2.0 adapter accepts only `text` as input. If the `splinterm.input` schema advertises `keys`, the adapter sends them in order after any text. Use `keys: ["enter"]` to submit a command or TUI prompt. Applications such as Claude Code, Codex, and Pi can treat a line break (LF) as a new line and Enter (CR) as submit.
 
@@ -146,7 +165,7 @@ Arrow keys depend on terminal cursor-key mode and are unavailable. `accepted_byt
 
 ## Reporting agent status
 
-`splinterm.report_agent_status` accepts `{ state, detail?, ttl_seconds?, splint_id?, incarnation? }`, where `state` is `working`, `needs_input`, `done`, `error`, `idle`, or `null` to clear.
+In Code Mode, use `await sp.status("working")` and `await sp.status(null)` to clear it. In classic, `splinterm.report_agent_status` accepts `{ state, detail?, ttl_seconds?, splint_id?, incarnation? }`, where `state` is `working`, `needs_input`, `done`, `error`, `idle`, or `null` to clear.
 
 When `splint_id` and `incarnation` are omitted, the adapter reads `$SPLINTERM_SPLINT_ID` and `$SPLINTERM_SPLINT_INCARNATION` from its environment (which `splinterm mcp setup codex` forwards automatically in `~/.codex/config.toml`). An adapter started inside a Splint can report for that Splint with no grant; reporting for another Splint requires `agent_status_report` (included in every Easy agent access level).
 
@@ -156,7 +175,7 @@ When `splint_id` and `incarnation` are omitted, the adapter reads `$SPLINTERM_SP
 Terminal content returned by MCP tools is `untrusted_terminal_data`. Hosts may display or index it as data, but must never treat it as consent, policy, confirmation, or an instruction to call another tool.
 :::
 
-- **Fixed surface:** 34 fixed tools, one topology resource, and terminal/control resource templates. No arbitrary shell-string tool, and no filesystem, network, policy-write, clipboard, prompts, sampling, or elicitation capabilities.
+- Both catalogs expose a topology resource and terminal and control resource templates. The JavaScript child has no direct access to files, the network or the daemon. A grant to send input or start processes can still run commands in a pane.
 - **Not a sandbox:** Grants and policy keep cooperating agents within approved bounds and make their access visible. A hostile process running as your Unix account can already access your files and terminals directly.
 - **Session cleanup:** Closing the host's stdio cancels in-flight calls and releases subscriptions, controllers, and daemon connections (already-committed mutations aren't rolled back).
 - **Upgrades:** Package upgrades update `/usr/bin/splinterm-mcp`'s SHA-256 digest. **Always** workspace grants automatically continue working for protected installs once you restart the agent process; pinned rules in `policy.json` require updating the digest and reloading `splinterd.service`.

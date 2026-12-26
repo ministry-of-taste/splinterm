@@ -21,7 +21,7 @@ JSON/NDJSON CLI · MCP host · SSH stdio relay
 
 ## Easy agent access (interactive)
 
-For coding agents working alongside you on a live workspace, you don't need to hand-edit SHA-256 policy files. Register the MCP adapter (`splinterm mcp setup claude-code|codex|vscode`); the first time an agent needs a Lair, it asks via `request_lair_access` and Splinterm opens a trusted consent prompt.
+For coding agents working alongside you on a live workspace, you don't need to hand-edit SHA-256 policy files. Register the MCP adapter (`splinterm mcp setup claude-code|codex|vscode`); the first time an agent needs a Lair, it asks via `sp.requestAccess` in Code Mode or `request_lair_access` in classic and Splinterm opens a trusted consent prompt.
 
 ### Access levels
 

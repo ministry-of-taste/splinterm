@@ -10,6 +10,11 @@ action happens anywhere in this directory's M1 code.
 
 ## Preflight
 
+This demo pins `SPLINTERM_MCP_SURFACE=classic` so its read-only tool
+allowlist and v2 checks also work with older releases. The
+[extracted package check](../package/validate-mcp-package.py) exercises
+both the default Code Mode and classic against a private daemon.
+
 ```bash
 # A staged build: sibling splinterd, splinterm, and splinterm-mcp binaries.
 cargo build --frozen --bin splinterd --bin splinterm --bin splinterm-mcp

@@ -18,9 +18,10 @@ use rmcp::{
     service::{NotificationContext, RequestContext, Service},
 };
 use serde_json::Value;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::{
+    code::surface,
     control::ControlRegistry,
     dispatch,
     dto::ToolFailure,
@@ -40,9 +41,16 @@ struct Lifecycle {
     initialized_notification: Notify,
 }
 
-/// Production MCP transport and discovery skeleton.
+#[derive(Debug, Clone)]
+enum Surface {
+    Code(Arc<Semaphore>),
+    Classic,
+}
+
+/// Production MCP transport and discovery for one surface.
 #[derive(Debug, Clone)]
 pub struct SplintermServer {
+    surface: Surface,
     lifecycle: Arc<Lifecycle>,
     cursor_registry: Arc<Mutex<dispatch::CursorRegistry>>,
     resource_registry: Arc<ResourceRegistry>,
@@ -55,10 +63,22 @@ impl SplintermServer {
         let resource_registry = Arc::new(ResourceRegistry::default());
         let control_registry = ControlRegistry::new(Arc::clone(&resource_registry));
         Self {
+            surface: Surface::Code(Arc::new(Semaphore::new(surface::MAX_RUNS))),
             lifecycle: Arc::new(Lifecycle::default()),
             cursor_registry: Arc::new(Mutex::new(dispatch::CursorRegistry::default())),
             resource_registry,
             control_registry,
+        }
+    }
+
+    pub(crate) fn from_environment() -> anyhow::Result<Self> {
+        match std::env::var("SPLINTERM_MCP_SURFACE").as_deref() {
+            Err(std::env::VarError::NotPresent) | Ok("code") => Ok(Self::new()),
+            Ok("classic") => Ok(Self {
+                surface: Surface::Classic,
+                ..Self::new()
+            }),
+            _ => anyhow::bail!("SPLINTERM_MCP_SURFACE must be code or classic"),
         }
     }
 
@@ -226,11 +246,17 @@ impl ServerHandler for SplintermServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         self.require_initialized().await?;
-        Ok(ListToolsResult::with_all_items(tools::catalog()))
+        Ok(ListToolsResult::with_all_items(match self.surface {
+            Surface::Code(_) => surface::catalog(),
+            Surface::Classic => tools::catalog(),
+        }))
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        tools::find(name)
+        match self.surface {
+            Surface::Code(_) => surface::find(name),
+            Surface::Classic => tools::find(name),
+        }
     }
 
     #[allow(
@@ -243,7 +269,7 @@ impl ServerHandler for SplintermServer {
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
         self.require_initialized().await?;
-        if tools::find(&request.name).is_none() {
+        if self.get_tool(&request.name).is_none() {
             return Err(ErrorData::new(
                 ErrorCode::METHOD_NOT_FOUND,
                 "unknown Splinterm tool",
@@ -252,6 +278,16 @@ impl ServerHandler for SplintermServer {
         }
 
         let arguments = Value::Object(request.arguments.unwrap_or_default());
+        if let Surface::Code(runs) = &self.surface {
+            return Ok(surface::call(
+                &request.name,
+                &arguments,
+                runs,
+                &context.ct,
+                &self.cursor_registry,
+            )
+            .await);
+        }
         if tools::validate_arguments(&request.name, &arguments).is_err() {
             let failure = if tools::requires_confirmation(&request.name)
                 && arguments.get("confirm") != Some(&Value::Bool(true))

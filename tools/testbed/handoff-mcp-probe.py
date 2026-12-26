@@ -74,6 +74,8 @@ class Session:
     def __init__(self, command: list[str]) -> None:
         self.child = subprocess.Popen(
             command,
+            # The probe deliberately exercises handles kept across MCP requests.
+            env={**os.environ, "SPLINTERM_MCP_SURFACE": "classic"},
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             text=True,

@@ -280,6 +280,14 @@ neither inherits trusted-UI authority. If an agent shells out to the general
 to invoke that exact binary can exercise the rule's scopes. The dedicated MCP
 binary exists to provide a narrower independently reviewable identity.
 
+The adapter serves one [MCP catalog](mcp.md#choose-a-catalog) per process.
+In [Code Mode](adr/0016-mcp-code-mode.md), each run starts a separate
+resource-limited JavaScript child under a Linux syscall filter. Only the
+adapter owns the daemon connection. It checks child requests, dispatches
+them through the existing automation client, and tracks results, trust and
+control lifetimes. The child has no access to daemon credentials or sockets.
+A run can fail after an operation took effect.
+
 Splinterm provides topology, PTYs, terminal observation, process lifecycle, and
 exclusive input/resize control. It does not itself provide semantic agent task
 status, inter-agent messaging, readiness, completion, or result transport. A
