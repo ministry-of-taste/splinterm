@@ -6778,6 +6778,50 @@ async fn code_wait_refreshes_invalidated_history_on_the_same_incarnation() {
 
 #[cfg(feature = "integration-test")]
 #[tokio::test]
+async fn code_wait_preserves_a_policy_reload_refusal_when_the_connection_closes() {
+    let (directory, socket) = isolated_socket("wait-revoked");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = thread::spawn(move || {
+        let mut stream = accept_automation(&listener);
+        let ClientFrame::Request {
+            request_id,
+            request,
+            ..
+        } = read_private_frame(&mut stream)
+        else {
+            panic!("expected attach")
+        };
+        let result = wait_refresh_reply(0, request, false);
+        write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        write_private_frame(
+            &mut stream,
+            &ServerFrame::Error {
+                request_id: None,
+                error: ProtocolError::new(ErrorCode::Unauthorized, "private daemon message"),
+            },
+        );
+    });
+    let report = splinterm_mcp::code::execute_for_integration_test(
+        Path::new(SERVER),
+        &socket,
+        r#"
+        const pane={id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103",incarnation:2}
+        return await sp.waitFor(pane,{text:"never",timeoutMs:2000})
+        "#,
+    )
+    .await;
+    assert_eq!(report["error"]["code"], "unauthorized", "{report}");
+    assert_eq!(report["error"]["retryable"], false);
+    assert!(!report.to_string().contains("private daemon message"));
+    assert!(report["result"].is_null());
+    assert_eq!(report["content_trust"], "untrusted_terminal_data");
+    assert_eq!(report["calls"], json!([{"op":"waitFor","ok":false}]));
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
 async fn code_uses_one_connection_and_preserves_trust_through_a_regex_wait() {
     let (directory, socket) = isolated_socket("code-read");
     let listener = UnixListener::bind(&socket).unwrap();

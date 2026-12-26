@@ -242,11 +242,17 @@ impl Api<'_> {
             else {
                 return wait.sample(report, true, deadline == wait.until);
             };
+            let frame = frame.map_err(|error| {
+                // A failed stream read closes the connection and all its
+                // subscriptions. Detaching again would mask a policy denial.
+                wait.subscription = None;
+                dispatch::map_client_error(&error)
+            })?;
             let ServerFrame::Event {
                 subscription_id,
                 sequence,
                 event,
-            } = frame.map_err(|error| dispatch::map_client_error(&error))?
+            } = frame
             else {
                 return Err(DispatchFailure::internal());
             };
