@@ -7448,6 +7448,122 @@ fn code_runs_return_structured_results_and_private_errors() {
     assert!(server.wait().success());
 }
 
+#[cfg(feature = "integration-test")]
+#[test]
+fn code_input_acknowledgement_timeout_is_not_safe_to_replay() {
+    let (directory, socket) = isolated_socket("code-input-timeout");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = thread::spawn(move || {
+        let mut stream = accept_automation(&listener);
+        for i in 0..3 {
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected control operation {i}")
+            };
+            let result = code_control_reply(i, request);
+            if i == 2 {
+                // The input reached the daemon. Lose its acknowledgement
+                // while the run itself still has time to return the failure.
+                assert!(matches!(
+                    read_private_frame::<ClientFrame>(&mut stream),
+                    ClientFrame::Cancel { request_id: cancelled } if cancelled == request_id
+                ));
+                break;
+            }
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        }
+    });
+    let mut server = Harness::configured(&socket, Some(250), &[], None);
+    server.initialize();
+    server.initialized();
+    let response = call_tool(
+        &mut server,
+        2,
+        "splinterm.run",
+        json!({
+            "timeout_ms": 5000,
+            "code": r#"
+                const s = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103",incarnation:2}
+                await sp.withControl(s, c => c.send("work\n","enter"))
+            "#
+        }),
+    );
+    let report = &response["structuredContent"];
+    assert_eq!(report["timed_out"], false, "{report}");
+    assert_eq!(report["error"]["code"], "timeout", "{report}");
+    assert_eq!(report["error"]["retryable"], false);
+    assert!(
+        report["error"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("may have committed")
+    );
+    assert_eq!(report["calls"][1], json!({"op":"input","ok":false}));
+    server.close_input();
+    assert!(server.wait().success());
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+fn code_status_only_defaults_to_the_enclosing_pane_on_omission() {
+    const ID: &str = "018f4d8c-2a18-4b31-8c2f-9e7c5de77103";
+    let (directory, socket) = isolated_socket("code-status-hint");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = serve_private_requests(
+        listener,
+        |_, request| {
+            assert_eq!(
+                request,
+                Request::ReportAgentStatus {
+                    splint_id: ID.parse().unwrap(),
+                    incarnation: 3,
+                    status: None,
+                }
+            );
+            Ok(Response::AgentStatusAccepted {
+                sequence: 1,
+                expires_at_ms: None,
+            })
+        },
+        1,
+    );
+    let mut server = Harness::configured(
+        &socket,
+        None,
+        &[
+            ("SPLINTERM_SPLINT_ID", ID),
+            ("SPLINTERM_SPLINT_INCARNATION", "3"),
+        ],
+        None,
+    );
+    server.initialize();
+    server.initialized();
+    let response = call_tool(
+        &mut server,
+        2,
+        "splinterm.run",
+        json!({"code": r#"
+            try { await sp.status("working",{splint:{}}) }
+            catch(e) { await sp.status(null); return e.code }
+        "#}),
+    );
+    let report = &response["structuredContent"];
+    assert_eq!(report["result"], "invalid_argument", "{report}");
+    assert_eq!(
+        report["calls"],
+        json!([{"op":"status","ok":false},{"op":"status","ok":true}])
+    );
+    server.close_input();
+    assert!(server.wait().success());
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
 #[test]
 fn code_run_capacity_cancellation_and_resources_are_independent() {
     let (directory, socket) = isolated_socket("code-capacity");

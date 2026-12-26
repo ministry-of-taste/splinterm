@@ -420,12 +420,15 @@ are not a sandbox: a hostile program running as your account can already read
 your files and run commands, and can reach your terminals without asking
 Splinterm. Run agents you would trust with your account.
 
-Both catalogs share the same transport limits. Bounds include a 256 KiB input
-line, 1 MiB complete tool
-response, four active and 32 admitted requests, 5-second default daemon deadline
-(configurable 100 ms–30 s), pages up to 256, 16 resource subscriptions, eight
-combined controller/transfer handles, and 256 process-owned cursors. Handles and
-cursors expire with the adapter process and are not portable.
+Both catalogs limit input lines to 256 KiB and complete tool responses to
+1 MiB. Each adapter admits up to 32 requests, with four active at once.
+The default daemon deadline is 5 seconds, configurable from 100 ms to 30 s.
+Pages hold up to 256 items. An adapter supports 16 resource subscriptions
+and 256 cursors. Cursors belong to the adapter process that issued them.
+
+Classic allows eight controller and transfer handles combined. They expire
+when the adapter exits. Code Mode allows two active runs. A controller is
+scoped to its `sp.withControl` callback and cannot cross runs.
 
 ## Classic tool reference
 

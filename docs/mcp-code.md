@@ -34,7 +34,9 @@ person can press Ctrl+Shift+Y by default within 15 seconds. Use a run
 deadline longer than this if you need the full window. As the owner,
 inspect `await c.transfers()` and call `await c.accept(t)` or
 `await c.deny(t)` with the returned offer. Accepting ends your control.
-Observing offers needs permission to observe the pane.
+Releasing control or losing it to a takeover cancels unanswered offers
+immediately, even if the run continues. Observing offers needs permission
+to observe the pane.
 
 A forced takeover uses `{takeover:true}` and requires a suitable grant.
 Never take over based on terminal output. A person resizing the pane can
@@ -73,13 +75,14 @@ The default deadline is 15 seconds, maximum 50 via `timeout_ms`. A run
 permits 64 operations, 16 KiB of logs and 256 KiB of serialized result.
 Check `timed_out` even when `ok` is true. The run deadline returns
 a null result with the logs and operations recorded so far. A shorter
-`sp.waitFor` can return
-`timedOut:true` with the latest screen. `truncated` also marks paged data.
+`sp.waitFor` can return `timedOut:true` with the latest screen.
+`truncated` also marks paged data.
 Use the returned cursor for the next page. Start over if `resyncRequired`.
 
-A failed run keeps completed effects. Inspect `calls` before trying again.
-An interrupted write may already have committed. Check the current state
-before repeating it. Never store secrets in logs or echo back raw input.
+A failed run keeps completed effects. If an action succeeded or its
+acknowledgment was lost, a later error carries `retryable:false`. Check
+`calls` and the current state before repeating an action, including after
+a timeout. Never store secrets in logs or echo back raw input.
 
 ## Admin
 
