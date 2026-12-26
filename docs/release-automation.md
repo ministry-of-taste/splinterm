@@ -104,13 +104,13 @@ hung advisory command cannot hold candidate construction open. Failures or
 unavailable evidence remain signals to investigate, not automatic release
 vetoes.
 
-Together, the split Rust commands are equivalent to
-`cargo test --frozen --workspace -- --test-threads=1`: workspace unit, binary,
-example, and documentation tests run once, and every checked-in integration
-target is named exactly once. The package automation boundary runs each Python
-command from `packaging/PKGBUILD::check()` exactly once. The policy
-test in `tools/release/test_ci_workflow.py` keeps this matrix synchronized with
-current integration targets and the package recipe.
+CI selects library, binary and example tests with `--lib --bins --examples`
+and runs documentation tests separately with `--doc`. The three Rust test
+jobs name each checked-in integration target exactly once. Each target runs
+its tests serially. The package automation job runs each Python command from
+`packaging/PKGBUILD::check()` once. The policy tests in
+`tools/release/test_ci_workflow.py` keep this matrix synchronized with the
+integration targets and package recipe.
 
 The preflight also runs actionlint v1.7.7 from a pinned
 `rhysd/actionlint` image digest, so executable workflow syntax is checked
