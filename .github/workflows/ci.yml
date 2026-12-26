@@ -121,6 +121,7 @@ jobs:
           mkdir -p "$font_dir"
           for style in Regular Bold Italic BoldItalic; do
             curl --fail --location --silent --show-error \
+              --retry 3 --retry-max-time 30 --max-time 60 \
               "$base/$style/JetBrainsMonoNerdFont-$style.ttf" \
               --output "$font_dir/JetBrainsMonoNerdFont-$style.ttf"
           done
@@ -175,7 +176,7 @@ jobs:
               -- --test-threads=1
           } 2>&1 | tee -a workspace-tests.log
       - name: Upload focused workspace failure evidence
-        if: ${{ failure() }}
+        if: ${{ failure() && hashFiles('workspace-tests.log') != '' }}
         uses: actions/upload-artifact@v6
         with:
           name: workspace-test-failure-${{ github.run_id }}
