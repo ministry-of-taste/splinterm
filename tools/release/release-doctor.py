@@ -148,22 +148,24 @@ def check_workflows(root: Path) -> list[str]:
     return errors
 
 
-def markdown_files(root: Path) -> list[Path]:
+def markdown_files(root: Path, *, worktree: bool = False) -> list[Path]:
+    options = ["--cached", "--others", "--exclude-standard"] if worktree else []
     result = subprocess.run(
-        ["git", "ls-files", "*.md"],
+        ["git", "ls-files", "-z", *options, "--", "*.md"],
         cwd=root,
         text=True,
         capture_output=True,
         check=False,
     )
     if result.returncode == 0:
-        return [root / line for line in result.stdout.splitlines() if line]
+        paths = (root / name for name in result.stdout.split("\0") if name)
+        return [path for path in paths if not worktree or path.is_file()]
     return sorted(root.rglob("*.md"))
 
 
-def check_markdown(root: Path) -> list[str]:
+def check_markdown(root: Path, *, worktree: bool = False) -> list[str]:
     errors: list[str] = []
-    for path in markdown_files(root):
+    for path in markdown_files(root, worktree=worktree):
         text = path.read_text(encoding="utf-8")
         relative = path.relative_to(root)
         for prohibited in PROHIBITED:
@@ -220,11 +222,13 @@ def check_candidate_range(root: Path, version: str | None) -> list[str]:
     return errors
 
 
-def diagnose(root: Path, *, version: str | None = None, generated: bool = True) -> list[str]:
+def diagnose(
+    root: Path, *, version: str | None = None, generated: bool = True, worktree: bool = False
+) -> list[str]:
     checks = [
         check_versions(root),
         check_workflows(root),
-        check_markdown(root),
+        check_markdown(root, worktree=worktree),
         check_candidate_range(root, version),
     ]
     if generated:
@@ -236,6 +240,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--version", help="candidate SemVer; also validates tag/range state")
     parser.add_argument(
+        "--worktree", action="store_true", help="include new Markdown files and omit local deletions"
+    )
+    parser.add_argument(
         "--skip-generated-metadata",
         action="store_true",
         help="skip makepkg-based .SRCINFO comparison even when makepkg is available",
@@ -246,6 +253,7 @@ def main() -> int:
             ROOT,
             version=arguments.version,
             generated=not arguments.skip_generated_metadata,
+            worktree=arguments.worktree,
         )
     except (OSError, ValueError) as error:
         errors = [str(error)]
