@@ -272,7 +272,6 @@ const DEFINITIONS: &[ToolDefinition] = &[
 ];
 
 const COMMON_SCHEMA: &str = include_str!("../../../dist/schemas/mcp/v2/common.schema.json");
-const ERROR_SCHEMA: &str = include_str!("../../../dist/schemas/mcp/v2/error.schema.json");
 const TOPOLOGY_RESOURCE_SCHEMA: &str =
     include_str!("../../../dist/schemas/mcp/v2/resources/topology.schema.json");
 const TERMINAL_RESOURCE_SCHEMA: &str =
@@ -308,7 +307,7 @@ fn catalog_cache() -> &'static Catalog {
             .iter()
             .copied()
             .zip(&input_schemas)
-            .map(|(definition, input_schema)| build_tool(definition, input_schema))
+            .map(|(definition, input_schema)| build_tool(definition, input_schema, &common_schema))
             .collect();
         Catalog {
             tools,
@@ -326,74 +325,92 @@ fn parse_schema(schema: &str) -> Value {
 const COMMON_REFERENCE_PREFIX: &str =
     "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/";
 
-fn localize_common_references(value: &mut Value) {
+fn localize_common_references(value: &mut Value, pending: &mut Vec<String>) {
     match value {
-        Value::String(reference) if reference.starts_with(COMMON_REFERENCE_PREFIX) => {
-            *reference = reference.replacen(COMMON_REFERENCE_PREFIX, "#/$defs/", 1);
+        Value::Object(object) => {
+            if let Some(Value::String(reference)) = object.get_mut("$ref") {
+                let name = reference
+                    .strip_prefix(COMMON_REFERENCE_PREFIX)
+                    .or_else(|| reference.strip_prefix("#/$defs/"))
+                    .expect("frozen input schemas use common definitions")
+                    .to_owned();
+                *reference = format!("#/$defs/{name}");
+                pending.push(name);
+            }
+            for child in object.values_mut() {
+                localize_common_references(child, pending);
+            }
         }
-        Value::Array(values) => values.iter_mut().for_each(localize_common_references),
-        Value::Object(object) => object.values_mut().for_each(localize_common_references),
+        Value::Array(values) => {
+            for child in values {
+                localize_common_references(child, pending);
+            }
+        }
         _ => {}
     }
 }
 
+/// Discovery must be self-contained. Runtime validation keeps the original
+/// input and output schemas in the catalog, independent of this projection.
 fn wire_schema_object(schema: &Value, common_schema: &Value) -> Arc<Map<String, Value>> {
-    let mut object = schema
-        .as_object()
-        .expect("checked-in MCP schema root must remain an object")
-        .clone();
-    // MCP Tool schemas must be independently usable by strict clients. The
-    // reviewed standalone documents factor common definitions into a sibling
-    // schema, so materialize those definitions and localize their references on
-    // the discovery wire without changing runtime validation semantics.
-    object.insert("type".to_owned(), Value::String("object".to_owned()));
-    object.insert("$defs".to_owned(), common_schema["$defs"].clone());
-    let mut value = Value::Object(object);
-    localize_common_references(&mut value);
-    Arc::new(
-        value
-            .as_object()
-            .expect("wire schema remains an object")
-            .clone(),
-    )
-}
+    let mut wire = schema.clone();
+    let mut pending = Vec::new();
+    localize_common_references(&mut wire, &mut pending);
+    let Value::Object(mut root) = wire else {
+        panic!("frozen input schemas have object roots");
+    };
 
-fn wire_output_schema_object(
-    success_schema: &Value,
-    common_schema: &Value,
-) -> Arc<Map<String, Value>> {
-    let mut success = success_schema.clone();
-    let mut failure = parse_schema(ERROR_SCHEMA);
-    for schema in [&mut success, &mut failure] {
-        if let Some(object) = schema.as_object_mut() {
-            object.remove("$schema");
-            object.remove("$id");
+    // Pi reads fields at the root but would render a root anyOf as just
+    // the alternatives. Lift the closed object and keep choices in allOf.
+    let Some(Value::Array(mut clauses)) = root.remove("allOf") else {
+        panic!("frozen input schemas describe parameters in allOf");
+    };
+    let Some(Value::Object(parameters)) = clauses.first_mut() else {
+        panic!("the first allOf clause describes the input object");
+    };
+    for key in [
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "$comment",
+    ] {
+        if let Some(value) = parameters.remove(key) {
+            assert!(root.insert(key.to_owned(), value).is_none());
         }
-        localize_common_references(schema);
     }
-    let mut object = Map::new();
-    object.insert("type".to_owned(), Value::String("object".to_owned()));
-    object.insert("oneOf".to_owned(), Value::Array(vec![success, failure]));
-    object.insert("$defs".to_owned(), common_schema["$defs"].clone());
-    let mut value = Value::Object(object);
-    localize_common_references(&mut value);
-    Arc::new(
-        value
-            .as_object()
-            .expect("wire output schema remains an object")
-            .clone(),
-    )
+    if parameters.is_empty() {
+        clauses.remove(0);
+    }
+    if !clauses.is_empty() {
+        root.insert("allOf".to_owned(), Value::Array(clauses));
+    }
+
+    // A definition may refer to others, including one already visited.
+    let mut definitions = Map::new();
+    while let Some(name) = pending.pop() {
+        if definitions.contains_key(&name) {
+            continue;
+        }
+        let mut definition = common_schema["$defs"]
+            .get(&name)
+            .expect("frozen input references a known common definition")
+            .clone();
+        localize_common_references(&mut definition, &mut pending);
+        definitions.insert(name, definition);
+    }
+    if !definitions.is_empty() {
+        root.insert("$defs".to_owned(), Value::Object(definitions));
+    }
+    Arc::new(root)
 }
 
-fn build_tool(definition: ToolDefinition, input_schema: &Value) -> Tool {
-    let output_schema = parse_schema(definition.output_schema);
-    let common_schema = parse_schema(COMMON_SCHEMA);
+fn build_tool(definition: ToolDefinition, input_schema: &Value, common_schema: &Value) -> Tool {
     Tool::new(
         definition.name,
         definition.description,
-        wire_schema_object(input_schema, &common_schema),
+        wire_schema_object(input_schema, common_schema),
     )
-    .with_raw_output_schema(wire_output_schema_object(&output_schema, &common_schema))
     .with_annotations(ToolAnnotations::from_raw(
         None,
         Some(definition.read_only),
@@ -782,8 +799,33 @@ mod tests {
         assert!(tools.iter().all(|tool| {
             tool.annotations.as_ref().unwrap().open_world_hint == Some(false)
                 && tool.task_support() == TaskSupport::Forbidden
-                && tool.output_schema.is_some()
+                && tool.output_schema.is_none()
         }));
+    }
+
+    #[test]
+    fn discovery_follows_only_reachable_references_even_through_cycles() {
+        let reference = format!("{COMMON_REFERENCE_PREFIX}outer");
+        let schema = json!({"allOf": [{
+            "type": "object", "properties": {"x": {"$ref": reference}},
+            "description": reference, "required": ["x"], "additionalProperties": false
+        }]});
+        let common = json!({"$defs": {
+            "outer": {"items": {"$ref": "#/$defs/inner"}},
+            "inner": {"anyOf": [{"$ref": reference}, {"type": "integer"}]},
+            "unused": {"type": "string"}
+        }});
+        let wire = wire_schema_object(&schema, &common);
+        assert_eq!(wire["allOf"][0]["description"], reference);
+        assert_eq!(wire["properties"]["x"]["$ref"], "#/$defs/outer");
+        assert_eq!(
+            wire["$defs"],
+            json!({
+                "outer": {"items": {"$ref": "#/$defs/inner"}},
+                "inner": {"anyOf": [{"$ref": "#/$defs/outer"}, {"type": "integer"}]}
+            })
+        );
+        assert_eq!(common["$defs"]["inner"]["anyOf"][0]["$ref"], reference);
     }
 
     #[test]

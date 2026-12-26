@@ -73,7 +73,7 @@ def respond_error(request: dict, code: int, message: str) -> None:
 
 
 def catalog(missing: str | None) -> list[dict]:
-    from mcp_preflight import READ_ONLY_REQUIRED, REQUIRED_TOOLS, DEFAULT_SCHEMA_ROOT, wire_input_schema, wire_output_schema
+    from mcp_preflight import READ_ONLY_REQUIRED, REQUIRED_TOOLS, DEFAULT_SCHEMA_ROOT, wire_input_schema
 
     tools = []
     for name in REQUIRED_TOOLS + ("splinterm.report_agent_status",):
@@ -84,7 +84,6 @@ def catalog(missing: str | None) -> list[dict]:
         tools.append({
             "name": name,
             "inputSchema": wire_input_schema(DEFAULT_SCHEMA_ROOT, stem) if required else {"type": "object"},
-            "outputSchema": wire_output_schema(DEFAULT_SCHEMA_ROOT, stem) if required else {"type": "object"},
             "execution": {"taskSupport": "forbidden"},
             "annotations": {
                 "openWorldHint": False,

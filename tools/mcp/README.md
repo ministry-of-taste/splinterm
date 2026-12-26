@@ -56,10 +56,12 @@ What it does, in order:
    nor retains them.
 4. **Protocol.** Initializes MCP `2025-11-25` exactly, sends
    `notifications/initialized`, records the whole catalog (34 tools today), and
-   validates only the 11 tools the demo needs: name, wire input/output schema
-   (against `dist/schemas/mcp/v2`, or `--schema-root`), and annotations.
-   Additions never fail the preflight; a missing or changed required tool
-   does, and so does a schema root that cannot be read.
+   checks the names, annotations and input schemas of the 11 tools the demo
+   uses against `dist/schemas/mcp/v2` or `--schema-root`. Compact listings
+   expose fields at the root and omit `outputSchema`. For older adapters the
+   preflight checks both full schemas against the matching contract. Additional
+   tools are allowed. A missing or changed required tool or an unreadable
+   schema root fails the preflight.
 5. **Deny-all.** `splinterm.ping` must succeed, and
    `splinterm.inspect_topology` must fail with the structured `unauthorized`
    envelope and no data. A generic or `internal` error is not deny proof. No

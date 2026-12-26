@@ -260,34 +260,70 @@ def source_identity(source_root: Path | None) -> dict[str, Any]:
 # ------------------------------------------------------------ wire schemas
 
 
-def _localize(value: Any) -> Any:
-    if isinstance(value, str) and value.startswith(COMMON_PREFIX):
-        return "#/$defs/" + value[len(COMMON_PREFIX):]
+def _localize(value: Any, pending: set[str] | None = None) -> Any:
     if isinstance(value, list):
-        return [_localize(item) for item in value]
+        return [_localize(item, pending) for item in value]
     if isinstance(value, dict):
-        return {key: _localize(item) for key, item in value.items()}
+        result = {key: _localize(item, pending) for key, item in value.items()}
+        if "$ref" in result:
+            reference = result["$ref"]
+            if not isinstance(reference, str) or not reference.startswith((COMMON_PREFIX, "#/$defs/")):
+                raise ValueError("unexpected schema reference")
+            name = reference.split("#/$defs/", 1)[1]
+            result["$ref"] = "#/$defs/" + name
+            if pending is not None:
+                pending.add(name)
+        return result
     return value
 
 
-def _load_json(path: Path) -> Any:
+def _load_json(path: Path) -> dict[str, Any]:
     with open(path, "rb") as stream:
         payload = stream.read(1024 * 1024 + 1)
     if len(payload) > 1024 * 1024:
         raise ValueError("schema exceeds 1 MiB")
-    return json.loads(payload)
+    document = json.loads(payload)
+    if not isinstance(document, dict):
+        raise ValueError("expected a schema object")
+    return document
 
 
-def wire_input_schema(schema_root: Path, stem: str) -> dict[str, Any]:
-    """The discovery form of a tool input schema (mirrors tools.rs)."""
-    value = _load_json(schema_root / "tools" / f"{stem}.input.schema.json")
-    value["type"] = "object"
-    value["$defs"] = _load_json(schema_root / "common.schema.json")["$defs"]
-    return _localize(value)
+def wire_input_schema(schema_root: Path, stem: str, *, legacy: bool = False) -> dict[str, Any]:
+    """Build the expected discovery schema from the supplied frozen contract."""
+    source = _load_json(schema_root / "tools" / f"{stem}.input.schema.json")
+    common = _load_json(schema_root / "common.schema.json")["$defs"]
+    if "type" in source or "$defs" in source:
+        raise ValueError("unexpected root type or definitions in frozen input")
+    if legacy:
+        return _localize({**source, "type": "object", "$defs": common})
+
+    pending: set[str] = set()
+    value = _localize(source, pending)
+    clauses = value.pop("allOf")
+    if not isinstance(clauses, list) or not clauses or not isinstance(clauses[0], dict):
+        raise ValueError("expected input parameters in the first allOf clause")
+    first, *remaining = clauses
+    for key in ("type", "properties", "required", "additionalProperties", "$comment"):
+        if key in first:
+            if key in value:
+                raise ValueError("duplicate root constraint in frozen input")
+            value[key] = first.pop(key)
+    if first:
+        remaining.insert(0, first)
+    if remaining:
+        value["allOf"] = remaining
+    definitions = {}
+    while pending:
+        name = pending.pop()
+        if name not in definitions:
+            definitions[name] = _localize(common[name], pending)
+    if definitions:
+        value["$defs"] = definitions
+    return value
 
 
 def wire_output_schema(schema_root: Path, stem: str) -> dict[str, Any]:
-    """The discovery form of a tool output schema: success/error `oneOf`."""
+    """The success/error union advertised by older adapters."""
     success = _load_json(schema_root / "tools" / f"{stem}.output.schema.json")
     success["type"] = "object"
     success["$defs"] = _load_json(schema_root / "common.schema.json")["$defs"]
@@ -335,19 +371,22 @@ def evaluate_catalog(tools: list[Any], schema_root: Path | None) -> CatalogEvalu
             contract_mismatches.append(name)
         elif name == "splinterm.revoke_access" and annotations.get("destructiveHint") is not True:
             contract_mismatches.append(name)
-        if not isinstance(tool.get("inputSchema"), dict) or not isinstance(tool.get("outputSchema"), dict):
+        # Older adapters advertise both full schemas. Require the matching
+        # pair for that format, including an exact output schema comparison.
+        legacy = "outputSchema" in tool
+        if not isinstance(tool.get("inputSchema"), dict) or (legacy and not isinstance(tool["outputSchema"], dict)):
             schema_mismatches.append(name)
             continue
         if compare:
             assert schema_root is not None
             stem = name.split(".", 1)[1]
             try:
-                expected_input = wire_input_schema(Path(schema_root), stem)
-                expected_output = wire_output_schema(Path(schema_root), stem)
-            except (OSError, ValueError, KeyError):
-                schema_mismatches.append(name)
-                continue
-            if tool["inputSchema"] != expected_input or tool["outputSchema"] != expected_output:
+                expected_input = wire_input_schema(Path(schema_root), stem, legacy=legacy)
+                if tool["inputSchema"] != expected_input or (
+                    legacy and tool["outputSchema"] != wire_output_schema(Path(schema_root), stem)
+                ):
+                    schema_mismatches.append(name)
+            except (OSError, ValueError, KeyError, TypeError):
                 schema_mismatches.append(name)
     return CatalogEvaluation(
         count=len(names),
