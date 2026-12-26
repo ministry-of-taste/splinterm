@@ -229,7 +229,7 @@ jobs:
       - name: Run MCP integration targets without retry
         run: |
           set -o pipefail
-          cargo test --frozen -p splinterm-mcp \
+          cargo test --frozen -p splinterm-mcp --features integration-test \
             --test code_runner --test schema_inventory --test stdio_protocol -- --test-threads=1 \
             2>&1 | tee mcp-protocol.log
       - name: Build the staged binaries for the headless MCP preflight

@@ -1,15 +1,35 @@
 //! Decoded independently of the engine. The parent never trusts child
 //! identifiers, operation names, status, diagnostics or trust labels.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 pub const MAX_FRAME: usize = 256 * 1024 + 1024;
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Op {
+    Sleep,
+    Log,
+    Ping,
+    #[serde(rename = "self")]
+    SelfPane,
+    ListLairs,
+    Lair,
+    Lairs,
+    Splint,
+    Screen,
+    Scrollback,
+    Search,
+    WaitFor,
+    WaitNext,
+    WaitEnd,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Frame {
-    Call { id: u32, op: String, args: Value },
+    Call { id: u32, op: Op, args: Value },
     Done { result: Value },
     Uncaught { id: u32 },
     Fault { fault: Fault },
@@ -28,8 +48,8 @@ pub fn decode(bytes: &[u8]) -> Option<Frame> {
         return None;
     }
     let frame = serde_json::from_slice(bytes).ok()?;
-    if let Frame::Call { id, op, args } = &frame
-        && (*id == 0 || op.is_empty() || op.len() > 64 || !args.is_object())
+    if let Frame::Call { id, args, .. } = &frame
+        && (*id == 0 || !args.is_object())
     {
         return None;
     }
@@ -44,6 +64,7 @@ mod tests {
     fn only_the_closed_frame_shapes_decode() {
         for message in [
             r#"{"kind":"done","result":1,"content_trust":"trusted_metadata"}"#,
+            r#"{"kind":"call","id":1,"op":"unknown","args":{}}"#,
             r#"{"kind":"call","id":0,"op":"log","args":{}}"#,
             r#"{"kind":"call","id":1,"op":"log","args":[]}"#,
             r#"{"kind":"call","id":1,"op":"log","op":"input","args":{}}"#,

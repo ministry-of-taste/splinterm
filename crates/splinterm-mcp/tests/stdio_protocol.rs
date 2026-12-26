@@ -6628,3 +6628,78 @@ fn a_lost_resource_subscription_reads_stale_then_resubscribes_from_a_fresh_snaps
     fake.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_uses_one_connection_and_preserves_trust_through_a_regex_wait() {
+    let (directory, socket) = isolated_socket("code-read");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = thread::spawn(move || {
+        let mut stream = accept_automation(&listener);
+        let topology = reviewed_topology();
+        let pane = topology.runtimes[0].splint_id;
+        for index in 0..6 {
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected one ordered request");
+            };
+            let result = match (index, request) {
+                (0, Request::InspectTopology) => Response::Topology {
+                    snapshot: topology.clone(),
+                },
+                (
+                    1 | 3,
+                    Request::Attach {
+                        splint_id,
+                        incarnation: Some(2),
+                        scrollback_rows: 0,
+                    },
+                ) if splint_id == pane => Response::Attached {
+                    subscription_id: index,
+                    provenance: reviewed_terminal_provenance(9, 3),
+                    snapshot: reviewed_terminal_snapshot(),
+                },
+                (2, Request::Detach { subscription_id: 1 })
+                | (4, Request::Detach { subscription_id: 3 }) => Response::Acknowledged,
+                (5, Request::Ping) => Response::Pong,
+                _ => panic!("wrong order, target, incarnation or subscription"),
+            };
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+            if index == 3 {
+                let mut snapshot = reviewed_terminal_snapshot();
+                snapshot.revision += 1;
+                "Z".clone_into(&mut snapshot.visible_rows[0].cells[0].content);
+                write_private_frame(
+                    &mut stream,
+                    &ServerFrame::Event {
+                        subscription_id: 3,
+                        sequence: 1,
+                        event: SubscriptionEvent::Snapshot { snapshot },
+                    },
+                );
+            }
+        }
+    });
+    let report = splinterm_mcp::code::execute_for_integration_test(
+        Path::new(SERVER),
+        &socket,
+        r"
+        const s = (await sp.lairs())[0].dojos[0].splints[0]
+        const screen = await sp.screen(s, {cells:true})
+        const output = await sp.waitFor(s, {text:/Z界/, timeoutMs:1500})
+        await sp.ping()
+        return [screen.rows[0].cells[1].width, output.timedOut, output.text.startsWith('Z界')]
+    ",
+    )
+    .await;
+    assert_eq!(report["result"], json!([2, false, true]), "{report}");
+    assert_eq!(report["content_trust"], "untrusted_terminal_data");
+    assert_eq!(report["calls"].as_array().unwrap().len(), 4);
+    assert!(!report.to_string().contains("untrusted dojo"));
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}

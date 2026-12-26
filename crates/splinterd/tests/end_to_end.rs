@@ -1517,6 +1517,83 @@ async fn runtime_relaunch_and_restore_preserve_topology_revision() {
     .expect("runtime relaunch/restore scenario timed out");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn code_mode_reads_subscribe_detach_and_reject_stale_references() {
+    use serde_json::json;
+    use splinterm_mcp::code::operations_for_integration_test as run;
+
+    time::timeout(TEST_TIMEOUT, async {
+        let daemon = Daemon::start().await;
+        let mut setup = daemon.connect().await;
+        let revision = setup.topology_revision().await;
+        let Response::LairCreated { lair, incarnation, .. } = setup
+            .request(Request::CreateLair {
+                expected_topology_revision: revision,
+                name: "code reads".to_owned(),
+                launch: LaunchParameters {
+                    cwd: daemon.runtime.clone(),
+                    command: vec!["/bin/sh".into(), "-c".into(),
+                        "i=0; while [ \"$i\" -lt 60 ]; do echo line-$i; i=$((i+1)); done; echo marker; exec cat".into()],
+                    shell: None,
+                    login_shell: false,
+                    scrollback_lines: 100,
+                },
+                generated_name: false,
+            }).await
+        else {
+            panic!("test pane was not created");
+        };
+        let splint = lair.dojos[0].default_focus;
+        let snapshot = visible_snapshot_until(&mut setup, splint, incarnation, "marker").await;
+        assert!(snapshot.available_scrollback_rows > MAX_SNAPSHOT_SCROLLBACK_ROWS);
+        let id = splint.to_string();
+        let pane = json!({"splint_id":id, "incarnation":incarnation});
+        let mut wait = pane.clone();
+        wait["matching"] = json!(false);
+        wait["idle_ms"] = json!(120);
+        wait["timeout_ms"] = json!(2000);
+        let mut query = pane.clone();
+        query["query"] = json!("line-0");
+        let operations = [
+            ("ping", json!({})),
+            ("lair", json!({"lair_id":lair.id.to_string()})),
+            ("splint", pane.clone()),
+            ("waitFor", wait.clone()),
+            ("waitNext", json!({})),
+            ("waitEnd", json!({})),
+            ("screen", pane.clone()),
+            ("scrollback", pane.clone()),
+            ("search", query),
+        ];
+        let report = run(&daemon.socket, &operations).await;
+        assert_eq!(report["ok"], true, "{report}");
+        assert_eq!(report["content_trust"], "untrusted_terminal_data");
+        let data = &report["result"];
+        assert_eq!(data[1]["data"]["lairs"][0]["name"], "code reads");
+        assert_eq!(data[2]["resource"]["current_incarnation"], incarnation);
+        assert_eq!(data[4]["timedOut"], false);
+        assert!(data[6]["data"]["text"].as_str().unwrap().contains("marker"));
+        let history = &data[7]["data"];
+        let text = history["text"].as_str().unwrap();
+        assert!(text.contains("line-") && !text.contains("marker") && !text.contains("line-0"));
+        assert!(history["continuation_cursor"].is_string());
+        assert!(data[8]["data"]["matches"][0]["preview"].as_str().unwrap().contains("line-0"));
+        wait["idle_ms"] = json!(1000);
+        wait["timeout_ms"] = json!(50);
+        let timed = run(&daemon.socket, &[
+            ("waitFor", wait), ("waitNext", json!({})), ("waitEnd", json!({}))
+        ]).await;
+        assert_eq!(timed["result"][1]["timedOut"], true, "{timed}");
+        assert!(timed["result"][1]["text"].as_str().unwrap().contains("marker"));
+        let stale = json!({"splint_id":id, "incarnation":incarnation+1});
+        for op in ["splint", "screen", "scrollback"] {
+            let error = run(&daemon.socket, &[(op, stale.clone())]).await;
+            assert_eq!(error["error"]["code"], "stale_incarnation", "{op} {error}");
+        }
+        daemon.shutdown();
+    }).await.expect("Code Mode subscription scenario timed out");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mcp_controller_registry_owns_handled_and_atomic_actions() {
     time::timeout(Duration::from_secs(60), async {
