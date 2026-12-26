@@ -281,6 +281,57 @@ both run `splinterm remotes`: one Window that lists the profiles in
 terminal. It needs no local daemon. See
 `configuration.md` for the suggested Omarchy shortcut split.
 
+## Trusted-UI identity and installation
+
+These rules implement [AGENTS.md](../AGENTS.md) §4.4. At `Hello`, the
+daemon checks the connecting process against the device and inode of the
+`splinterm` binary beside its own executable. For the system package these
+are `/usr/bin/splinterm` and `/usr/bin/splinterd`.
+
+The operator decisions of 2026-10-20 bind trust to each connection and process.
+
+- On every request the daemon checks the original executable device and
+  inode through `/proc/<pid>/exe`. Its pinned pidfd proves process identity.
+  On kernels without `SO_PEERPIDFD` the recorded start time supplies that proof.
+  A different executable or an unprovable identity loses trust. An inherited
+  descriptor does not cause a second process to be identified.
+- The same process may open a new trusted connection while another trusted
+  connection remains open and it still executes that same file. Match PID,
+  start time and pidfs inode where available. The bounded registry counts
+  connections and removes an entry with the last trusted connection. This
+  keeps a running Window working across package replacement, including new
+  tabs and panes. A fresh process must match the installed sibling or the
+  specific snapshot below.
+- Under the 2026-10-18 handoff decision (Plan 0037,
+  [ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md)), an adopted daemon
+  may also trust the exact sealed forward client snapshot it verified against
+  the package record and pinned for its own lifetime. Match device and inode,
+  never a content hash. A fresh daemon pins no snapshot. No other image,
+  including a stale pre-upgrade inode, gains trust by this route.
+
+Before installing, check `command -v splinterm`, the desktop launcher's
+`PATH`, the running daemon executable and both executable device/inode pairs.
+The wrapper resolves `splinterm` through `PATH`. A development copy earlier
+on the path, including in `~/.local/bin` or `~/.cargo/bin`, can make the
+launcher exit as unauthorized before a Window maps.
+
+1. Both `./install.sh` and VM `package-build` package only a clean committed
+   `HEAD`. For approved packaged acceptance use the Omarchy VM actions
+   `package-build`, `package-status`, `package-install --confirm-guest-install`,
+   `package-launch` and `package-stop`. Never replace a workstation package
+   just for graphical testing.
+2. Ask before replacing an existing Pacman-owned `/usr/bin/splinterm`, even
+   in the VM. The confirmed guest install saves rollback copies and uses
+   passwordless guest `sudo`. A separately approved host exception must save
+   a rollback copy, use `pkexec`, remove any shadowing user-local client and
+   disclose that Pacman integrity checks report a modified file until
+   reinstall or upgrade.
+3. Verify checksums, ownership, `command -v splinterm`, `desktop-file-validate`
+   and human-mode `/usr/bin/splinterm list`. The `--output json list` command
+   requests the automation role and may be denied without persistent policy.
+   Launch the desktop entry only under the separately approved graphical
+   sequence in §3.
+
 ## Desktop launcher and the running daemon
 
 A package upgrade replaces the files under `/usr` but leaves the running

@@ -151,15 +151,17 @@ Closing a window or tab detaches your view; terminating a running Splint or Dojo
 
 ## Development
 
-Splinterm is a Rust workspace. Standard checks:
+Run checks in your task worktree with Python 3.11+ and Git. See
+[Contributing](CONTRIBUTING.md#standard-validation) for setup and test selection.
 
 ```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./dev check --plan    # preview affected files and commands
+./dev check           # run the selected non-graphical checks
+./dev check --full    # run the full local suite
 ```
 
-To hack on Splinterm without touching your live desktop daemon, use the isolated test wrapper:
+For a development daemon with a private socket, state and configuration per
+checkout, use the [isolated test wrapper](CONTRIBUTING.md#isolated-daemon-and-client-development).
 
 ```bash
 ./splinterm-test          # build, start or reuse the isolated daemon, and open a window

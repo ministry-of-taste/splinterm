@@ -17,21 +17,24 @@ git worktree add --no-track -b feat/my-change \
 
 Keep one writer per worktree, run focused checks and `git diff --check`, push with `git push --set-upstream origin HEAD`, and open a PR for squash merge. Clean up the merged branch and worktree afterward. See `CONTRIBUTING.md` and `AGENTS.md` in the repository for the full workflow and agent guardrails.
 
-## Standard Rust validation
+## Checking a change
 
-Run from the worktree root:
+With Git and Python 3.11+ on your path, run these commands in your worktree.
 
 ```bash
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+./dev check --plan    # show the base, changed files, and commands
+./dev check           # run checks for this change
+./dev check --full    # run the full local suite before integration
 ```
 
-Changes to domain or protocol behavior should include focused tests and respect crate boundaries.
+The plan includes local edits and untracked files. Shared or unrecognized
+changes select the full suite. See `CONTRIBUTING.md` for dependencies.
+Keep focused tests for domain and protocol changes.
 
 ## Testing against an isolated daemon
 
-Use `./splinterm-test` to build and run against a private owner-only socket without touching your live desktop sessions:
+Use `./splinterm-test` to build the current checkout with a private socket,
+saved state, and configuration per worktree.
 
 ```bash
 ./splinterm-test          # build, start or reuse the isolated daemon, open a window

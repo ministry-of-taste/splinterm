@@ -1,14 +1,13 @@
 # Contributing
 
-Splinterm **0.1.0 is stable** for the documented x86_64 Omarchy/Arch Linux
-platform; broader compatibility and a support lifetime are not promised.
+See [current status](docs/status.md) for the stable release, platform limits
+and supported product scope.
 Keep changes small, preserve crate and authority boundaries, and add focused
 tests for domain, protocol, terminal, renderer, or lifecycle behavior.
 
-Read [`docs/status.md`](docs/status.md) for current product scope and
-[`docs/architecture.md`](docs/architecture.md) before changing ownership or
-protocol boundaries. Plans, spikes, benchmarks, and retained artifacts are
-historical evidence; do not rewrite them merely to match current marketing.
+Read [the architecture guide](docs/architecture.md) before changing ownership
+or protocol boundaries. Preserve historical plans, spikes, benchmarks and
+retained evidence.
 
 ## Branch and worktree workflow
 
@@ -27,18 +26,15 @@ cd "$worktree"
 Use `plan/…`, `feat/…`, `fix/…`, `docs/…`, or `release/…` names with one coherent
 milestone per branch. Base 0.2 and general work on `origin/main`; base an
 explicitly authorized 0.1 maintenance patch on `origin/maint/0.1`. Merge the
-maintenance patch back to `maint/0.1`. After each maintenance release, a
-maintainer merges `maint/0.1` into `main` with a merge commit, never a squash
-or cherry-pick, so every published release stays in `main`'s history; `main`
-CI fails while a release tag is missing from it. New features land on `main`
-first, and `maint/0.1` receives fixes only. One writer owns each branch/worktree; dependent or overlapping
-milestones remain serial. Read-only review may inspect the same worktree, while
+fix back to `maint/0.1`. Follow the [maintenance release merge procedure](docs/release-automation.md#merging-maintenance-releases)
+before other work lands on `main`. One writer owns each branch and worktree.
+Keep dependent or overlapping milestones serial. Read-only review may inspect the same worktree, while
 intentionally concurrent writers require separate worktrees and explicit
 approval under [`AGENTS.md`](AGENTS.md).
 
 Open a pull request only after focused validation, actual-diff inspection,
 `git diff --check`, and the independent review required by the owning plan.
-Publish the exact task branch with an upstream of the same name, then open the
+With approval, publish the exact task branch with an upstream of the same name, then open the
 pull request:
 
 ```bash
@@ -78,10 +74,37 @@ approval, validation, and review requirements.
 
 ## Standard validation
 
-Use the narrowest tier that proves the current boundary; do not run every tier
-after every edit.
+Start in the task worktree with Git and Python 3.11 or newer. On NixOS,
+run `nix develop` for the compiler, native libraries, test fonts, Node and
+Python dependencies.
 
-During implementation, run exact affected tests and cheap hygiene checks:
+```bash
+./dev check --plan
+./dev check
+```
+
+The plan shows the checkout, branch, merge base with `origin/main`, committed
+and local paths (including staged and untracked files) and exact commands.
+It fetches nothing and runs no checks. Both sides of a rename count. Use
+`--base origin/maint/0.1` for an approved maintenance fix. On failure, rerun
+the printed command from the indicated worktree.
+
+| Change | Local checks in addition to Git whitespace and release preflight |
+| --- | --- |
+| Rust source | Formatting, Clippy and serial tests for the changed crates, including daemon helpers where needed |
+| Development tooling | Corresponding Python tests and ShellCheck for scripts linted by CI |
+| Website | `npm run validate` in `site/`, with `npm ci` for missing, incomplete or outdated dependencies |
+| Shared manifests, unknown paths or missing comparison base | Full local suite |
+
+The full suite needs the Rust toolchain from [Cargo.toml](Cargo.toml),
+Clippy, rustfmt, ShellCheck, `dbus-run-session`, the build libraries and test fonts used by
+[CI](.github/workflows/ci.yml), Node 22+ with npm, and Python packages
+`jsonschema`, `referencing`, `pillow` and `pytest`. The site install refreshes
+when either package manifest is newer than npm's installed lockfile.
+The command never launches a Window, installs a system package, deploys the
+site or publishes work. The merge queue and release checks still apply.
+
+While iterating, run the smallest relevant test directly.
 
 ```bash
 cargo test -p PACKAGE TEST_FILTER -- --exact
@@ -89,18 +112,18 @@ cargo fmt --all --check
 git diff --check
 ```
 
-At a coherent milestone, run the affected crate or integration targets plus
-strict workspace linting:
+At a coherent Rust milestone, run `./dev check` and add strict workspace
+linting if the plan only linted individual crates.
 
 ```bash
-cargo test -p PACKAGE
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
-At an integration or release boundary, run the complete workspace once:
+At an integration or release boundary use the full local suite once. It
+includes workspace linting and the serialized workspace test run.
 
 ```bash
-cargo test --workspace -- --test-threads=1
+./dev check --full
 ```
 
 Serialized execution is required for suites that own process, socket, signal,
@@ -160,9 +183,11 @@ appstreamcli validate --no-net dist/metainfo/com.oldjobobo.splinterm.metainfo.xm
 
 ## Isolated daemon and client development
 
-Never debug routine source changes against the packaged production daemon or its
-state. The repository helper builds development binaries and uses its own socket,
-state, and configuration:
+Keep routine source work separate from the packaged production daemon.
+`./splinterm-test` builds from its own checkout and runs the binaries reported
+by Cargo. A private directory per checkout under `$XDG_RUNTIME_DIR` (fallback
+`/tmp`) holds the daemon socket, logs, state and configuration. The helper
+ignores the caller's Splinterm socket, policy, remote profiles and configuration paths.
 
 ```bash
 ./splinterm-test          # build, start/reuse the isolated daemon, open a client
@@ -170,6 +195,13 @@ state, and configuration:
 ./splinterm-test ping     # build and verify the isolated daemon
 ./splinterm-test stop     # stop the exact isolated daemon
 ```
+
+The default profile is `release`. Select `SPLINTERM_TEST_PROFILE=debug` for
+local debugging. The VM may override the checkout with `SPLINTERM_REPO`.
+`SPLINTERM_TEST_RUNTIME` selects a dedicated private directory (mode `0700`,
+empty on first use) that belongs to one checkout. Stopping its daemon leaves
+its test state for the next run. Obtain graphical approval before `launch` or
+`restart`.
 
 For custom harnesses, create a unique short temporary root and set at least
 `SPLINTERM_SOCKET`, `XDG_STATE_HOME`, and `SPLINTERM_CONFIG` for every daemon and

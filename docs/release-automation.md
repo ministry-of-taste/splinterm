@@ -92,7 +92,7 @@ covered. A skipped `nix` on a push or merge group still fails `check`.
 | `workspace-tests` | workspace lib/bin/example/doc tests plus every Rust integration target except the separately isolated daemon and MCP targets |
 | `daemon-tests` | `splinterd` `end_to_end`, serialized, no retry-to-green |
 | `mcp-tests` | `schema_inventory` and `stdio_protocol`, serialized, no retry-to-green |
-| `package-automation` | all four `packaging/PKGBUILD::check()` Python suites plus package/release workflow and helper tests |
+| `package-automation` | all Python suites in [the package recipe](../packaging/PKGBUILD) plus workflow, developer tooling and helper tests |
 | `renderer-contracts` | adopted Splinterm semantic vectors, public contract fixtures, and correctness-report contracts |
 | `nix` | `nix flake check`: NixOS packages, module, and headless VM lifecycle |
 | `arch-warning-check` | warning-free `cargo check` with the current Arch toolchain |
@@ -107,8 +107,8 @@ vetoes.
 Together, the split Rust commands are equivalent to
 `cargo test --frozen --workspace -- --test-threads=1`: workspace unit, binary,
 example, and documentation tests run once, and every checked-in integration
-target is named exactly once. The package automation boundary runs each of the
-four Python commands from `packaging/PKGBUILD::check()` exactly once. The policy
+target is named exactly once. The package automation boundary runs each Python
+command from `packaging/PKGBUILD::check()` exactly once. The policy
 test in `tools/release/test_ci_workflow.py` keeps this matrix synchronized with
 current integration targets and the package recipe.
 
@@ -178,6 +178,20 @@ Branch protection for `main` keeps `check` as the only required status check
 merge method. Because the queue tests each entry on top of the current base,
 the "Require branches to be up to date before merging" setting no longer
 gates merges.
+
+### Merging maintenance releases
+
+Features land on `main` first. Only fixes belong on `maint/0.1`. After every
+maintenance release, merge `origin/maint/0.1` into a reviewed integration
+branch cut from `origin/main`. Land that PR using a merge commit before any
+other work lands on `main`. Squashing, rebasing or cherry-picking this merge
+breaks release ancestry. CI requires every published release tag in the
+history of `main`.
+
+The repository normally allows only squash merges and requires linear
+history on `main`. Get explicit user approval **each time** before a maintainer
+enables merge commits and suspends the linear-history rule for this one
+merge. Restore both settings immediately afterward and verify them.
 
 ## Human approval boundary
 
