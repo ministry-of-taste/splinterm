@@ -106,6 +106,22 @@ tab. Tabs never enter `splinterm-core`, daemon topology, policy, audit, public
 CLI/MCP data, or child context. The same Window may reference Dojos from
 multiple Lairs, while duplicate opens activate the existing local tab.
 
+The terminal kernel owns [Kitty keyboard negotiation](usage.md#keypad-and-modified-keys-in-terminal-applications),
+including the reply to a flags query before device attributes. Each screen
+has room for 16 saved settings. Opening a fresh alternate grid starts it in
+legacy mode. Checkpoints preserve both stacks and any unfinished query.
+Private protocol 49 carries the active five bits in snapshots and mode
+updates. Both ends must agree because a positive query reply commits the
+Window to a particular input encoding.
+
+The Window encodes disambiguated keys, event types, alternate keys, all-key
+reporting and associated text using the selected XKB layout. Local shortcuts
+and text fields run first. Only a press delivered to the terminal can
+generate a repeat or release, bound to its input generation, keyboard flags
+and controller channel. Focus loss clears that state. IME commits with
+associated text use key number zero. Pasted text and explicit automation
+input keep their existing byte contracts.
+
 Open tabs retain bounded terminal subscriptions. Hidden tabs drain semantic
 updates without painting, blinking, resizing, focus reporting, or controller
 ownership; activation installs cached frontend state and performs one active

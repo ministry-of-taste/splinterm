@@ -5168,6 +5168,7 @@ fn history_test_snapshot(first: u64, last: u64, available: usize) -> TerminalSna
         input_modes: TerminalInputModes {
             application_cursor: false,
             application_keypad: false,
+            kitty_keyboard: 0,
             focus_reporting: false,
             bracketed_paste: false,
             cursor_visible: true,
@@ -5265,6 +5266,55 @@ fn reconstructed_history_trims_cached_rows_only_after_omitted_history() {
     apply_terminal_update(&mut snapshot, update);
     assert_eq!(snapshot.scrollback_rows, history_test_rows(6, 13));
     assert_eq!(snapshot.omitted_oldest_scrollback_rows, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kitty_keyboard_queries_and_mode_only_changes_reach_attached_clients() {
+    time::timeout(Duration::from_secs(30), async {
+        let daemon = Daemon::start().await;
+        let mut admin = daemon.connect().await;
+        let shell = shell_script(
+            &daemon,
+            "keyboard",
+            r#"
+            set -eu
+            stty raw -echo
+            printf '\033[>1u\033[?u'
+            reply=$(dd bs=1 count=5 2>/dev/null)
+            test "$reply" = "$(printf '\033[?1u')"
+            printf 'keyboard-ready'
+            dd bs=1 count=1 >/dev/null 2>&1
+            printf '\033[=30;2u'
+            dd bs=1 count=1 >/dev/null 2>&1
+            printf '\033[<u'
+            exec sleep 60
+        "#,
+        );
+        let target = create_lair_with(&daemon, &mut admin, plain_shell_launch(&shell)).await;
+        let id = target.splint_id;
+        let incarnation = target.incarnation;
+        let ready = visible_snapshot_until(&mut admin, id, incarnation, "keyboard-ready").await;
+        assert_eq!(ready.input_modes.kitty_keyboard, 1);
+        let mut subscriber = daemon.connect().await;
+        let (sub, mut view) = subscriber.attach_with_scrollback(id, incarnation, 0).await;
+        for expected in [31, 0] {
+            admin.input(id, incarnation, b"x").await;
+            while view.input_modes.kitty_keyboard != expected {
+                match subscriber.next_event(sub).await.1 {
+                    SubscriptionEvent::Update { update } => {
+                        apply_terminal_update(&mut view, update);
+                    }
+                    event => panic!("expected a mode delta, got {event:?}"),
+                }
+            }
+            let latest =
+                visible_snapshot_until(&mut admin, id, incarnation, "keyboard-ready").await;
+            assert_eq!(latest.input_modes, view.input_modes);
+        }
+        daemon.shutdown();
+    })
+    .await
+    .expect("Kitty mode negotiation timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

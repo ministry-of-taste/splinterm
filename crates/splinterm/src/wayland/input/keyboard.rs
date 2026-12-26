@@ -81,6 +81,17 @@ pub(in crate::wayland) fn key_input(
     modifiers: Modifiers,
     modes: TerminalInputModes,
 ) -> Option<Vec<u8>> {
+    super::kitty::Key::synthetic(keysym)
+        .encode(utf8, modifiers, modes, super::kitty::Kind::Press, 0)
+        .map(|encoded| encoded.bytes)
+}
+
+pub(super) fn legacy_input(
+    keysym: Keysym,
+    utf8: Option<&str>,
+    modifiers: Modifiers,
+    modes: TerminalInputModes,
+) -> Option<Vec<u8>> {
     let mut alt_is_encoded = false;
     let mut bytes = match keysym {
         Keysym::Return | Keysym::KP_Enter => vec![b'\r'],
@@ -178,6 +189,7 @@ mod tests {
         TerminalInputModes {
             application_cursor: false,
             application_keypad: false,
+            kitty_keyboard: 0,
             focus_reporting: false,
             bracketed_paste: false,
             cursor_visible: true,

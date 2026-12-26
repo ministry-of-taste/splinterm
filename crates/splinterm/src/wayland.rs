@@ -1186,6 +1186,7 @@ fn assemble_app(
             scrollback_wheel: WheelAccumulator::default(),
             cursor_blink_visible: true,
             last_cursor_blink: Instant::now(),
+            terminal_keys: input::terminal_keys::TerminalKeys::default(),
             pressed_keys: HashSet::new(),
             carried_keys: HashSet::new(),
         },
@@ -2879,6 +2880,7 @@ struct InputState {
     last_cursor_blink: Instant,
     /// Keys held down now, by raw code, so a staged Window can carry them
     /// into its next phase.
+    terminal_keys: input::terminal_keys::TerminalKeys,
     pressed_keys: HashSet<u32>,
     /// Keys held across a phase switch or pressed while parked: their
     /// repeats are ignored until they are released.
@@ -3085,6 +3087,7 @@ impl PanesState {
             TerminalInputModes {
                 application_cursor: false,
                 application_keypad: false,
+                kitty_keyboard: 0,
                 focus_reporting: false,
                 bracketed_paste: false,
                 cursor_visible: true,
@@ -4574,6 +4577,7 @@ fn pending_remote_snapshot(splint_id: SplintId, columns: usize, rows: usize) -> 
         input_modes: TerminalInputModes {
             application_cursor: false,
             application_keypad: false,
+            kitty_keyboard: 0,
             focus_reporting: false,
             bracketed_paste: false,
             cursor_visible: false,
@@ -10482,7 +10486,12 @@ impl App {
         clippy::too_many_lines,
         reason = "trusted local shortcuts and search editing share one ordered keyboard boundary"
     )]
-    fn handle_key(&mut self, event: &KeyEvent, queue_handle: &QueueHandle<Self>) {
+    fn handle_key(
+        &mut self,
+        event: &KeyEvent,
+        queue_handle: &QueueHandle<Self>,
+        kind: input::kitty::Kind,
+    ) {
         if self.modal.dojo_prompt.is_some() {
             let mut execute = false;
             let mut close = false;
@@ -10913,21 +10922,50 @@ impl App {
             self.scheduling.request_exit(ExitClass::CleanUserClose);
             return;
         }
-        let utf8 = if self.input.ime.composing()
-            && !self.input.modifiers.ctrl
-            && !self.input.modifiers.alt
+        self.terminal_key(event, kind);
+    }
+
+    fn terminal_key(&mut self, event: &KeyEvent, kind: input::kitty::Kind) {
+        if self.pty_input_blocked()
+            || self.consent_or_picker_open()
+            || self.explorer.focused()
+            || self.panes.pane.search.input.is_some()
+            || self.scheduling.parked.is_some()
         {
+            return;
+        }
+        let Some(commands) = self.panes.pane.commands.as_ref() else {
+            return;
+        };
+        let target = input::terminal_keys::Target {
+            commands,
+            generation: self.input.input_generation,
+            modes: self.panes.input_modes(),
+        };
+        let composing =
+            self.input.ime.composing() && !self.input.modifiers.ctrl && !self.input.modifiers.alt;
+        // SCTK supplies text on its repeat timer but omits it on a
+        // compositor-generated repeated event. Recover only that key's text.
+        let mut repeated = [0; 4];
+        let utf8 = if composing {
             None
+        } else if kind == input::kitty::Kind::Repeat && event.utf8.is_none() {
+            event
+                .keysym
+                .key_char()
+                .map(|ch| &*ch.encode_utf8(&mut repeated))
         } else {
             event.utf8.as_deref()
         };
-        if let Some(bytes) = key_input(
-            event.keysym,
-            utf8,
-            self.input.modifiers,
-            self.panes.input_modes(),
-        ) {
-            self.send_command(WindowCommand::Input(bytes));
+        if let Some(bytes) =
+            self.input
+                .terminal_keys
+                .encode(event, kind, utf8, self.input.modifiers, &target)
+        {
+            self.queue_terminal_input(bytes);
+            if self.input.terminal_input_saturated {
+                self.input.terminal_keys.forget(event.raw_code);
+            }
         }
     }
 
@@ -16582,6 +16620,7 @@ mod tests {
             input_modes: TerminalInputModes {
                 application_cursor: false,
                 application_keypad: false,
+                kitty_keyboard: 0,
                 focus_reporting: false,
                 bracketed_paste: false,
                 cursor_visible: true,
@@ -20471,6 +20510,7 @@ mod tests {
         TerminalInputModes {
             application_cursor: false,
             application_keypad: false,
+            kitty_keyboard: 0,
             focus_reporting: false,
             bracketed_paste: false,
             cursor_visible: true,

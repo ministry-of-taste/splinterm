@@ -134,6 +134,8 @@ struct TerminalCheckpointV1 {
     saved_attributes: Attributes,
     scroll_region: ScrollRegion,
     modes: TerminalModes,
+    #[serde(default, skip_serializing_if = "super::keyboard::History::is_empty")]
+    keyboard: super::keyboard::History,
     #[serde(deserialize_with = "deserialize_tab_stops")]
     tab_stops: Vec<bool>,
     composed: ComposedTable,
@@ -524,6 +526,7 @@ impl TerminalCheckpointV1 {
             saved_attributes: terminal.saved_attributes,
             scroll_region: terminal.scroll_region,
             modes: terminal.modes,
+            keyboard: terminal.keyboard,
             tab_stops: terminal.tab_stops.clone(),
             composed,
             cell_pixels: terminal.cell_pixels,
@@ -579,7 +582,8 @@ impl TerminalCheckpointV1 {
         let event_body_bytes = self.events.iter().try_fold(0_usize, |total, event| {
             total.checked_add(event.body_bytes())
         });
-        if !self.normal.checkpoint_is_valid(composed_entries)
+        if !self.keyboard.valid(self.active, self.modes.kitty_keyboard)
+            || !self.normal.checkpoint_is_valid(composed_entries)
             || !self.alternate.checkpoint_is_valid(composed_entries)
             || self.alternate.columns() != columns
             || self.alternate.screen_rows() != rows
@@ -665,6 +669,7 @@ impl TerminalCheckpointV1 {
             saved_attributes: self.saved_attributes,
             scroll_region: self.scroll_region,
             modes: self.modes,
+            keyboard: self.keyboard,
             synchronized_updates: false,
             synchronized_change: ChangeSet::default(),
             tab_stops: self.tab_stops,

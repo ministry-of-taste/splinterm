@@ -576,6 +576,21 @@ The same profile ships atomic `omarchy.t`, `omarchy.tdl`, `omarchy.tds`,
 separate `s`, `sdl`, `sds`, `sdlm`, and `ssl` names and install only through an
 explicit collision-safe workflow. See [Presets](presets.md) for exact behavior.
 
+## Keypad and modified keys in terminal applications
+
+Development builds support the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/).
+Applications opt in per pane. There is no setting to enable. An application
+that requests disambiguation can distinguish the keypad from the number row,
+keypad Enter from Return, and Ctrl+I from Tab. Check Num Lock if a keypad
+digit is reported as a navigation key. Window shortcuts still take precedence.
+
+Ordinary shells keep their usual input. The main screen retains its settings
+when an application leaves the alternate screen. If a program leaves keyboard
+reporting enabled and the shell still accepts typing, run `reset` at the prompt.
+In report-all mode even letters and Return may be encoded. Open a new pane
+if the shell cannot accept a command. Use matching development builds of the
+Window and daemon, including on a remote host.
+
 ## Pointer, selection, clipboard, and URLs
 
 - Click a pane to focus it; click a tab to activate it.

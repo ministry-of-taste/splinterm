@@ -294,6 +294,7 @@ struct KeptWindow {
     text_input: Option<ZwpTextInputV3>,
     text_input_seat: Option<wl_seat::WlSeat>,
     modifiers: Modifiers,
+    layout: super::input::kitty::Layout,
     keyboard_focused: bool,
     last_pointer_serial: Option<u32>,
     held_keys: HashSet<u32>,
@@ -330,6 +331,7 @@ impl App {
     fn wipe_phase_input(&mut self) {
         wipe_pending_terminal_input(&mut self.input.pending_terminal_input);
         self.input.terminal_input_saturated = false;
+        self.input.terminal_keys.clear();
         self.input.prefix_state.clear();
         self.cancel_clipboard_image();
         self.clipboard.palette_image_target = None;
@@ -363,6 +365,7 @@ impl App {
             text_input: input.text_input,
             text_input_seat: input.text_input_seat,
             modifiers: input.modifiers,
+            layout: input.terminal_keys.layout,
             keyboard_focused: input.keyboard_focused,
             last_pointer_serial: input.last_pointer_serial,
             held_keys,
@@ -390,6 +393,7 @@ impl WaylandSession {
             text_input,
             text_input_seat,
             modifiers,
+            layout,
             keyboard_focused,
             last_pointer_serial,
             held_keys,
@@ -434,6 +438,7 @@ impl WaylandSession {
         app.input.text_input = text_input;
         app.input.text_input_seat = text_input_seat;
         app.input.modifiers = modifiers;
+        app.input.terminal_keys.layout = layout;
         app.input.last_pointer_serial = last_pointer_serial;
         app.input.pressed_keys.clone_from(&held_keys);
         app.input.carried_keys = held_keys;

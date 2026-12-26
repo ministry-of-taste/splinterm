@@ -17649,6 +17649,7 @@ fn wire_modes(modes: splinterm_terminal::TerminalModes) -> TerminalInputModes {
     TerminalInputModes {
         application_cursor: modes.application_cursor,
         application_keypad: modes.application_keypad,
+        kitty_keyboard: modes.kitty_keyboard,
         focus_reporting: modes.focus_reporting,
         bracketed_paste: modes.bracketed_paste,
         cursor_visible: modes.cursor_visible,
@@ -28865,6 +28866,7 @@ mod tests {
                     input_modes: TerminalInputModes {
                         application_cursor: false,
                         application_keypad: false,
+                        kitty_keyboard: 0,
                         focus_reporting: false,
                         bracketed_paste: false,
                         cursor_visible: true,

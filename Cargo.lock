@@ -1523,6 +1523,7 @@ dependencies = [
  "uuid",
  "wayland-client",
  "wayland-protocols",
+ "xkbcommon",
  "zbus",
 ]
 

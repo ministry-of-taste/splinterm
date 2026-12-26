@@ -41,6 +41,9 @@ pub struct TerminalModes {
     pub reverse_wrap: bool,
     pub application_cursor: bool,
     pub application_keypad: bool,
+    /// Active screen's Kitty progressive keyboard enhancement flags.
+    #[serde(default, skip_serializing_if = "keyboard_disabled")]
+    pub kitty_keyboard: u8,
     pub reverse_video: bool,
     pub cursor_visible: bool,
     pub cursor_blink: bool,
@@ -48,6 +51,14 @@ pub struct TerminalModes {
     pub bracketed_paste: bool,
     pub mouse_tracking: MouseTracking,
     pub sgr_mouse: bool,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip predicate receives a reference"
+)]
+fn keyboard_disabled(flags: &u8) -> bool {
+    *flags == 0
 }
 
 impl Default for TerminalModes {
@@ -59,6 +70,7 @@ impl Default for TerminalModes {
             reverse_wrap: false,
             application_cursor: false,
             application_keypad: false,
+            kitty_keyboard: 0,
             reverse_video: false,
             cursor_visible: true,
             cursor_blink: true,

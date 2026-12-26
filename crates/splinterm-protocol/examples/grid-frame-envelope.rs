@@ -102,6 +102,7 @@ fn snapshot(profile: CellProfile) -> Value {
         "input_modes": {
             "application_cursor": false,
             "application_keypad": false,
+            "kitty_keyboard": 0,
             "focus_reporting": false,
             "bracketed_paste": false,
             "cursor_visible": true,
