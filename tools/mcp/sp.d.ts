@@ -16,7 +16,7 @@ type Confirm = {confirm:true}
 type Page = {title:string, text?:string, rows?:{linebreak:boolean, cells:{text:string,width:number}[]}[], cursor?:string, resyncRequired:boolean}
 type Key = "enter"|"tab"|"shift-tab"|"escape"|"backspace"|`ctrl-${string}`
 type Mode = "input"|"resize"
-type Transfer = {id:string, modes:Mode[]}
+type Transfer = {id:string}
 type Restored = {restored:number, failed:number, partial:boolean}
 type Access = "look"|"look_and_type"|"manage"|{scopes:string[]}|{cancelRequestId:string}
 interface Control {
