@@ -1,3 +1,4 @@
+use super::super::input::{consume_shortcut_repeat, kitty::Kind};
 use std::time::Instant;
 
 use super::super::{
@@ -53,6 +54,8 @@ impl KeyboardHandler for App {
         if surface == self.surface.window.wl_surface() {
             // Leaving releases every key without release events.
             self.input.pressed_keys.clear();
+            self.modal.session_picker_consumed_keys.clear();
+            self.input.terminal_keys.clear();
             self.input.prefix_state.clear();
             self.close_copy_mode();
             self.set_ime_focus(false);
@@ -80,6 +83,10 @@ impl KeyboardHandler for App {
         event: KeyEvent,
     ) {
         self.input.pressed_keys.insert(event.raw_code);
+        self.modal
+            .session_picker_consumed_keys
+            .remove(&event.raw_code);
+        self.input.terminal_keys.press(event.raw_code, event.keysym);
         self.input.last_input_serial = Some(serial);
         if self.scheduling.parked.is_some() {
             // A parked Window takes no input: its phase has ended.
@@ -121,7 +128,7 @@ impl KeyboardHandler for App {
             self.modal
                 .session_picker_consumed_keys
                 .insert(event.raw_code);
-            self.handle_key(&event, queue_handle);
+            self.handle_key(&event, queue_handle, Kind::Press);
             if self.presentation.full_redraw
                 && let Err(error) = self.schedule_draw(queue_handle)
             {
@@ -133,7 +140,7 @@ impl KeyboardHandler for App {
             self.modal
                 .session_picker_consumed_keys
                 .insert(event.raw_code);
-            self.handle_key(&event, queue_handle);
+            self.handle_key(&event, queue_handle, Kind::Press);
             if (self.presentation.full_redraw || self.modal.session_picker_redraw)
                 && let Err(error) = self.schedule_draw(queue_handle)
             {
@@ -579,7 +586,7 @@ impl KeyboardHandler for App {
             match self.handle_history_key(&event, queue_handle) {
                 Ok(true) => {}
                 Ok(false) => {
-                    self.handle_key(&event, queue_handle);
+                    self.handle_key(&event, queue_handle, Kind::Press);
                     if self.presentation.full_redraw
                         && let Err(error) = self.schedule_draw(queue_handle)
                     {
@@ -591,10 +598,6 @@ impl KeyboardHandler for App {
         }
     }
 
-    #[allow(
-        clippy::too_many_lines,
-        reason = "ordered modal, shortcut, and terminal repeat dispatch share one keyboard event boundary"
-    )]
     fn repeat_key(
         &mut self,
         _connection: &Connection,
@@ -632,7 +635,7 @@ impl KeyboardHandler for App {
             || self.modal.dojo_prompt.is_some()
             || self.modal.tab_context_menu.is_some()
         {
-            self.handle_key(&event, queue_handle);
+            self.handle_key(&event, queue_handle, Kind::Repeat);
             if self.presentation.full_redraw
                 && let Err(error) = self.schedule_draw(queue_handle)
             {
@@ -641,7 +644,7 @@ impl KeyboardHandler for App {
             return;
         }
         if self.modal.session_picker.is_some() {
-            self.handle_key(&event, queue_handle);
+            self.handle_key(&event, queue_handle, Kind::Repeat);
             if (self.presentation.full_redraw || self.modal.session_picker_redraw)
                 && let Err(error) = self.schedule_draw(queue_handle)
             {
@@ -649,61 +652,20 @@ impl KeyboardHandler for App {
             }
             return;
         }
-        if self
-            .modal
-            .session_picker_consumed_keys
-            .contains(&event.raw_code)
-        {
-            return;
-        }
         let shortcut = shortcut_action_for(&self.input.keymap, &event, self.input.modifiers);
-        // Plan 0074: a clipboard chord whose press this Window did not see
-        // (a synthetic key, or one pressed during a modal) still never
-        // repeats into the program.
-        if clipboard_chord(shortcut) {
-            self.modal
-                .session_picker_consumed_keys
-                .insert(event.raw_code);
-            return;
-        }
-        if command_palette_shortcut_action(
+        if consume_shortcut_repeat(
             shortcut,
-            true,
             self.tab_state.managed_tabs,
-            !self.command_palette_available(),
-        )
-        .is_some()
-        {
-            self.modal
-                .session_picker_consumed_keys
-                .insert(event.raw_code);
-            return;
-        }
-        if tab_shortcut_action(shortcut, true, self.tab_state.managed_tabs).is_some() {
-            self.modal
-                .session_picker_consumed_keys
-                .insert(event.raw_code);
-            return;
-        }
-        if session_picker_shortcut_action(
-            shortcut,
-            true,
-            self.modal.session_picker.is_some()
-                || self.modal.trusted_consent.is_some()
-                || self.modal.session_picker_requested
-                || self.tab_state.session_switch_pending
-                || self.modal.session_picker_reconcile_pending
-                || self.modal.command_palette_reconcile_pending,
-        )
-        .is_some()
-        {
+            event.raw_code,
+            &mut self.modal.session_picker_consumed_keys,
+        ) {
             return;
         }
         if let Some(consent) = &self.modal.trusted_consent {
             // Trusted dialogs ignore repeats, including those of a key
             // already held when it gained focus.
             if !consent.kind.ignores_repeats() {
-                self.handle_key(&event, queue_handle);
+                self.handle_key(&event, queue_handle, Kind::Repeat);
             }
             return;
         }
@@ -715,7 +677,7 @@ impl KeyboardHandler for App {
         }
         match self.handle_history_key(&event, queue_handle) {
             Ok(true) => {}
-            Ok(false) => self.handle_key(&event, queue_handle),
+            Ok(false) => self.handle_key(&event, queue_handle, Kind::Repeat),
             Err(error) => self.scheduling.fail(error),
         }
     }
@@ -728,7 +690,14 @@ impl KeyboardHandler for App {
         _serial: u32,
         event: KeyEvent,
     ) {
-        self.input.pressed_keys.remove(&event.raw_code);
+        // Only an actual terminal press owns a release. A shortcut that
+        // suppressed a later repeat must not leave that press stuck down.
+        if self.input.pressed_keys.remove(&event.raw_code)
+            && !self.input.carried_keys.contains(&event.raw_code)
+        {
+            self.terminal_key(&event, Kind::Release);
+        }
+        self.input.terminal_keys.forget(event.raw_code);
         self.input.carried_keys.remove(&event.raw_code);
         self.modal
             .session_picker_consumed_keys
@@ -743,8 +712,51 @@ impl KeyboardHandler for App {
         _serial: u32,
         modifiers: Modifiers,
         _raw_modifiers: RawModifiers,
-        _layout: u32,
+        layout: u32,
     ) {
         self.input.modifiers = modifiers;
+        self.input.terminal_keys.layout.group = layout;
+    }
+
+    fn update_keymap(
+        &mut self,
+        _connection: &Connection,
+        _queue_handle: &QueueHandle<Self>,
+        _keyboard: &wl_keyboard::WlKeyboard,
+        keymap: smithay_client_toolkit::seat::keyboard::Keymap<'_>,
+    ) {
+        self.input.terminal_keys.clear();
+        self.input.terminal_keys.layout.replace(keymap.as_string());
+    }
+}
+
+impl App {
+    // The SCTK timer can change chords as modifiers change. Apply the same
+    // ownership rules as a compositor repeat, without invoking Window actions.
+    pub(super) fn synthetic_repeat(&mut self, event: &KeyEvent) {
+        if self.panes.input_modes().kitty_keyboard == 0
+            || !key_repeat_reaches_phase(
+                self.scheduling.parked.is_some(),
+                &self.input.carried_keys,
+                event.raw_code,
+            )
+        {
+            return;
+        }
+        let shortcut = shortcut_action_for(&self.input.keymap, event, self.input.modifiers);
+        if consume_shortcut_repeat(
+            shortcut,
+            self.tab_state.managed_tabs,
+            event.raw_code,
+            &mut self.modal.session_picker_consumed_keys,
+        ) || font_zoom_action(shortcut).is_some()
+            || matches!(
+                shortcut,
+                Some(ActionId::PageUp | ActionId::PageDown | ActionId::ReturnToLive)
+            )
+        {
+            return;
+        }
+        self.terminal_key(event, Kind::Repeat);
     }
 }

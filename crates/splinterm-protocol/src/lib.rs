@@ -18,7 +18,7 @@ use splinterm_core::{
     TopologyRevision,
 };
 
-pub const PROTOCOL_VERSION: u16 = 48;
+pub const PROTOCOL_VERSION: u16 = 49;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -5057,6 +5057,9 @@ impl TerminalUpdate {
         current_columns: usize,
         current_rows: usize,
     ) -> Result<(), ProtocolError> {
+        if let Some(modes) = self.input_modes {
+            modes.validate()?;
+        }
         if self.base_revision != current_revision || self.revision <= current_revision {
             return Err(ProtocolError::new(
                 ErrorCode::InvalidArgument,
@@ -5304,6 +5307,7 @@ impl TerminalSnapshot {
     /// Returns `InvalidArgument` when the snapshot is inconsistent or exceeds
     /// negotiated protocol limits.
     pub fn validate(&self) -> Result<(), ProtocolError> {
+        self.input_modes.validate()?;
         if self.columns == 0
             || self.columns > usize::from(MAX_COLUMNS)
             || self.rows == 0
@@ -5366,12 +5370,26 @@ pub enum ActiveScreen {
 pub struct TerminalInputModes {
     pub application_cursor: bool,
     pub application_keypad: bool,
+    /// Kitty progressive enhancement flags in the active screen buffer.
+    pub kitty_keyboard: u8,
     pub focus_reporting: bool,
     pub bracketed_paste: bool,
     pub cursor_visible: bool,
     pub cursor_blink: bool,
     pub mouse_tracking: MouseTracking,
     pub sgr_mouse: bool,
+}
+
+impl TerminalInputModes {
+    fn validate(self) -> Result<(), ProtocolError> {
+        if self.kitty_keyboard > 0x1f {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "unknown Kitty keyboard flags",
+            ));
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -7182,7 +7200,7 @@ mod tests {
 
     #[test]
     fn first_terminal_read_requests_are_explicit_protocol_v20_shapes() {
-        assert_eq!(PROTOCOL_VERSION, 48);
+        assert_eq!(PROTOCOL_VERSION, 49);
         let splint_id = SplintId::new();
         let attach = Request::Attach {
             splint_id,
@@ -7949,6 +7967,29 @@ mod tests {
         }
     }
 
+    #[test]
+    fn kitty_keyboard_flags_round_trip_in_snapshots_and_mode_only_updates() {
+        let mut full = snapshot();
+        let mut delta = update();
+        delta.rows.clear();
+        for flags in [0, 1, 3, 8, 31, 32, 255] {
+            full.input_modes.kitty_keyboard = flags;
+            delta.input_modes = Some(full.input_modes);
+            let wire = serde_json::to_vec(&full).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<TerminalSnapshot>(&wire).unwrap(),
+                full
+            );
+            let wire = serde_json::to_vec(&delta).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<TerminalUpdate>(&wire).unwrap(),
+                delta
+            );
+            assert_eq!(full.validate().is_ok(), flags < 32);
+            assert_eq!(delta.validate_against(4, 1, 1, 1).is_ok(), flags < 32);
+        }
+    }
+
     fn snapshot() -> TerminalSnapshot {
         TerminalSnapshot {
             splint_id: SplintId::new(),
@@ -7963,6 +8004,7 @@ mod tests {
             input_modes: TerminalInputModes {
                 application_cursor: false,
                 application_keypad: false,
+                kitty_keyboard: 0,
                 focus_reporting: false,
                 bracketed_paste: false,
                 cursor_visible: true,
@@ -9282,8 +9324,8 @@ mod tests {
         // An undeclared hello keeps its exact protocol 41 shape.
         let plain = serde_json::json!({
             "type": "hello",
-            "minimum_version": 48,
-            "maximum_version": 48,
+            "minimum_version": 49,
+            "maximum_version": 49,
             "role": "trusted_ui",
         });
         assert_eq!(serde_json::to_value(hello(false)).unwrap(), plain);

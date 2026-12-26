@@ -5,6 +5,7 @@
 //! `3c5b584b0eafa772eb4376fb6eaf6643399e190e`.
 
 mod checkpoint;
+mod keyboard;
 
 pub use checkpoint::{
     CheckpointError, MAX_IMAGE_STATE_CHECKPOINT_BYTES, MAX_TERMINAL_CHECKPOINT_BYTES,
@@ -52,6 +53,7 @@ pub struct Terminal {
     saved_attributes: Attributes,
     scroll_region: ScrollRegion,
     modes: TerminalModes,
+    keyboard: keyboard::History,
     synchronized_updates: bool,
     synchronized_change: ChangeSet,
     tab_stops: Vec<bool>,
@@ -291,6 +293,7 @@ impl Terminal {
             saved_attributes: Attributes::default(),
             scroll_region: ScrollRegion::new(0, i32::try_from(rows).expect("rows fit in i32")),
             modes: TerminalModes::default(),
+            keyboard: keyboard::History::default(),
             synchronized_updates: false,
             synchronized_change: ChangeSet::default(),
             tab_stops: Vec::new(),
@@ -2442,6 +2445,12 @@ impl Terminal {
             self.push_event(TerminalEvent::UnsupportedSequence("CSI intermediate"));
             return;
         }
+        if final_byte == b'u'
+            && let Some(prefix) = private
+        {
+            self.keyboard_mode(prefix, params);
+            return;
+        }
         if private == Some(b'?') && matches!(final_byte, b'h' | b'l') {
             self.set_private_modes(params, final_byte == b'h');
             return;
@@ -2921,12 +2930,16 @@ impl Terminal {
             let normal_cursor = self.normal.cursor().position();
             let background = self.attributes.background();
             self.alternate.reset_visible(background);
+            self.keyboard
+                .enter_alternate(&mut self.modes.kitty_keyboard);
             self.images.clear_screen(ActiveScreen::Alternate);
             self.kitty_image_ids.clear(ActiveScreen::Alternate);
             let alternate_position = clamp_position(&self.alternate, normal_cursor);
             self.alternate.set_cursor(Cursor::new(alternate_position));
             self.active = ActiveScreen::Alternate;
         } else if !enabled && self.active == ActiveScreen::Alternate {
+            self.keyboard
+                .leave_alternate(&mut self.modes.kitty_keyboard);
             let alternate_cursor = self.alternate.cursor().position();
             self.active = ActiveScreen::Normal;
             let normal_position = clamp_position(&self.normal, alternate_cursor);

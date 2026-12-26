@@ -1441,6 +1441,7 @@ fn stream_snapshot(splint_id: SplintId, revision: u64) -> TerminalSnapshot {
         input_modes: splinterm_protocol::TerminalInputModes {
             application_cursor: false,
             application_keypad: false,
+            kitty_keyboard: 0,
             focus_reporting: false,
             bracketed_paste: false,
             cursor_visible: true,

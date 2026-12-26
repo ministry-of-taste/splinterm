@@ -180,8 +180,11 @@ impl Dispatch<ZwpTextInputV3, u64> for App {
                         {
                             state.refresh_owned_field(target);
                         }
-                    } else {
-                        state.send_command(WindowCommand::Input(commit.into_bytes()));
+                    } else if let Some(bytes) = super::super::input::kitty::commit(
+                        commit,
+                        state.panes.input_modes().kitty_keyboard,
+                    ) {
+                        state.send_command(WindowCommand::Input(bytes));
                     }
                 }
                 if owned_target.is_some() {

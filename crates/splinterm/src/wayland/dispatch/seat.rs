@@ -1,3 +1,4 @@
+use super::super::input::terminal_keys::TerminalKeys;
 use super::super::{App, Capability, Connection, QueueHandle, SeatHandler, SeatState, wl_seat};
 
 impl SeatHandler for App {
@@ -39,7 +40,9 @@ impl SeatHandler for App {
                 &seat,
                 None,
                 self.platform.loop_handle.clone(),
-                Box::new(|_, _, _| {}),
+                // Most compositors ask SCTK to synthesize repeats. Only repeat
+                // keys the terminal actually received, never Window actions.
+                Box::new(|app, _, event| app.synthetic_repeat(&event)),
             ) {
                 Ok(keyboard) => {
                     self.input.keyboard = Some(keyboard);
@@ -86,6 +89,7 @@ impl SeatHandler for App {
                 keyboard.release();
             }
             self.input.keyboard_seat = None;
+            self.input.terminal_keys = TerminalKeys::default();
             if self.input.text_input_seat.as_ref() == Some(&seat) {
                 self.input.ime.entered = false;
                 self.input.ime_generation = self.input.ime_generation.saturating_add(1);
@@ -120,6 +124,7 @@ impl SeatHandler for App {
                 keyboard.release();
             }
             self.input.keyboard_seat = None;
+            self.input.terminal_keys = TerminalKeys::default();
             if self.input.text_input_seat.as_ref() == Some(&seat) {
                 self.input.ime.entered = false;
                 self.input.ime_generation = self.input.ime_generation.saturating_add(1);

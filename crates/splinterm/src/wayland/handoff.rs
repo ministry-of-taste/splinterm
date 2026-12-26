@@ -278,6 +278,7 @@ impl App {
         if paused {
             // Typed, pasted, and composed input is dropped, not queued.
             self.input.pending_terminal_input.clear();
+            self.input.terminal_keys.clear();
             self.input.terminal_input_saturated = false;
             self.input.prefix_state.clear();
             self.cancel_clipboard_image();

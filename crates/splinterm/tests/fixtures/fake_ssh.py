@@ -111,6 +111,7 @@ def capped_snapshot(splint_id, incarnation):
         'input_modes': {
             'application_cursor': False,
             'application_keypad': False,
+            'kitty_keyboard': 0,
             'focus_reporting': False,
             'bracketed_paste': False,
             'cursor_visible': True,
@@ -171,7 +172,7 @@ while True:
                     continue
                 private_write(channel, {
                     'type': 'hello',
-                    'version': 48,
+                    'version': 49,
                     'limits': {
                         'maximum_frame_bytes': 16777216,
                         'maximum_input_bytes': 65536,
@@ -307,6 +308,7 @@ while True:
                         'input_modes': {
                             'application_cursor': False,
                             'application_keypad': False,
+                            'kitty_keyboard': 0,
                             'focus_reporting': False,
                             'bracketed_paste': False,
                             'cursor_visible': True,

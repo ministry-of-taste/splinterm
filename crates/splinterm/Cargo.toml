@@ -42,6 +42,7 @@ unicode-width.workspace = true
 uuid.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
+xkbcommon.workspace = true
 zbus = { workspace = true, features = ["async-io"] }
 
 [dev-dependencies]

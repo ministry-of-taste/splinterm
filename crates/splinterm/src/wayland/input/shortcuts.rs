@@ -281,6 +281,27 @@ pub(in crate::wayland) const fn clipboard_chord(action: Option<ActionId>) -> boo
     )
 }
 
+/// Both repeat sources re-resolve the chord with today's modifiers.
+/// Once a Window shortcut takes the key, it keeps its repeats until key-up.
+/// History and zoom can repeat as Window actions on compositor events.
+pub(in crate::wayland) fn consume_shortcut_repeat(
+    shortcut: Option<ActionId>,
+    managed_tabs: bool,
+    raw: u32,
+    consumed: &mut HashSet<u32>,
+) -> bool {
+    if let Some(action) = shortcut
+        && !matches!(
+            action,
+            ActionId::PageUp | ActionId::PageDown | ActionId::ReturnToLive
+        )
+        && keymap_press_consumes_key(action, managed_tabs)
+    {
+        consumed.insert(raw);
+    }
+    consumed.contains(&raw)
+}
+
 /// Whether a resolved keymap press owns its raw key until release, so the
 /// repeat handler drops its auto-repeats. Font zoom keeps repeating, and tab
 /// and command-palette actions outside a managed-tab window decline and fall
@@ -690,6 +711,32 @@ mod tests {
             Modifiers::default()
         )));
         assert!(!clipboard_chord(Some(ActionId::ZoomIn)));
+    }
+
+    #[test]
+    fn a_repeat_that_becomes_a_shortcut_stays_consumed_until_release() {
+        let mut consumed = HashSet::new();
+        let mut repeat = |mods| {
+            let action = shortcut_action(Keysym::c, mods);
+            consume_shortcut_repeat(action, true, 46, &mut consumed)
+        };
+        assert!(!repeat(Modifiers::default()));
+        assert!(repeat(ctrl_shift()));
+        assert!(repeat(Modifiers::default()));
+        consumed.remove(&46);
+        assert!(!consume_shortcut_repeat(None, true, 46, &mut consumed));
+        assert!(!consume_shortcut_repeat(
+            Some(ActionId::NextDojo),
+            false,
+            46,
+            &mut consumed
+        ));
+        assert!(consume_shortcut_repeat(
+            Some(ActionId::NextDojo),
+            true,
+            46,
+            &mut consumed
+        ));
     }
 
     /// Plan 0074: text fields take Omarchy's `Ctrl+A/X/C/V` (what its

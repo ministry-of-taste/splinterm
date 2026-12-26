@@ -59,6 +59,7 @@ uuid = { version = "1.18", features = ["serde", "v4"] }
 zbus = { version = "5.12.0", default-features = false }
 wayland-client = "0.31.14"
 wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
+xkbcommon = "0.8.0"
 
 # Integration authentication hashes the exact client executable on every local
 # connection. Debug sections make test binaries unnecessarily large and dominate
