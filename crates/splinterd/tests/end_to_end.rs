@@ -1332,6 +1332,7 @@ async fn mutation_preflight_preserves_exact_scope_cas_and_descendant_denial() {
             ..
         } = scoped
             .request(Request::SplitSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: preparation.topology_revision,
                 target_splint_id: splint_id,
                 axis: Axis::Horizontal,
@@ -1369,6 +1370,7 @@ async fn mutation_preflight_preserves_exact_scope_cas_and_descendant_denial() {
         assert_eq!(
             scoped
                 .request_result(Request::SetSplitRatio {
+                    expected_incarnation: None,
                     expected_topology_revision: preparation.topology_revision,
                     target_splint_id: splint_id,
                     ancestor: 0,
@@ -1406,6 +1408,77 @@ async fn mutation_preflight_preserves_exact_scope_cas_and_descendant_denial() {
     })
     .await
     .expect("mutation preflight scenario timed out");
+}
+
+async fn reject_replaced_mutation_targets(
+    client: &mut Connection,
+    preparation: &splinterm_protocol::MutationPreparation,
+) {
+    let splint_id = preparation.splint_id.unwrap();
+    let expected_topology_revision = preparation.topology_revision;
+    let expected_incarnation = preparation.incarnation;
+    let launch = AutomationLaunch {
+        cwd: None,
+        argv: vec!["/bin/sh".to_owned()],
+    };
+    let ratio = SplitRatio::new(500).unwrap();
+    for request in [
+        Request::SplitSplintAutomation {
+            expected_incarnation,
+            expected_topology_revision,
+            target_splint_id: splint_id,
+            axis: Axis::Horizontal,
+            side: SplitSide::Second,
+            ratio,
+            launch: launch.clone(),
+        },
+        Request::RelaunchSplintAutomation {
+            expected_incarnation,
+            expected_topology_revision,
+            splint_id,
+            launch,
+        },
+        Request::RestoreSplint {
+            expected_incarnation,
+            expected_topology_revision,
+            splint_id,
+        },
+        Request::CloseSplint {
+            expected_incarnation,
+            expected_topology_revision,
+            splint_id,
+        },
+        Request::SetSplitRatio {
+            expected_incarnation,
+            expected_topology_revision,
+            target_splint_id: splint_id,
+            ancestor: 0,
+            ratio,
+        },
+        Request::SetDojoDefaultFocus {
+            expected_incarnation,
+            expected_topology_revision,
+            splint_id,
+            dojo_id: preparation.dojo_id.unwrap(),
+        },
+        Request::RenameSplint {
+            expected_incarnation,
+            expected_topology_revision,
+            splint_id,
+            title: "wrong".into(),
+        },
+        Request::ResetSplintTitle {
+            expected_incarnation,
+            expected_topology_revision,
+            splint_id,
+        },
+    ] {
+        assert_eq!(
+            client.request_result(request).await.unwrap_err().code,
+            ErrorCode::StaleIncarnation,
+        );
+    }
+    assert_eq!(client.topology_revision().await, expected_topology_revision);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1459,6 +1532,17 @@ async fn runtime_relaunch_and_restore_preserve_topology_revision() {
             time::sleep(Duration::from_millis(20)).await;
         }
 
+        // A second client can replace the process between a successful
+        // preparation and the commit without advancing the revision.
+        let Response::MutationPrepared { preparation } = client
+            .request(Request::PrepareMutation {
+                mutation: MutationPreflight::RenameSplint { splint_id },
+            })
+            .await
+        else {
+            panic!("rename preflight failed")
+        };
+        assert_eq!(preparation.incarnation, Some(first_incarnation));
         let relaunch = splinterm_mcp::dispatch_mutation_for_integration_test(
             "splinterm.relaunch_splint",
             &serde_json::json!({
@@ -1479,6 +1563,8 @@ async fn runtime_relaunch_and_restore_preserve_topology_revision() {
             .as_u64()
             .expect("MCP relaunch omitted incarnation");
         assert!(second_incarnation > first_incarnation);
+        assert_eq!(preparation.topology_revision, topology_revision);
+        reject_replaced_mutation_targets(&mut client, &preparation).await;
 
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
@@ -3305,6 +3391,7 @@ async fn new_dojo_and_restore_inject_exact_current_context() {
         let revision = connection.topology_revision().await;
         let Response::RestoreCompleted { results, .. } = connection
             .request(Request::RestoreSplint {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 splint_id: first_id,
             })
@@ -3437,6 +3524,7 @@ async fn restart_restores_ids_without_running_saved_commands() {
         let expected_topology_revision = snapshot.revision;
         let Response::RestoreCompleted { results, .. } = restored
             .request(Request::RestoreSplint {
+                expected_incarnation: None,
                 expected_topology_revision,
                 splint_id,
             })
@@ -3543,6 +3631,7 @@ async fn explicit_restore_scopes_report_per_leaf_results() {
         let expected_topology_revision = connection.topology_revision().await;
         let Response::RestoreCompleted { results, .. } = connection
             .request(Request::RestoreSplint {
+                expected_incarnation: None,
                 expected_topology_revision,
                 splint_id: first_id,
             })
@@ -4135,6 +4224,7 @@ async fn explicit_restore_after_restart_allocates_incarnations_above_every_saved
             let expected_topology_revision = connection.topology_revision().await;
             let Response::RestoreCompleted { results, .. } = connection
                 .request(Request::RestoreSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: second_id,
                 })
@@ -4193,6 +4283,7 @@ async fn explicit_restore_after_restart_allocates_incarnations_above_every_saved
             let expected_topology_revision = connection.topology_revision().await;
             let Response::RestoreCompleted { results, .. } = connection
                 .request(Request::RestoreSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id,
                 })
@@ -4310,6 +4401,7 @@ async fn topology_cas_stream_and_complete_edits() {
         assert!(matches!(
             editor
                 .request(Request::SetSplitRatio {
+                    expected_incarnation: None,
                     expected_topology_revision: topology_revision,
                     target_splint_id: sibling_id,
                     ancestor: 0,
@@ -4342,6 +4434,7 @@ async fn topology_cas_stream_and_complete_edits() {
         assert!(matches!(
             editor
                 .request(Request::RenameSplint {
+                    expected_incarnation: None,
                     expected_topology_revision: splinterm_core::TopologyRevision::new(5),
                     splint_id: initial_id,
                     title: "primary".into(),
@@ -4370,6 +4463,7 @@ async fn topology_cas_stream_and_complete_edits() {
         assert_eq!(topology_revision.get(), 7);
         let invalid_focus = editor
             .request_result(Request::SetDojoDefaultFocus {
+                expected_incarnation: None,
                 expected_topology_revision: topology_revision,
                 dojo_id,
                 splint_id: extra_splint,
@@ -4379,6 +4473,7 @@ async fn topology_cas_stream_and_complete_edits() {
         assert_eq!(invalid_focus.code, ErrorCode::InvalidArgument);
         let Response::TopologyCommitted { topology_revision } = editor
             .request(Request::SetDojoDefaultFocus {
+                expected_incarnation: None,
                 expected_topology_revision: topology_revision,
                 dojo_id,
                 splint_id: sibling_id,
@@ -4419,6 +4514,7 @@ async fn topology_cas_stream_and_complete_edits() {
         assert!(matches!(
             editor
                 .request(Request::CloseSplint {
+                    expected_incarnation: None,
                     expected_topology_revision: splinterm_core::TopologyRevision::new(9),
                     splint_id: sibling_id,
                 })
@@ -7262,6 +7358,7 @@ async fn a_split_dojo_counts_as_used() {
         let expected_topology_revision = admin.topology_revision().await;
         admin
             .request(Request::CloseSplint {
+                expected_incarnation: None,
                 expected_topology_revision,
                 splint_id: split.splint_id,
             })
@@ -7298,6 +7395,7 @@ async fn a_split_dojo_counts_as_used() {
         let expected_topology_revision = admin.topology_revision().await;
         admin
             .request(Request::CloseSplint {
+                expected_incarnation: None,
                 expected_topology_revision,
                 splint_id: extra,
             })
@@ -7348,6 +7446,7 @@ async fn dojos_count_as_used_after_input_or_rename() {
         let expected_topology_revision = admin.topology_revision().await;
         admin
             .request(Request::RenameSplint {
+                expected_incarnation: None,
                 expected_topology_revision,
                 splint_id: pane_renamed.splint_id,
                 title: "kept".into(),
@@ -7362,6 +7461,7 @@ async fn dojos_count_as_used_after_input_or_rename() {
         assert_eq!(
             admin
                 .request(Request::ResetSplintTitle {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: untouched.splint_id,
                 })
@@ -7615,6 +7715,7 @@ async fn foreground_app_names_follow_held_jobs_and_yield_to_a_rename() {
         assert!(matches!(
             admin
                 .request(Request::RenameSplint {
+                    expected_incarnation: None,
                     expected_topology_revision: revision,
                     splint_id,
                     title: "notes".into(),
@@ -7630,6 +7731,7 @@ async fn foreground_app_names_follow_held_jobs_and_yield_to_a_rename() {
         assert!(matches!(
             admin
                 .request(Request::ResetSplintTitle {
+                    expected_incarnation: None,
                     expected_topology_revision: revision,
                     splint_id,
                 })
@@ -7991,6 +8093,7 @@ async fn remembered_grant_probe() {
     let request = match probe.as_str() {
         "inspect" => Request::InspectSplint { splint_id },
         "rename" => Request::RenameSplint {
+            expected_incarnation: None,
             expected_topology_revision: TopologyRevision::new(0),
             splint_id,
             title: "renamed".into(),
@@ -8915,6 +9018,55 @@ async fn an_agent_dojo_is_granted_to_exactly_one_of_two_relayed_windows() {
     .expect("the agent Dojo offer scenario timed out");
 }
 
+// End a callback without deciding the offer. The owner stays connected,
+// but the requester must hear immediately and the next lease must be free.
+async fn release_with_pending_transfer(
+    owner: &mut splinterm_mcp::code::TestRun<'_>,
+    admin: &mut Connection,
+    pane: &serde_json::Value,
+    splint: SplintId,
+    incarnation: u64,
+) {
+    let initial = owner.call("acquire", pane.clone()).await.unwrap();
+    let stream = admin.subscribe_control(splint, incarnation).await;
+    let Response::ControlTransferPending { transfer_id, .. } = admin
+        .request(Request::RequestControlTransfer {
+            splint_id: splint,
+            incarnation,
+            modes: vec![ControlMode::Input],
+        })
+        .await
+    else {
+        panic!("expected a pending transfer")
+    };
+    owner
+        .call("release", serde_json::json!({"controller_handle": initial}))
+        .await
+        .unwrap();
+    time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let SubscriptionEvent::ControlTransferResolved {
+                transfer_id: seen,
+                outcome,
+                controller_id,
+            } = admin.next_event(stream).await.1
+            {
+                assert_eq!(seen, transfer_id);
+                assert_eq!(outcome, ControlTransferOutcome::Cancelled);
+                assert_eq!(controller_id, None);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("releasing the lease left a pending transfer");
+    admin
+        .request(Request::Detach {
+            subscription_id: stream,
+        })
+        .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn code_mode_delivers_transfer_offers_to_the_owner_only_and_releases_the_grant() {
     use serde_json::json;
@@ -8923,61 +9075,83 @@ async fn code_mode_delivers_transfer_offers_to_the_owner_only_and_releases_the_g
     time::timeout(TEST_TIMEOUT, async {
         let daemon = Daemon::start().await;
         let mut admin = daemon.connect().await;
-        let Response::LairCreated {lair, incarnation, ..} = admin.request(Request::CreateLair {
-            expected_topology_revision: TopologyRevision::default(),
-            name:"Code control".to_owned(),
-            launch:LaunchParameters {
-                cwd:daemon.runtime.clone(), command:vec!["/bin/sh".into(),"-c".into(),"exec cat".into()],
-                shell:None, login_shell:false, scrollback_lines:100,
-            },
-            generated_name:false,
-        }).await else {panic!("failed to create the control target")};
+        let Response::LairCreated { lair, incarnation, .. } = admin
+            .request(Request::CreateLair {
+                expected_topology_revision: TopologyRevision::default(),
+                name: "Code control".to_owned(),
+                launch: LaunchParameters {
+                    cwd: daemon.runtime.clone(),
+                    command: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+                    shell: None,
+                    login_shell: false,
+                    scrollback_lines: 100,
+                },
+                generated_name: false,
+            })
+            .await
+        else {
+            panic!("failed to create the control target")
+        };
         let splint = lair.dojos[0].default_focus;
-        let pane = json!({"splint_id":splint.to_string(), "incarnation":incarnation,"modes":["input","resize"]});
+        let pane = json!({
+            "splint_id": splint.to_string(), "incarnation": incarnation, "modes": ["input", "resize"]
+        });
         test_run(&daemon.socket, async |owner| {
+            release_with_pending_transfer(owner, &mut admin, &pane, splint, incarnation).await;
             let held = owner.call("acquire", pane.clone()).await.unwrap();
-            let control = json!({"controller_handle":held});
+            let control = json!({"controller_handle": held});
             let mut first = None;
             for decision in ["deny", "accept"] {
                 test_run(&daemon.socket, async |requester| {
-                    let transfer = requester.call("transfer",pane.clone());
+                    let transfer = requester.call("transfer", pane.clone());
                     let resolve = async {
                         let offer = loop {
-                            let pending = owner.call("transfers",control.clone()).await.unwrap();
-                            if let Some(offer) = pending[0]["id"].as_str(){break offer.to_owned()}
+                            let pending = owner.call("transfers", control.clone()).await.unwrap();
+                            if let Some(offer) = pending[0]["id"].as_str() {
+                                break offer.to_owned();
+                            }
                             time::sleep(Duration::from_millis(5)).await;
                         };
                         assert!(offer.starts_with("xfer_"));
-                        let choose = |id: &str| json!({"controller_handle":held,"transfer_handle":id,"decision":decision});
+                        let choose = |id: &str| json!({
+                            "controller_handle": held, "transfer_handle": id, "decision": decision
+                        });
                         if let Some(old) = first.as_deref() {
-                            assert_ne!(old,offer);
-                            assert_eq!(owner.call("decide",choose(old)).await,Err("controller_unavailable"));
+                            assert_ne!(old, offer);
+                            assert_eq!(
+                                owner.call("decide", choose(old)).await,
+                                Err("controller_unavailable")
+                            );
                         }
-                        owner.call("decide",choose(&offer)).await.unwrap();
+                        owner.call("decide", choose(&offer)).await.unwrap();
                         first = Some(offer);
                     };
                     let (result, ()) = tokio::join!(transfer, resolve);
                     if decision == "deny" {
-                        assert_eq!(result,Err("control_transfer_unavailable"));
-                        assert_eq!(owner.call("transfers",control.clone()).await.unwrap(),json!([]));
+                        assert_eq!(result, Err("control_transfer_unavailable"));
+                        assert_eq!(owner.call("transfers", control.clone()).await.unwrap(), json!([]));
                         return;
                     }
                     let granted = result.unwrap();
-                    assert_ne!(granted,held);
-                    let send = |token:&serde_json::Value| json!({"controller_handle":token,
-                        "splint_id":splint.to_string(),"incarnation":incarnation,"text":"new-owner","keys":["enter"]});
-                    assert_eq!(owner.call("input",send(&held)).await,Err("controller_unavailable"));
-                    assert_eq!(requester.call("input",send(&held)).await,Err("controller_unavailable"));
-                    requester.call("input",send(&granted)).await.unwrap();
-                    visible_snapshot_until(&mut admin,splint,incarnation,"new-owner").await;
-                    requester.call("release",json!({"controller_handle":granted})).await.unwrap();
+                    assert_ne!(granted, held);
+                    let send = |token: &serde_json::Value| json!({
+                        "controller_handle": token, "splint_id": splint.to_string(),
+                        "incarnation": incarnation, "text": "new-owner", "keys": ["enter"]
+                    });
+                    assert_eq!(owner.call("input", send(&held)).await, Err("controller_unavailable"));
+                    assert_eq!(requester.call("input", send(&held)).await, Err("controller_unavailable"));
+                    requester.call("input", send(&granted)).await.unwrap();
+                    visible_snapshot_until(&mut admin, splint, incarnation, "new-owner").await;
+                    requester.call("release", json!({"controller_handle": granted})).await.unwrap();
                 }).await;
             }
-            owner.call("release",control).await.unwrap();
+            owner.call("release", control).await.unwrap();
             admin.acquire_control(splint, incarnation).await;
         }).await;
         daemon.shutdown();
-    }).await.expect("Code Mode transfer scenario timed out");
+    })
+    .await
+    .expect("Code Mode transfer scenario timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

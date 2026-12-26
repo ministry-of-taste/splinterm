@@ -325,6 +325,7 @@ fn machine_mutation_request(
         MachineMutation::CloseSplint { splint_id, .. } => {
             topology_splint_location(topology, *splint_id)?;
             Request::CloseSplint {
+                expected_incarnation: None,
                 expected_topology_revision,
                 splint_id: *splint_id,
             }
@@ -332,6 +333,7 @@ fn machine_mutation_request(
         MachineMutation::Ratio { splint_id, ratio } => {
             topology_splint_location(topology, *splint_id)?;
             Request::SetSplitRatio {
+                expected_incarnation: None,
                 expected_topology_revision,
                 target_splint_id: *splint_id,
                 ancestor: 0,
@@ -379,6 +381,7 @@ fn machine_mutation_request(
                 bail!("selected Splint does not belong to the selected Dojo");
             }
             Request::SetDojoDefaultFocus {
+                expected_incarnation: None,
                 expected_topology_revision,
                 dojo_id: *dojo_id,
                 splint_id: *splint_id,
@@ -388,11 +391,13 @@ fn machine_mutation_request(
             topology_splint_location(topology, *splint_id)?;
             match title {
                 Some(title) => Request::RenameSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: *splint_id,
                     title: title.clone(),
                 },
                 None => Request::ResetSplintTitle {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: *splint_id,
                 },
@@ -413,6 +418,7 @@ fn machine_mutation_request(
         MachineMutation::RestoreSplint { splint_id } => {
             topology_splint_location(topology, *splint_id)?;
             Request::RestoreSplint {
+                expected_incarnation: None,
                 expected_topology_revision,
                 splint_id: *splint_id,
             }

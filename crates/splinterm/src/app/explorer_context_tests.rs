@@ -692,6 +692,7 @@ async fn use_app_name_resets_only_a_renamed_captured_splint() {
         vec![
             Request::ListLairs,
             Request::ResetSplintTitle {
+                expected_incarnation: None,
                 expected_topology_revision: target.topology_revision,
                 splint_id,
             },

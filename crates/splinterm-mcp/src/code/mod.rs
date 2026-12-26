@@ -40,6 +40,34 @@ pub fn child() -> ExitCode {
     }
 }
 
+impl Op {
+    fn can_change_state(self, args: &Value) -> bool {
+        match self {
+            Self::Acquire => args["takeover"] == true,
+            Self::Sleep
+            | Self::Log
+            | Self::Ping
+            | Self::SelfPane
+            | Self::ListLairs
+            | Self::Lair
+            | Self::Lairs
+            | Self::Splint
+            | Self::Screen
+            | Self::Scrollback
+            | Self::Search
+            | Self::WaitFor
+            | Self::WaitNext
+            | Self::WaitEnd
+            | Self::Transfers
+            | Self::Release
+            | Self::AuthorizationStatus
+            | Self::Audit => false,
+            // New operations get conservative replay guidance by default.
+            _ => true,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Report {
     logs: Vec<String>,
@@ -49,9 +77,10 @@ struct Report {
     untrusted: bool,
     truncated: bool,
     timed_out: bool,
+    replay_warning: Option<&'static str>,
 }
 
-fn error_value(failure: &DispatchFailure) -> Value {
+fn error_value(failure: &DispatchFailure, replay_warning: Option<&str>) -> Value {
     use crate::control;
     // Classic recovery text sometimes names tools that this host cannot see.
     let (message, next) = match failure.message.as_ref() {
@@ -98,10 +127,13 @@ fn error_value(failure: &DispatchFailure) -> Value {
         ),
         message => (message, None),
     };
+    let retryable = failure.retryable && failure.message != control::TRANSFER_DENIED;
     let mut value = json!({
-        "code": failure.code, "message": message, "retryable": failure.retryable && failure.message != control::TRANSFER_DENIED
+        "code": failure.code, "message": message, "retryable": retryable && replay_warning.is_none()
     });
-    if let Some(next) = next {
+    if let Some(warning) = replay_warning.filter(|_| retryable || failure.code == "internal") {
+        value["next"] = json!(warning);
+    } else if let Some(next) = next {
         value["next"] = json!(next);
     }
     value
@@ -131,7 +163,7 @@ impl Report {
                 }
                 None
             }
-            Err(failure) => Some(error_value(&failure)),
+            Err(failure) => Some(error_value(&failure, self.replay_warning)),
         };
         let mut envelope = json!({
             "schema": "splinterm.mcp.v3", "ok": error.is_none(), "result": result,
@@ -172,7 +204,30 @@ impl Report {
                     .ok_or_else(invalid)?;
                 sleep(Duration::from_millis(ms)).await;
             }
-            _ => return api.call(self, op, args).await,
+            _ => {
+                // A rejected preflight is safe to retry. A lost acknowledgement
+                // can leave an effect even when this call returned an error.
+                let write = op.can_change_state(&args);
+                let result = api.call(self, op, args).await;
+                if write {
+                    match &result {
+                        Ok(_) => {
+                            self.replay_warning.get_or_insert(
+                                "An earlier action succeeded. Check the current state before repeating it.",
+                            );
+                        }
+                        Err(error)
+                            if matches!(error.code, "timeout" | "cancelled" | "internal") =>
+                        {
+                            self.replay_warning = Some(
+                                "An action may have committed. Check the current state before repeating it.",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                return result;
+            }
         }
         Ok(Value::Null)
     }
@@ -258,7 +313,7 @@ impl Report {
                     {
                         wait.finished = true;
                     }
-                    let value = error_value(&failure);
+                    let value = error_value(&failure, self.replay_warning);
                     self.errors.push((id, failure));
                     json!({"id":id,"error":value})
                 }

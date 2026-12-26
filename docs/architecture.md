@@ -45,6 +45,13 @@ per-Splint control-status/transfer events. Command arguments
 are never rebuilt as a shell string. Protocol DTOs remain separate from
 terminal and daemon runtime structs.
 
+Private protocol 50 lets a client bind a prepared single-Splint mutation
+to a process incarnation. Relaunch and restore can change that identity
+without advancing the topology revision. The daemon checks the guard under
+the same lock it holds through launch resolution and commit. Code Mode
+supplies this guard for explicit Splint references. Older daemons fail the
+version handshake before they can ignore the guard.
+
 ### `splinterd`
 
 Owns the authoritative Topology and all PTY file descriptors, child
@@ -61,7 +68,8 @@ and subscriptions; bounded audit metadata excludes terminal, clipboard, and
 input bodies. Per-Splint controller leases bind daemon-owned connection IDs.
 Control observers receive subscriber-specific status without peer identity;
 transfer requests are bounded, owner-decided, timeout-denied, and cancelled on
-either disconnect. Forced transfer uses a separate trusted consent prompt,
+either disconnect, release of the owner's lease, or its replacement.
+Forced transfer uses a separate trusted consent prompt,
 "Just this once" only: the daemon's own dialog for the installed client, and
 for a remote Window, whose relay must run outside every Splint, an offer to
 that Window's own consent responder alone (ADR 0015), failing at once without

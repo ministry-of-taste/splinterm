@@ -401,10 +401,17 @@ impl ControllerState {
         Some(lease)
     }
 
-    fn release_owned(&mut self, connection_id: u64, controller_id: u64) -> Option<ControllerLease> {
-        (self.by_connection.get(&connection_id) == Some(&controller_id))
-            .then(|| self.release(controller_id))
-            .flatten()
+    fn release_owned(
+        &mut self,
+        connection_id: u64,
+        controller_id: u64,
+    ) -> Option<(ControllerLease, Option<PendingControlTransfer>)> {
+        if self.by_connection.get(&connection_id) != Some(&controller_id) {
+            return None;
+        }
+        let lease = self.release(controller_id)?;
+        let cancelled = self.cancel_identity_transfer(lease.splint_id, lease.incarnation);
+        Some((lease, cancelled))
     }
 
     fn release_connection(&mut self, connection_id: u64) -> Option<ControllerLease> {
@@ -537,7 +544,7 @@ impl ControllerState {
         splint_id: SplintId,
         incarnation: u64,
         grant_id: Option<u64>,
-    ) -> Result<ControllerLease, ProtocolError> {
+    ) -> Result<(ControllerLease, Option<PendingControlTransfer>), ProtocolError> {
         if self.by_connection.contains_key(&requester_connection_id) {
             return Err(ProtocolError::new(
                 ErrorCode::ControllerUnavailable,
@@ -560,7 +567,8 @@ impl ControllerState {
             ProtocolError::new(ErrorCode::ResourceLimit, "controller ID space exhausted")
         })?;
         self.release(current.id);
-        self.acquire(requester_connection_id, splint_id, incarnation, grant_id)
+        let lease = self.acquire(requester_connection_id, splint_id, incarnation, grant_id)?;
+        Ok((lease, self.cancel_identity_transfer(splint_id, incarnation)))
     }
 
     /// Gives `requester_connection_id` the Splint's controller without
@@ -5290,6 +5298,20 @@ fn publish_control_notice(state: &DaemonState, notice: ControlNotice) {
     let _ = state.control_events.send(notice);
 }
 
+fn publish_cancelled_transfer(state: &DaemonState, cancelled: Option<PendingControlTransfer>) {
+    if let Some(transfer) = cancelled {
+        publish_control_notice(
+            state,
+            ControlNotice::TransferResolved {
+                transfer,
+                outcome: ControlTransferOutcome::Cancelled,
+                controller_id: None,
+                excluded_connections: None,
+            },
+        );
+    }
+}
+
 async fn publish_control_status(state: &DaemonState, splint_id: SplintId, incarnation: u64) {
     publish_control_status_excluding(state, splint_id, incarnation, None).await;
 }
@@ -9625,6 +9647,7 @@ async fn resolve_automation_mutation(
             side,
             ratio,
             launch,
+            ..
         } => {
             let cwd = match launch.cwd.clone() {
                 Some(cwd) => cwd,
@@ -9650,6 +9673,7 @@ async fn resolve_automation_mutation(
             expected_topology_revision,
             splint_id,
             launch,
+            ..
         } => {
             let cwd = splint_durable_cwd(&*state.topology.read().await, splint_id)?;
             Request::RelaunchSplint {
@@ -9845,6 +9869,79 @@ fn remote_force_refusal_reason(
     }
 }
 
+/// A relaunch can replace a process without changing the topology revision.
+/// Hold the transaction across launch resolution and commit so even an
+/// inherited working directory belongs to the target we validated.
+async fn splint_mutation_transaction<'a>(
+    state: &'a DaemonState,
+    request: &Request,
+) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, ProtocolError> {
+    let (splint_id, expected) = match request {
+        Request::SplitSplintAutomation {
+            target_splint_id: splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::SetSplitRatio {
+            target_splint_id: splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::RelaunchSplintAutomation {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::RestoreSplint {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::CloseSplint {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::SetDojoDefaultFocus {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::RenameSplint {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::ResetSplintTitle {
+            splint_id,
+            expected_incarnation,
+            ..
+        } => (*splint_id, *expected_incarnation),
+        Request::SplitSplint {
+            target_splint_id: splint_id,
+            ..
+        }
+        | Request::RelaunchSplint { splint_id, .. } => (*splint_id, None),
+        _ => return Ok(None),
+    };
+    let transaction = state
+        .topology_transactions
+        .acquire()
+        .await
+        .map_err(|_| internal())?;
+    if let Some(expected) = expected {
+        let topology = state.topology.read().await;
+        let splint = topology.find_splint(splint_id).ok_or_else(not_found)?;
+        if expected == 0 || splint.last_incarnation != Some(expected) {
+            return Err(ProtocolError::new(
+                ErrorCode::StaleIncarnation,
+                "the prepared Splint incarnation has changed",
+            ));
+        }
+    }
+    Ok(Some(transaction))
+}
+
 /// Runs one authorized request. `admission` is the request's hold on the
 /// handoff fence ([`HandoffAdmission`]); a handler releases it only around a
 /// wait the fence must not wait out.
@@ -9866,6 +9963,7 @@ async fn handle_authorized_request(
     authorization: &RequestAuthorizationContext,
     admission: &mut HandoffAdmission<'_>,
 ) -> Result<Handled, ProtocolError> {
+    let transaction = splint_mutation_transaction(state, &request).await?;
     let request = resolve_automation_mutation(request, state).await?;
     let response = match request {
         Request::Ping => Response::Pong,
@@ -10558,11 +10656,6 @@ async fn handle_authorized_request(
             ratio,
             launch,
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             launch.validate()?;
             {
                 let lair = state.topology.read().await;
@@ -10662,11 +10755,6 @@ async fn handle_authorized_request(
             splint_id,
             launch,
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             require_current_topology_revision(state, expected_topology_revision).await?;
             let (incarnation, topology_revision) =
                 start_exited_splint(state, splint_id, &launch).await?;
@@ -10680,12 +10768,8 @@ async fn handle_authorized_request(
         Request::RestoreSplint {
             expected_topology_revision,
             splint_id,
+            ..
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             require_current_topology_revision(state, expected_topology_revision).await?;
             if state.topology.read().await.find_splint(splint_id).is_none() {
                 return Err(not_found());
@@ -10774,12 +10858,8 @@ async fn handle_authorized_request(
         Request::CloseSplint {
             expected_topology_revision,
             splint_id,
+            ..
         } => {
-            let transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             let (candidate, topology_revision) = durable_topology_candidate(state, |lair| {
                 lair.close_splint_at(expected_topology_revision, splint_id)
             })
@@ -10805,12 +10885,8 @@ async fn handle_authorized_request(
             target_splint_id,
             ancestor,
             ratio,
+            ..
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             let (candidate, topology_revision) = durable_topology_candidate(state, |lair| {
                 lair.set_split_ratio_at(
                     expected_topology_revision,
@@ -11384,12 +11460,8 @@ async fn handle_authorized_request(
             expected_topology_revision,
             dojo_id,
             splint_id,
+            ..
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             let (candidate, topology_revision) = durable_topology_candidate(state, |lair| {
                 lair.set_dojo_default_focus_at(expected_topology_revision, dojo_id, splint_id)
             })
@@ -11407,12 +11479,8 @@ async fn handle_authorized_request(
             expected_topology_revision,
             splint_id,
             title,
+            ..
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             let (candidate, topology_revision) = durable_topology_candidate(state, |lair| {
                 lair.rename_splint_at(expected_topology_revision, splint_id, title)
             })
@@ -11427,12 +11495,8 @@ async fn handle_authorized_request(
         Request::ResetSplintTitle {
             expected_topology_revision,
             splint_id,
+            ..
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
             let mut candidate = state.topology.read().await.clone();
             let reset = candidate
                 .reset_splint_title_at(expected_topology_revision, splint_id)
@@ -11985,7 +12049,7 @@ async fn handle_authorized_request(
                 }
                 refuse_while_fenced(state)?;
             }
-            let lease = {
+            let (lease, cancelled) = {
                 let grant_id = authorization.authorized_grant_id();
                 let mut controllers = state.controller.lock().await;
                 if !access_inventory::grant_live(state, grant_id).await {
@@ -11993,6 +12057,7 @@ async fn handle_authorized_request(
                 }
                 controllers.force_transfer(connection_id, splint_id, incarnation, grant_id)?
             };
+            publish_cancelled_transfer(state, cancelled);
             publish_control_status(state, splint_id, incarnation).await;
             let (lair_id, dojo_id, _) =
                 splint_containment(&*state.topology.read().await, splint_id)
@@ -12054,7 +12119,7 @@ async fn handle_authorized_request(
             .await;
         }
         Request::ReleaseControl { controller_id } => {
-            let lease = {
+            let (lease, cancelled) = {
                 let mut controllers = state.controller.lock().await;
                 let released = controllers.release_owned(connection_id, controller_id);
                 released.ok_or_else(|| {
@@ -12068,6 +12133,7 @@ async fn handle_authorized_request(
                     }
                 })?
             };
+            publish_cancelled_transfer(state, cancelled);
             publish_control_status(state, lease.splint_id, lease.incarnation).await;
             Response::Acknowledged
         }
@@ -12528,17 +12594,7 @@ async fn reclaim_control(
         None => ReclaimedFrom::Nobody,
         Some(previous) => reclaimed_from(state, previous).await,
     };
-    if let Some(transfer) = reclaim.cancelled {
-        publish_control_notice(
-            state,
-            ControlNotice::TransferResolved {
-                transfer,
-                outcome: ControlTransferOutcome::Cancelled,
-                controller_id: None,
-                excluded_connections: None,
-            },
-        );
-    }
+    publish_cancelled_transfer(state, reclaim.cancelled);
     if !reclaim.already_held {
         let reclaimed_from = reclaim.previous.map(|previous| previous.connection_id);
         publish_control_reclaim(state, splint_id, incarnation, reclaimed_from).await;
@@ -22141,6 +22197,7 @@ mod tests {
                 launch: launch.clone(),
             },
             Request::SplitSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 target_splint_id: splint_id,
                 axis,
@@ -22154,6 +22211,7 @@ mod tests {
                 launch: launch.clone(),
             },
             Request::RelaunchSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 splint_id,
                 launch: automation.clone(),
@@ -22174,6 +22232,7 @@ mod tests {
                 generated_name: false,
             },
             Request::RestoreSplint {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 splint_id,
             },
@@ -22199,12 +22258,14 @@ mod tests {
                 retention: LairRetention::Saved,
             },
             Request::SetSplitRatio {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 target_splint_id: splint_id,
                 ancestor: 0,
                 ratio,
             },
             Request::SetDojoDefaultFocus {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 dojo_id,
                 splint_id,
@@ -22221,11 +22282,13 @@ mod tests {
                 promote_transient_lair: false,
             },
             Request::RenameSplint {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 splint_id,
                 title: "splint".into(),
             },
             Request::CloseSplint {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 splint_id,
             },
@@ -25729,6 +25792,7 @@ mod tests {
             refused(splinterm_protocol::SPLINT_NOT_EXITED)
         );
         let close = Request::CloseSplint {
+            expected_incarnation: None,
             expected_topology_revision: revision,
             splint_id,
         };
@@ -25817,6 +25881,7 @@ mod tests {
         assert_eq!(round_trip, response);
         let error = resolve_automation_mutation(
             Request::SplitSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: state.topology.read().await.revision(),
                 target_splint_id: source,
                 axis: splinterm_core::Axis::Horizontal,
@@ -25957,6 +26022,7 @@ mod tests {
         assert!(usable_launch_cwd(base.join("file")).await.is_none());
         // Explicit overrides do not consult inheritance, even if no source cwd exists.
         let request = Request::SplitSplintAutomation {
+            expected_incarnation: None,
             expected_topology_revision: state.topology.read().await.revision(),
             target_splint_id: source,
             axis: splinterm_core::Axis::Horizontal,
@@ -26070,6 +26136,7 @@ mod tests {
                 &state,
                 41,
                 Request::SplitSplintAutomation {
+                    expected_incarnation: None,
                     expected_topology_revision: revision,
                     target_splint_id: source,
                     axis: splinterm_core::Axis::Horizontal,
@@ -26345,6 +26412,7 @@ mod tests {
                 generated_name: false,
             },
             Request::SplitSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: TopologyRevision::default(),
                 target_splint_id: splint_id,
                 axis: splinterm_core::Axis::Horizontal,
@@ -26513,6 +26581,7 @@ mod tests {
                 generated_name: false,
             },
             Request::SplitSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: snapshot.revision,
                 target_splint_id: splint_id,
                 axis: splinterm_core::Axis::Horizontal,
@@ -26524,6 +26593,7 @@ mod tests {
                 },
             },
             Request::RelaunchSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: snapshot.revision,
                 splint_id,
                 launch: splinterm_protocol::AutomationLaunch {
@@ -26572,6 +26642,7 @@ mod tests {
 
         let explicit = resolve_automation_mutation(
             Request::RelaunchSplintAutomation {
+                expected_incarnation: None,
                 expected_topology_revision: snapshot.revision,
                 splint_id,
                 launch: splinterm_protocol::AutomationLaunch {
@@ -26924,6 +26995,7 @@ mod tests {
         let close = tokio::spawn(async move {
             handle_request(
                 Request::CloseSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id,
                 },
@@ -27587,9 +27659,15 @@ mod tests {
         let splint_id = SplintId::new();
         let mut controllers = ControllerState::default();
         let original = controllers.acquire(10, splint_id, 4, None).unwrap();
-        let replacement = controllers
+        let pending = controllers
+            .request_transfer(30, splint_id, 4, None)
+            .unwrap();
+        let (replacement, cancelled) = controllers
             .force_transfer(20, splint_id, 4, Some(77))
             .unwrap();
+        assert_eq!(cancelled, Some(pending));
+        assert!(controllers.transfers.is_empty());
+        assert!(controllers.transfer_by_splint.is_empty());
 
         assert!(
             controllers
@@ -33713,6 +33791,7 @@ mod tests {
             state,
             81,
             Request::CloseSplint {
+                expected_incarnation: None,
                 expected_topology_revision: revision,
                 splint_id,
             },

@@ -150,3 +150,22 @@ async fn destructive_actions_and_ambiguous_takeover_are_rejected_locally() {
         "{report}"
     );
 }
+
+#[tokio::test]
+async fn code_status_never_treats_an_explicit_bad_target_as_the_enclosing_pane() {
+    let report = run(r#"
+        const errors = []
+        for (const splint of [{}, null, undefined, "pane", {incarnation:2},
+            {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103"}]) {
+          try { await sp.status("working", {splint}) }
+          catch(e) { errors.push(e.message) }
+        }
+        return errors
+    "#)
+    .await;
+    assert_eq!(
+        report["result"],
+        json!(vec!["invalid Code Mode arguments"; 6]),
+        "{report}"
+    );
+}

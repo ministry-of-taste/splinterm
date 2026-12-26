@@ -174,7 +174,11 @@
     async setRatio(s, ratio) { call("setRatio", {...ref(s), ratio}) },
     async setDefaultFocus(s) { call("setDefaultFocus", {...ref(s), dojo_id:s?.dojo}) },
     async status(state, o = {}) {
-      call("status", {...ref(o.splint), state, detail:o.detail, ttl_seconds:o.ttlSeconds})
+      // Only omission means the enclosing pane. Preserve malformed explicit
+      // targets across JSON serialization for the parent's schema check.
+      const s = o.splint
+      const target = "splint" in o ? {splint_id:s?.id ?? null, incarnation:s?.incarnation ?? null} : {}
+      call("status", {...target, state, detail:o.detail, ttl_seconds:o.ttlSeconds})
     },
     async kill(s, o) { call("kill", {...ref(s), confirm:o?.confirm}) },
     async close(s, o) { call("close", {...ref(s), confirm:o?.confirm}) },

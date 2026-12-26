@@ -354,6 +354,7 @@ async fn close_focused_splint(
         let final_leaf = validate_exited_close_target(&close_root, target, expected_incarnation)?;
         match connection
             .request(Request::CloseSplint {
+                expected_incarnation,
                 expected_topology_revision: close_revision,
                 splint_id: target,
             })
@@ -460,6 +461,7 @@ async fn apply_topology_command(
                     ),
                 },
                 LaunchSemantics::RemoteInteractive => Request::SplitSplintAutomation {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     target_splint_id: target,
                     axis,
@@ -492,6 +494,7 @@ async fn apply_topology_command(
             );
             let next = u16::try_from((current + i32::from(delta)).clamp(1, 999))?;
             Request::SetSplitRatio {
+                expected_incarnation: None,
                 expected_topology_revision,
                 target_splint_id: target,
                 ancestor: 0,
@@ -506,6 +509,7 @@ async fn apply_topology_command(
         } => {
             anyhow::ensure!(target_dojo == dojo_id, "ratio edit targeted another Dojo");
             Request::SetSplitRatio {
+                expected_incarnation: None,
                 expected_topology_revision,
                 target_splint_id: target,
                 ancestor,
@@ -3205,6 +3209,7 @@ async fn handle_session_manager_command(
                 let guard = guard.context("app name reset lacks its Explorer capture")?;
                 let response = connection
                     .request(Request::ResetSplintTitle {
+                        expected_incarnation: None,
                         expected_topology_revision: guard.topology_revision,
                         splint_id,
                     })

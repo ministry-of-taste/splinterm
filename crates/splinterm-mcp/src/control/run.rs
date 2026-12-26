@@ -7,15 +7,15 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use splinterm_core::SplintId;
 use splinterm_protocol::{
-    ControlMode, ControlTransferDecision, ControlTransferOutcome, Request, Response, ServerFrame,
-    SubscriptionEvent,
+    ControlLossReason, ControlMode, ControlTransferDecision, ControlTransferOutcome, Request,
+    Response, ServerFrame, SubscriptionEvent,
 };
 use tokio::time::{Instant, timeout_at};
 
 use super::{
     MAXIMUM_CONTROL_HANDLES, Metadata, TRANSFER_LIFETIME, Tokens, action_request, check_input_size,
     ended_transfer_failure, invalid_handle, needs_takeover_grant, parse_incarnation, parse_modes,
-    parse_splint, stale_handle, transfer_timed_out, unanswered_transfer,
+    parse_splint, reclaimed_handle, stale_handle, transfer_timed_out, unanswered_transfer,
 };
 use crate::{
     code::{Op, api::validate, invalid},
@@ -37,7 +37,27 @@ struct Lease {
     target: Metadata,
     stream: Option<Stream>,
     offer: Option<(u64, String)>,
-    lost: bool,
+    ownership: Ownership,
+}
+
+#[derive(Clone, Copy)]
+enum Ownership {
+    // The subscription starts before acquisition, so older owners' status
+    // changes may already be queued when the grant arrives.
+    AwaitingLocalStatus,
+    Local,
+    Ended,
+    Reclaimed,
+}
+
+impl Ownership {
+    fn check(self) -> Result<()> {
+        match self {
+            Self::AwaitingLocalStatus | Self::Local => Ok(()),
+            Self::Ended => Err(stale_handle()),
+            Self::Reclaimed => Err(reclaimed_handle()),
+        }
+    }
 }
 
 struct Stream {
@@ -117,9 +137,7 @@ impl RunControls {
             }
         }
         let lease = &mut self.leases[index];
-        if lease.lost {
-            return Err(stale_handle());
-        }
+        lease.ownership.check()?;
         match op {
             Op::Transfers if lease.stream.is_none() => {
                 return Err(DispatchFailure::new(
@@ -159,7 +177,8 @@ impl RunControls {
         if let Some(lease) = self.leases.iter_mut().find(|lease| {
             lease.target.splint_id == splint_id && lease.target.incarnation == incarnation
         }) {
-            if lease.lost || modes.iter().any(|m| !lease.target.modes.contains(m)) {
+            lease.ownership.check()?;
+            if modes.iter().any(|m| !lease.target.modes.contains(m)) {
                 return Err(invalid_handle());
             }
             lease.scopes.insert(handle.clone(), modes);
@@ -228,7 +247,7 @@ impl RunControls {
             },
             stream,
             offer: None,
-            lost: false,
+            ownership: Ownership::AwaitingLocalStatus,
         });
         Ok(json!(handle))
     }
@@ -240,7 +259,7 @@ impl RunControls {
             return Ok(());
         }
         let lease = self.leases.swap_remove(index);
-        let released = if lease.lost {
+        let released = if matches!(lease.ownership, Ownership::Ended | Ownership::Reclaimed) {
             Ok(())
         } else {
             acknowledge(
@@ -293,8 +312,15 @@ impl RunControls {
                 {
                     return Err(DispatchFailure::internal());
                 }
-                if !status.locally_owned {
-                    lease.lost = true;
+                if status.lost_reason == Some(ControlLossReason::ReclaimedByWindow) {
+                    lease.ownership = Ownership::Reclaimed;
+                    lease.offer = None;
+                } else if status.locally_owned {
+                    if matches!(lease.ownership, Ownership::AwaitingLocalStatus) {
+                        lease.ownership = Ownership::Local;
+                    }
+                } else if matches!(lease.ownership, Ownership::Local) {
+                    lease.ownership = Ownership::Ended;
                     lease.offer = None;
                 }
             }
@@ -473,7 +499,9 @@ impl Lease {
                         | (ControlTransferOutcome::Denied, None)
                 ) =>
             {
-                self.lost = outcome == ControlTransferOutcome::Granted;
+                if outcome == ControlTransferOutcome::Granted {
+                    self.ownership = Ownership::Ended;
+                }
                 Ok(())
             }
             _ => Err(DispatchFailure::internal()),
