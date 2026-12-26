@@ -167,6 +167,8 @@ def main() -> int:
         "--base", default="origin/main", help="compare with this ref (default origin/main)"
     )
     args = parser.parse_args()
+    if Path(git("rev-parse", "--show-toplevel")).resolve() != ROOT:
+        sys.exit("dev check: Git selected a different checkout. Check GIT_DIR and GIT_WORK_TREE.")
     branch = git("branch", "--show-current") or "detached"
     start, paths = changes(args.base)
     print(f"Checkout {ROOT}  ({branch} at {git('rev-parse', '--short', 'HEAD')})")
@@ -179,11 +181,17 @@ def main() -> int:
         print("No changes detected. Only preflight checks selected. Use --full for the full suite.")
     for path in paths:
         print(" ", shlex.quote(path))
+    # Git hooks may supply an alternate index. Inspect it here, but never
+    # redirect a test fixture's Git operations out of its own temporary repo.
+    child_env = os.environ.copy()
+    for key in git("rev-parse", "--local-env-vars").splitlines():
+        child_env.pop(key, None)
     for command in checks(paths, start, args.full or not start):
         display = shlex.join(command)
         print("+", display, flush=True)
         if not args.plan:
-            result = subprocess.run(command, cwd=ROOT)
+            env = None if command[0] == "git" else child_env
+            result = subprocess.run(command, cwd=ROOT, env=env)
             if result.returncode:
                 print(f"Failed. Re-run from {ROOT} with\n{display}", file=sys.stderr)
                 return result.returncode if result.returncode > 0 else 128 - result.returncode

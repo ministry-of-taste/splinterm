@@ -96,6 +96,30 @@ class DevCheckTests(unittest.TestCase):
         self.assertNotIn("cargo", output)
         self.assertNotIn("npm", output)
 
+    def test_git_hook_index_is_checked_but_not_inherited_by_test_repositories(self):
+        self.env.update(
+            GIT_DIR=str(self.repo / ".git"),
+            GIT_WORK_TREE=str(self.repo),
+            GIT_INDEX_FILE=str(self.repo.parent / "hook.index"),
+        )
+        self.git("read-tree", "HEAD")
+        self.git("update-index", "--chmod=+x", "README.md")
+        self.write(
+            "tools/testbed/test_environment.py",
+            """import os, unittest
+
+class PrivateRepo(unittest.TestCase):
+    def test_environment(self):
+        for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
+            self.assertNotIn(key, os.environ)
+""",
+        )
+        output = self.check()
+        self.assertIn("README.md", output)
+        self.assertIn("discover -s tools/testbed", output)
+        self.env["GIT_WORK_TREE"] = str(self.repo.parent)
+        self.assertIn("different checkout", self.check(code=1))
+
     def test_clean_tree_and_script_only_plans(self):
         self.assertIn("No changes detected", self.check("--plan"))
         self.write("install.sh")
