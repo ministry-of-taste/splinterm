@@ -329,6 +329,22 @@ response, four active and 32 admitted requests, 5-second default daemon deadline
 combined controller/transfer handles, and 256 process-owned cursors. Handles and
 cursors expire with the adapter process and are not portable.
 
+### Discovering tool arguments
+
+Use `tools/list` to see which arguments the running adapter supports. Builds
+with compact discovery put `properties` and `required` at the root of each
+`inputSchema`, so hosts such as Pi can show the fields. Check the whole schema
+when validating a call. For example, `splinterm.input` still needs text, keys
+or both, and `splinterm.rename_splint` needs exactly one of `title` and
+`use_app_name`.
+
+Compact listings include only the definitions each input references and omit
+`outputSchema`. Tool replies and adapter-side validation are unchanged.
+Clients that validate responses can use the matching version of
+[`dist/schemas/mcp/v2/`](../dist/schemas/mcp/v2/) for the success schemas,
+shared definitions and error envelope. Older adapters include output schemas
+in discovery.
+
 ### Sending terminal input
 
 `splinterm.input` sends `text` as UTF-8 bytes unchanged. It preserves whitespace,

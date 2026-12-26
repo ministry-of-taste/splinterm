@@ -103,12 +103,16 @@ impl Harness {
     }
 
     fn receive(&self) -> Value {
+        self.receive_with_size().0
+    }
+
+    fn receive_with_size(&self) -> (Value, usize) {
         let line = self.output.recv_timeout(TIMEOUT).unwrap();
         let value: Value = serde_json::from_str(&line).unwrap_or_else(|error| {
             panic!("stdout was not pure newline-delimited JSON: {error}: {line:?}")
         });
         self.seen.lock().unwrap().push(value.clone());
-        value
+        (value, line.len())
     }
 
     fn assert_no_output(&self, timeout: Duration) {
@@ -119,10 +123,14 @@ impl Harness {
     }
 
     fn receive_id(&self, expected: i64) -> Value {
+        self.receive_id_with_size(expected).0
+    }
+
+    fn receive_id_with_size(&self, expected: i64) -> (Value, usize) {
         loop {
-            let value = self.receive();
+            let (value, bytes) = self.receive_with_size();
             if value.get("id").and_then(Value::as_i64) == Some(expected) {
-                return value;
+                return (value, bytes);
             }
         }
     }
@@ -222,25 +230,62 @@ fn localize_wire_refs(value: &mut Value) {
     }
 }
 
-fn wire_tool_schema(root: &Path, relative: &str) -> Value {
-    let mut value = schema(root, relative);
-    value["type"] = json!("object");
-    value["$defs"] = schema(&root.join(".."), "common.schema.json")["$defs"].clone();
-    localize_wire_refs(&mut value);
-    value
+// Compare the whole reviewed contract regardless of how its disjoint
+// top-level keywords are distributed between the root and allOf.
+fn combined_constraints(mut schema: Value) -> Value {
+    let root = schema.as_object_mut().unwrap();
+    if let Some(clauses) = root.remove("allOf") {
+        let clauses = clauses.as_array().unwrap();
+        assert!(!clauses.is_empty());
+        for clause in clauses {
+            for (key, constraint) in clause.as_object().unwrap() {
+                assert!(root.insert(key.clone(), constraint.clone()).is_none());
+            }
+        }
+    }
+    schema
 }
 
-fn wire_output_tool_schema(root: &Path, relative: &str) -> Value {
-    let mut success = wire_tool_schema(root, relative);
-    success.as_object_mut().unwrap().remove("$schema");
-    success.as_object_mut().unwrap().remove("$id");
-    success.as_object_mut().unwrap().remove("type");
-    let definitions = success.as_object_mut().unwrap().remove("$defs").unwrap();
-    let mut failure = schema(&root.join(".."), "error.schema.json");
-    failure.as_object_mut().unwrap().remove("$schema");
-    failure.as_object_mut().unwrap().remove("$id");
-    localize_wire_refs(&mut failure);
-    json!({"type": "object", "oneOf": [success, failure], "$defs": definitions})
+fn assert_wire_input(root: &Path, stem: &str, wire: &Value, common: &Value) {
+    let mut expected = schema(root, &format!("{stem}.input.schema.json"));
+    localize_wire_refs(&mut expected);
+    assert_eq!(wire["type"], "object");
+    assert!(wire["properties"].is_object());
+    assert!(wire["required"].is_array());
+    assert_eq!(wire["additionalProperties"], false);
+    assert!(wire.get("anyOf").is_none() && wire.get("oneOf").is_none());
+    let mut document = combined_constraints(wire.clone());
+    let definitions = document
+        .as_object_mut()
+        .unwrap()
+        .remove("$defs")
+        .unwrap_or_else(|| json!({}));
+    assert_eq!(document, combined_constraints(expected), "{stem}");
+
+    // Check local references against the reviewed definitions, including
+    // references from one definition to another.
+    let mut pending = vec![&document];
+    let mut visited = std::collections::BTreeSet::new();
+    while let Some(value) = pending.pop() {
+        if let Some(reference) = value.get("$ref").and_then(Value::as_str) {
+            let name = reference.strip_prefix("#/$defs/").unwrap();
+            if visited.insert(name) {
+                let definition = common["$defs"].get(name).unwrap();
+                assert_eq!(definitions.get(name), Some(definition), "{stem} {name}");
+                pending.push(definition);
+            }
+        }
+        match value {
+            Value::Array(items) => pending.extend(items),
+            Value::Object(items) => pending.extend(items.values()),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        definitions.as_object().unwrap().len(),
+        visited.len(),
+        "{stem}"
+    );
 }
 
 fn isolated_socket(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -3461,10 +3506,10 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
     server.initialized();
 
     server.send(&request(3, "tools/list", json!({})));
-    let tools = server.receive_id(3)["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .clone();
+    // Budget the entire JSON-RPC line on the wire, excluding its newline.
+    let (listing, bytes) = server.receive_id_with_size(3);
+    assert!(bytes <= 32 * 1024, "tools/list grew to {bytes} bytes");
+    let tools = listing["result"]["tools"].as_array().unwrap();
     let expected_names = [
         "ping",
         "list_lairs",
@@ -3503,18 +3548,14 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
     ];
     assert_eq!(tools.len(), expected_names.len());
     let schema_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/schemas/mcp/v2/tools");
+    let mut common = schema(&schema_root.join(".."), "common.schema.json");
+    localize_wire_refs(&mut common);
     for (tool, stem) in tools.iter().zip(expected_names) {
         assert_eq!(tool["name"], format!("splinterm.{stem}"));
         assert_eq!(tool["execution"], json!({"taskSupport": "forbidden"}));
         assert_eq!(tool["annotations"]["openWorldHint"], false);
-        assert_eq!(
-            tool["inputSchema"],
-            wire_tool_schema(&schema_root, &format!("{stem}.input.schema.json"))
-        );
-        assert_eq!(
-            tool["outputSchema"],
-            wire_output_tool_schema(&schema_root, &format!("{stem}.output.schema.json"))
-        );
+        assert_wire_input(&schema_root, stem, &tool["inputSchema"], &common);
+        assert!(tool.get("outputSchema").is_none(), "{stem}");
     }
     let destructive = tools
         .iter()

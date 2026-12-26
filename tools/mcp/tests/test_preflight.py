@@ -690,16 +690,56 @@ class CatalogTests(unittest.TestCase):
         self.assertFalse(evaluation.schemas_compared)
         self.assertEqual(evaluation.missing, [])
 
-    def test_wire_schemas_are_localized_and_wrapped(self) -> None:
-        for name in REQUIRED_TOOLS:
-            stem = name.split(".", 1)[1]
-            input_schema = wire_input_schema(DEFAULT_SCHEMA_ROOT, stem)
-            output_schema = wire_output_schema(DEFAULT_SCHEMA_ROOT, stem)
-            self.assertNotIn(COMMON_PREFIX, json.dumps(input_schema))
-            self.assertNotIn(COMMON_PREFIX, json.dumps(output_schema))
-            self.assertEqual(input_schema["type"], "object")
-            self.assertEqual(len(output_schema["oneOf"]), 2)
-            self.assertIn("$defs", output_schema)
+    def test_malformed_or_conflicting_schema_override_fails_the_affected_tool(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "schemas"
+            shutil.copytree(DEFAULT_SCHEMA_ROOT, root)
+            path = root / "tools" / "ping.input.schema.json"
+            original = json.loads(path.read_bytes())
+            for invalid in (None, {"allOf": []}, {**original, "type": "string"}, {**original, "required": ["x"]}):
+                with self.subTest(invalid=invalid):
+                    path.write_text(json.dumps(invalid))
+                    self.assertEqual(evaluate_catalog(self.tools, root).schema_mismatches, ["splinterm.ping"])
+
+    def test_compact_inputs_expose_fields_and_keep_alternative_constraints(self) -> None:
+        for tool in self.tools:
+            if tool["name"] not in REQUIRED_TOOLS:
+                continue
+            self.assertNotIn("outputSchema", tool)
+            schema = tool["inputSchema"]
+            self.assertNotIn(COMMON_PREFIX, json.dumps(schema))
+            self.assertEqual(schema["type"], "object")
+            self.assertIsInstance(schema["properties"], dict)
+            self.assertIsInstance(schema["required"], list)
+            self.assertFalse(schema["additionalProperties"])
+        self.assertNotIn("$defs", wire_input_schema(DEFAULT_SCHEMA_ROOT, "ping"))
+        schema = wire_input_schema(DEFAULT_SCHEMA_ROOT, "input")
+        self.assertEqual(set(schema["$defs"]), {"uuid", "positive_integer", "controller_handle"})
+        self.assertEqual(schema["allOf"], [{"anyOf": [{"required": ["text"]}, {"required": ["keys"]}]}])
+        rename = wire_input_schema(DEFAULT_SCHEMA_ROOT, "rename_splint")
+        self.assertEqual(len(rename["allOf"][0]["oneOf"]), 2)
+
+    def test_legacy_schemas_are_still_compared_as_a_pair(self) -> None:
+        for tool in self.tools:
+            if tool["name"] in REQUIRED_TOOLS:
+                stem = tool["name"].split(".", 1)[1]
+                tool["inputSchema"] = wire_input_schema(DEFAULT_SCHEMA_ROOT, stem, legacy=True)
+                tool["outputSchema"] = wire_output_schema(DEFAULT_SCHEMA_ROOT, stem)
+        self.assertEqual(evaluate_catalog(self.tools, DEFAULT_SCHEMA_ROOT).schema_mismatches, [])
+        target = next(tool for tool in self.tools if tool["name"] == "splinterm.input")
+        for invalid in ({}, None):
+            target["outputSchema"] = invalid
+            self.assertEqual(evaluate_catalog(self.tools, DEFAULT_SCHEMA_ROOT).schema_mismatches, ["splinterm.input"])
+        del target["outputSchema"]
+        self.assertEqual(evaluate_catalog(self.tools, DEFAULT_SCHEMA_ROOT).schema_mismatches, ["splinterm.input"])
+
+    def test_compact_schema_rejects_missing_definitions_and_unexpected_outputs(self) -> None:
+        target = next(tool for tool in self.tools if tool["name"] == "splinterm.input")
+        target["outputSchema"] = {}
+        self.assertEqual(evaluate_catalog(self.tools, DEFAULT_SCHEMA_ROOT).schema_mismatches, ["splinterm.input"])
+        del target["outputSchema"]
+        del target["inputSchema"]["$defs"]["uuid"]
+        self.assertEqual(evaluate_catalog(self.tools, DEFAULT_SCHEMA_ROOT).schema_mismatches, ["splinterm.input"])
 
 
 if __name__ == "__main__":

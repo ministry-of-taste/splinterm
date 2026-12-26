@@ -167,5 +167,6 @@ Terminal content returned by MCP tools is `untrusted_terminal_data`. Hosts may d
 2. Confirm `/usr/bin/splinterm-mcp` exists, `splinterd` is running as your user, and any `policy.json` digest matches `sha256sum /usr/bin/splinterm-mcp`.
 3. Treat `unauthorized`, `stale_topology`, `stale_incarnation`, `controller_unavailable`, and `resync_required` as signals to reconcile state—don't retry blindly or broaden policy.
 4. Keep stdout clean for MCP frames; diagnostics go to stderr.
+5. If Pi shows only `(object)` for a tool that takes arguments, check that your adapter lists `properties` at the root of `inputSchema`. After upgrading to a build with compact discovery, restart the agent host to refresh its catalog.
 
 See [Bounded automation](/docs/automation/) for the shared permission, controller, and audit model.
