@@ -21,7 +21,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
+use tokio::sync::mpsc::{Receiver, Sender, WeakSender, error::TrySendError};
 use unicode_width::UnicodeWidthChar;
 
 use anyhow::{Context, Result};
@@ -207,8 +207,8 @@ pub use clipboard::encode_bracketed_paste;
 use clipboard::{
     ACTIVE_CLIPBOARD_WORKERS, CLIPBOARD_IO_TIMEOUT, ClipboardRead, MAX_PASTE_INPUT_BYTES,
     OwnedFieldTarget, PasteDrop, PasteOffer, PasteTarget, TEXT_MIMES, accepted_text_mime,
-    clipboard_read_drop, image_paste_key, paste_offer, safe_paste, sanitize_paste,
-    spawn_clipboard_read, try_clipboard_worker, write_clipboard_with_deadline,
+    image_paste_key, paste_offer, safe_paste, spawn_clipboard_read, try_clipboard_worker,
+    write_clipboard_with_deadline,
 };
 use damage::{
     BackingDamage, control_notice_damage, pending_draw_waits_for_frame, search_panel_damage,
@@ -2901,7 +2901,7 @@ struct ClipboardState {
     primary_device: Option<PrimarySelectionDevice>,
     clipboard_offer: Option<SelectionOffer>,
     primary_offer: Option<PrimarySelectionOffer>,
-    drag_target: Option<FileDropTarget>,
+    drag_target: Option<(FileDropTarget, WeakSender<WindowCommand>)>,
     clipboard_sources: Vec<(CopyPasteSource, Arc<[u8]>)>,
     primary_sources: Vec<(PrimarySelectionSource, Arc<[u8]>)>,
     clipboard_tx: StdSender<ClipboardRead>,
@@ -5317,7 +5317,10 @@ impl App {
             })
     }
 
-    fn file_drop_target_at(&self, point: (f64, f64)) -> Option<FileDropTarget> {
+    fn file_drop_target_at(
+        &self,
+        point: (f64, f64),
+    ) -> Option<(FileDropTarget, WeakSender<WindowCommand>)> {
         let layout = self.computed_pane_layout()?;
         let over_divider = layout.split_at(point, 6).is_some();
         let splint_id = pane_drop_target(
@@ -5329,13 +5332,18 @@ impl App {
         )?;
         let pane = self.pane_for_splint(splint_id)?;
         let snapshot = pane.snapshot.as_ref()?;
-        (pane.controller_active && pane.commands.is_some()).then_some(FileDropTarget {
+        let commands = pane.commands.as_ref()?;
+        if !pane.controller_active || commands.is_closed() {
+            return None;
+        }
+        let target = FileDropTarget {
             topology_revision: self.tab_state.active_identity.topology_revision,
             dojo_id: self.tab_state.active_dojo_id(),
             splint_id,
             incarnation: snapshot.incarnation,
             input_generation: self.input.input_generation,
-        })
+        };
+        Some((target, commands.downgrade()))
     }
 
     fn splint_at_point(&self, point: (f64, f64)) -> Option<SplintId> {
@@ -6922,10 +6930,19 @@ impl App {
             self.window_notice(PasteDrop::ReadFailed.notice());
             return;
         };
+        let commands = if matches!(target, PasteTarget::OwnedField(_)) {
+            None
+        } else if let Some(commands) = &self.panes.pane.commands {
+            Some(commands.downgrade())
+        } else {
+            self.window_notice(PasteDrop::NoInput.notice());
+            return;
+        };
         spawn_clipboard_read(
             pipe,
             target,
             self.input.input_generation,
+            commands,
             None,
             self.clipboard.clipboard_tx.clone(),
             self.platform.update_waker.clone(),
@@ -6939,8 +6956,8 @@ impl App {
                 offer.destroy();
             }
             if let PasteTarget::FileDrop(target) = read.target {
-                self.apply_file_drop_read(target, read.input_generation, read.bytes);
-            } else if let Some(dropped) = self.apply_paste_read(read) {
+                self.apply_file_drop_read(target, &read);
+            } else if let Some(dropped) = self.apply_paste_read(&read) {
                 self.window_notice(dropped.notice());
             }
         }
@@ -6949,20 +6966,12 @@ impl App {
     /// Plan 0074: delivers a finished clipboard or primary-selection read
     /// to its target, or says why it was dropped. Disallowed control
     /// characters are removed rather than refusing the paste.
-    fn apply_paste_read(&mut self, read: ClipboardRead) -> Option<PasteDrop> {
-        // Owned fields still take a paste while terminal input is blocked.
-        let blocked =
-            !matches!(read.target, PasteTarget::OwnedField(_)) && self.pty_input_blocked();
-        if let Some(dropped) =
-            clipboard_read_drop(blocked, self.input.input_generation, read.input_generation)
-        {
-            return Some(dropped);
-        }
-        let bytes = match read.bytes {
-            Ok(bytes) => bytes,
-            Err(error) => return Some(PasteDrop::from_read_error(&error)),
-        };
-        let text = match sanitize_paste(&bytes) {
+    fn apply_paste_read(&mut self, read: &ClipboardRead) -> Option<PasteDrop> {
+        let text = match read.paste_text(
+            self.pty_input_blocked(),
+            self.input.input_generation,
+            self.panes.pane.commands.as_ref(),
+        ) {
             Ok(text) => text,
             Err(dropped) => return Some(dropped),
         };
@@ -6982,9 +6991,8 @@ impl App {
     }
 
     /// Sends pasted text to the focused pane, bracketed when its program
-    /// asked for bracketed paste. A paste is sent whole or not at all: one
-    /// too large for the daemon's input queue is refused up front, so a
-    /// bracketed paste is never left open.
+    /// asked for bracketed paste. The pane controller splits this batch into
+    /// daemon requests and handles interruptions between them.
     fn send_paste(&mut self, text: &str) -> Option<PasteDrop> {
         let Some(commands) = self.panes.pane.commands.clone() else {
             return Some(PasteDrop::NoInput);
@@ -7005,21 +7013,16 @@ impl App {
             .then_some(PasteDrop::Backlog)
     }
 
-    fn apply_file_drop_read(
-        &mut self,
-        target: FileDropTarget,
-        input_generation: u64,
-        bytes: std::io::Result<Vec<u8>>,
-    ) {
-        if self.input.input_generation != input_generation {
+    fn apply_file_drop_read(&mut self, target: FileDropTarget, read: &ClipboardRead) {
+        if self.input.input_generation != read.input_generation {
             eprintln!("splinterm file drop rejected: input target changed");
             return;
         }
-        let Ok(bytes) = bytes else {
+        let Ok(bytes) = &read.bytes else {
             eprintln!("splinterm file drop rejected: offer read failed");
             return;
         };
-        let Ok(bytes) = safe_paste(&bytes) else {
+        let Ok(bytes) = safe_paste(bytes) else {
             eprintln!("splinterm file drop rejected: unsafe offer bytes");
             return;
         };
@@ -7043,7 +7046,7 @@ impl App {
             current,
             self.pty_input_blocked(),
             pane.controller_active,
-            pane.commands.is_some(),
+            read.controller_is_current(pane.commands.as_ref()),
         ) {
             eprintln!("splinterm file drop rejected: target became stale");
             return;
@@ -14824,6 +14827,7 @@ mod tests {
 
     use std::{env, fs, path::PathBuf};
 
+    use super::clipboard::clipboard_read_drop;
     use super::*;
     use sha2::{Digest, Sha256};
     use splinterm_automation_client::{ImageContentSource, SharedImageContentCache};
@@ -19286,6 +19290,91 @@ mod tests {
         full.restart_control(sender);
         assert!(!full.resync_pending);
         assert!(full.commands.is_some());
+    }
+
+    /// Start a real asynchronous read, withholding the text until the test
+    /// chooses which controller is current.
+    fn pending_clipboard_read(
+        target: PasteTarget,
+        commands: Option<&Sender<WindowCommand>>,
+    ) -> impl FnOnce() -> ClipboardRead + use<> {
+        let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let (tx, rx) = std_mpsc::channel();
+        spawn_clipboard_read(
+            reader.into(),
+            target,
+            7,
+            commands.map(Sender::downgrade),
+            None,
+            tx,
+            Waker::noop().clone(),
+        );
+        move || {
+            std::io::Write::write_all(&mut writer, b"old\n").unwrap();
+            drop(writer);
+            rx.recv_timeout(clipboard::PASTE_READ_TIMEOUT).unwrap()
+        }
+    }
+
+    #[test]
+    fn a_late_paste_cannot_submit_enter_across_a_controller_restart() {
+        for restart_first in [false, true] {
+            let (mut pane, mut old) = reclaim_test_pane(true, 4);
+            let finish = pending_clipboard_read(PasteTarget::Clipboard, pane.commands.as_ref());
+            let (next, mut replacement) = tokio::sync::mpsc::channel(4);
+            old.close();
+            if restart_first {
+                pane.restart_control(next.clone());
+            }
+            let read = finish();
+            assert_eq!(clipboard_read_drop(false, 7, read.input_generation), None);
+            assert_eq!(
+                read.paste_text(false, 7, pane.commands.as_ref()),
+                Err(PasteDrop::ControlChanged)
+            );
+            if !restart_first {
+                pane.restart_control(next);
+            }
+            assert_eq!(
+                read.paste_text(false, 7, pane.commands.as_ref()),
+                Err(PasteDrop::ControlChanged)
+            );
+            assert_eq!(
+                replacement.try_recv().unwrap(),
+                WindowCommand::Resynchronize
+            );
+            assert!(replacement.try_recv().is_err());
+            let fresh = pending_clipboard_read(PasteTarget::Clipboard, pane.commands.as_ref())();
+            let text = fresh.paste_text(false, 7, pane.commands.as_ref()).unwrap();
+            assert_eq!(encode_bracketed_paste(text.as_bytes(), false), b"old\r");
+        }
+    }
+
+    #[test]
+    fn selection_and_file_reads_are_pane_specific_and_local_fields_need_no_controller() {
+        let (pane, _live) = reclaim_test_pane(true, 4);
+        let (other, _other_live) = reclaim_test_pane(true, 4);
+        let snapshot = pane.snapshot.as_ref().unwrap();
+        let file_target = FileDropTarget {
+            topology_revision: TopologyRevision::new(9),
+            dojo_id: DojoId::new(),
+            splint_id: snapshot.splint_id,
+            incarnation: snapshot.incarnation,
+            input_generation: 7,
+        };
+        for target in [PasteTarget::Primary, PasteTarget::FileDrop(file_target)] {
+            let read = pending_clipboard_read(target, pane.commands.as_ref())();
+            assert!(read.controller_is_current(pane.commands.as_ref()));
+            assert!(!read.controller_is_current(other.commands.as_ref()));
+            assert!(!read.controller_is_current(None));
+        }
+        let field =
+            pending_clipboard_read(PasteTarget::OwnedField(OwnedFieldTarget::Search), None)();
+        assert_eq!(field.paste_text(true, 7, None).unwrap(), "old\n");
+        assert_eq!(
+            field.paste_text(true, 8, other.commands.as_ref()),
+            Err(PasteDrop::FocusChanged)
+        );
     }
 
     #[test]
