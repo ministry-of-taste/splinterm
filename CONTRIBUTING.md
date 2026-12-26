@@ -120,7 +120,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 ```
 
 At an integration or release boundary use the full local suite once. It
-includes workspace linting and the serialized workspace test run.
+includes workspace linting and serial unit, integration, example and
+documentation tests.
 
 ```bash
 ./dev check --full

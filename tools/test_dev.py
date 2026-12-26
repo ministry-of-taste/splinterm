@@ -77,11 +77,13 @@ class DevCheckTests(unittest.TestCase):
             self.assertIn(path, plan)
         self.assertIn("npm --prefix site run validate", plan)
         self.assertIn("cargo test --locked -p splinterd -p splinterm-core", plan)
-        self.assertIn("--features splinterd/integration-test", plan)
+        self.assertIn(
+            "--features splinterd/integration-test --all-targets -- --test-threads=1", plan
+        )
+        self.assertIn("--features splinterd/integration-test --doc -- --test-threads=1", plan)
         self.assertIn("SPLINTERD_REQUIRE_SESSION_BUS=1 cargo test", plan)
         self.assertIn("--bin splinterm-pty-child", plan)
         self.assertIn("--bin splinterm-relay", plan)
-        self.assertIn("--test-threads=1", plan)
         self.assertNotIn("--workspace", plan)
         self.assertNotIn("docs/new page.md", self.check("--plan", "--base", "HEAD"))
         self.assertFalse((self.repo / "ran").exists())
@@ -130,7 +132,8 @@ class DevCheckTests(unittest.TestCase):
         self.write("unclassified")
         plan = self.check("--plan")
         for expected in (
-            "cargo test --locked --workspace",
+            "cargo test --locked --workspace --all-targets -- --test-threads=1",
+            "cargo test --locked --workspace --doc -- --test-threads=1",
             "cargo clippy",
             "shellcheck dev install.sh",
             "tools/test_dev.py",

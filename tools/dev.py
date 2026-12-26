@@ -129,10 +129,13 @@ def checks(paths: list[str], start: str, full: bool) -> list[list[str]]:
         commands.append(
             ["cargo", "clippy", "--locked", *selection, "--all-targets", "--", "-D", "warnings"]
         )
-        test = ["cargo", "test", "--locked", *selection, "--", "--test-threads=1"]
+        # Cargo's default builds examples without running their unit tests.
+        # --all-targets includes those tests but leaves out the doctests.
+        test = ["cargo", "test", "--locked", *selection]
+        targets = [*test, "--all-targets", "--", "--test-threads=1"]
         if full or "splinterd" in packages:
             # As in CI, exercise the runtime-stop stage on a private bus.
-            test = ["env", "SPLINTERD_REQUIRE_SESSION_BUS=1", *test]
+            targets = ["env", "SPLINTERD_REQUIRE_SESSION_BUS=1", *targets]
             commands.append(
                 [
                     "cargo",
@@ -148,7 +151,8 @@ def checks(paths: list[str], start: str, full: bool) -> list[list[str]]:
                     "splinterm-relay",
                 ]
             )
-        commands.append(test)
+        commands.append(targets)
+        commands.append([*test, "--doc", "--", "--test-threads=1"])
     return commands
 
 
