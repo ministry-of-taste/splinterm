@@ -1,146 +1,190 @@
-#!/bin/sh
-set -eu
+#!/usr/bin/env python3
+"""Build and run an isolated Splinterm development session for this checkout."""
 
-repo=${SPLINTERM_REPO:-"$HOME/Projects/splinterm"}
-runtime=${SPLINTERM_TEST_RUNTIME:-"${XDG_RUNTIME_DIR:-/tmp}/splinterm-test"}
-socket="$runtime/splinterd.sock"
-pid_file="$runtime/splinterd.pid"
-log_file="$runtime/daemon.log"
-working_directory=$PWD
-action=${1:-launch}
-profile=${SPLINTERM_TEST_PROFILE:-release}
-case "$profile" in
-  release) build_flag=--release ;;
-  debug) build_flag= ;;
-  *) printf 'splinterm-test: SPLINTERM_TEST_PROFILE must be release or debug\n' >&2; exit 2 ;;
-esac
-bin_dir="target/$profile"
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import stat
+import subprocess
+import sys
+import time
 
-mkdir -p "$runtime"
-chmod 700 "$runtime"
 
-stop_daemon() {
-  # Kill every daemon using this isolated socket, not only the newest PID file.
-  # Interrupted test launches used to overwrite the PID file and leave older
-  # daemons alive after their socket pathname was removed.
-  for process in /proc/[0-9]*; do
-    [ -r "$process/environ" ] || continue
-    if cat "$process/environ" 2>/dev/null | tr '\0' '\n' \
-      | grep -Fqx "SPLINTERM_SOCKET=$socket"; then
-      pid=${process##*/}
-      command=$(tr '\0' ' ' <"$process/cmdline" 2>/dev/null || true)
-      case "$command" in
-        *target/debug/splinterd*|*target/release/splinterd*) kill "$pid" 2>/dev/null || true ;;
-      esac
-    fi
-  done
+def private_directory(path: Path) -> None:
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        sys.exit(f"splinterm-test: expected a private directory owned by you at {path}")
 
-  attempt=0
-  while :; do
-    alive=false
-    for process in /proc/[0-9]*; do
-      [ -r "$process/environ" ] || continue
-      if cat "$process/environ" 2>/dev/null | tr '\0' '\n' \
-        | grep -Fqx "SPLINTERM_SOCKET=$socket"; then
-        command=$(tr '\0' ' ' <"$process/cmdline" 2>/dev/null || true)
-        case "$command" in
-          *target/debug/splinterd*|*target/release/splinterd*) alive=true; break ;;
-        esac
-      fi
-    done
-    [ "$alive" = false ] && break
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 100 ]; then
-      for process in /proc/[0-9]*; do
-        [ -r "$process/environ" ] || continue
-        if cat "$process/environ" 2>/dev/null | tr '\0' '\n' \
-          | grep -Fqx "SPLINTERM_SOCKET=$socket"; then
-          command=$(tr '\0' ' ' <"$process/cmdline" 2>/dev/null || true)
-          case "$command" in
-            *target/debug/splinterd*|*target/release/splinterd*) kill -KILL "${process##*/}" 2>/dev/null || true ;;
-          esac
-        fi
-      done
-      sleep 0.05
-      break
-    fi
-    sleep 0.05
-  done
 
-  for process in /proc/[0-9]*; do
-    [ -r "$process/environ" ] || continue
-    if cat "$process/environ" 2>/dev/null | tr '\0' '\n' \
-      | grep -Fqx "SPLINTERM_SOCKET=$socket"; then
-      command=$(tr '\0' ' ' <"$process/cmdline" 2>/dev/null || true)
-      case "$command" in
-        *target/debug/splinterd*|*target/release/splinterd*)
-          printf 'splinterm-test: daemon %s did not stop\n' "${process##*/}" >&2
-          return 1
-          ;;
-      esac
-    fi
-  done
-  rm -f "$pid_file" "$socket"
-}
+def runtime_directory(repo: Path) -> Path:
+    base = Path(os.getenv("XDG_RUNTIME_DIR") or "/tmp")
+    key = hashlib.sha256(os.fsencode(repo)).hexdigest()[:16]
+    default = base / f"splinterm-test-{os.getuid()}-{key}"
+    runtime = Path(os.getenv("SPLINTERM_TEST_RUNTIME") or default).absolute()
+    if runtime.resolve() in (base.resolve(), (base / "splinterm").resolve()):
+        sys.exit("splinterm-test: choose a dedicated development runtime directory")
+    private_directory(runtime)
+    return runtime.resolve()
 
-case "$action" in
-  stop)
-    stop_daemon
-    exit 0
-    ;;
-  restart)
-    stop_daemon
-    action=launch
-    ;;
-  launch|ping)
-    ;;
-  *)
-    printf 'usage: splinterm-test [launch|restart|ping|stop]\n' >&2
-    exit 2
-    ;;
-esac
 
-cd "$repo"
+def build(repo: Path) -> tuple[Path, Path]:
+    profile = os.getenv("SPLINTERM_TEST_PROFILE") or "release"
+    if profile not in ("debug", "release"):
+        sys.exit("splinterm-test: SPLINTERM_TEST_PROFILE must be release or debug")
+    if subprocess.run(["pkg-config", "--exists", "freetype2"]).returncode:
+        sys.exit("splinterm-test: FreeType development files are required (pkg-config freetype2)")
+    args = ["cargo", "build", "-q", "--message-format=json-render-diagnostics"]
+    if profile == "release":
+        args.append("--release")
+    targets = {
+        "splinterd": "splinterd",
+        "splinterm": "splinterm",
+        "splinterm-pty": "splinterm-pty-child",
+    }
+    for package, binary in targets.items():
+        args.extend(["-p", package, "--bin", binary])
+    result = subprocess.run(args, cwd=repo, stdout=subprocess.PIPE, check=True)
+    # Cargo determines the target directory, including config and environment overrides.
+    binaries = {}
+    for line in result.stdout.splitlines():
+        item = json.loads(line)
+        if item["reason"] == "compiler-artifact" and item["executable"]:
+            binaries[item["target"]["name"]] = Path(item["executable"])
+    if not set(targets.values()) <= binaries.keys():
+        sys.exit("splinterm-test: Cargo did not report all development binaries")
+    return binaries["splinterm"], binaries["splinterd"]
 
-if ! command -v pkg-config >/dev/null 2>&1 || ! pkg-config --exists freetype2; then
-  printf 'splinterm-test: FreeType development files are required (pkg-config freetype2)\n' >&2
-  exit 1
-fi
 
-# Interaction/performance checks must not use unoptimized renderer binaries.
-cargo build -q $build_flag -p splinterd -p splinterm -p splinterm-pty
+def signal_daemons(socket: Path, sig: int) -> bool:
+    # An interrupted launch can leave more than one daemon. Match the exact
+    # socket and development executable, even after a rebuild unlinked it.
+    marker = b"SPLINTERM_SOCKET=" + os.fsencode(socket)
+    found = False
+    for proc in Path("/proc").glob("[0-9]*"):
+        try:
+            if (proc / "comm").read_bytes() != b"splinterd\n":
+                continue
+            fd = os.pidfd_open(int(proc.name))
+            try:
+                if (proc / "exe").readlink().name.removesuffix(" (deleted)") != "splinterd":
+                    continue
+                env = (proc / "environ").read_bytes().split(b"\0")
+                if marker in env and b"SPLINTERM_ENABLE_DEV_ATTACH=1" in env:
+                    signal.pidfd_send_signal(fd, sig)
+                    found = True
+            finally:
+                os.close(fd)
+        except (FileNotFoundError, PermissionError, ProcessLookupError):
+            continue
+    return found
 
-# A failed ping usually means a stale daemon from an older protocol build.
-if ! SPLINTERM_SOCKET="$socket" "$bin_dir/splinterm" ping >/dev/null 2>&1; then
-  stop_daemon
-  : >"$log_file"
-  SPLINTERM_SOCKET="$socket" \
-  SPLINTERM_ENABLE_DEV_ATTACH=1 \
-    "$bin_dir/splinterd" >>"$log_file" 2>&1 &
-  daemon_pid=$!
-  printf '%s\n' "$daemon_pid" >"$pid_file"
 
-  attempt=0
-  while ! SPLINTERM_SOCKET="$socket" "$bin_dir/splinterm" ping >/dev/null 2>&1; do
-    if ! kill -0 "$daemon_pid" 2>/dev/null; then
-      printf 'splinterm-test: daemon exited; see %s\n' "$log_file" >&2
-      exit 1
-    fi
-    attempt=$((attempt + 1))
-    if [ "$attempt" -ge 100 ]; then
-      printf 'splinterm-test: daemon did not start; see %s\n' "$log_file" >&2
-      stop_daemon
-      exit 1
-    fi
-    sleep 0.05
-  done
-fi
+def stop(socket: Path) -> None:
+    if signal_daemons(socket, signal.SIGTERM):
+        for attempt in range(120):
+            time.sleep(0.05)
+            if not signal_daemons(socket, signal.SIGKILL if attempt == 99 else 0):
+                break
+        else:
+            sys.exit("splinterm-test: daemon did not stop")
+    socket.unlink(missing_ok=True)
+    socket.with_suffix(".pid").unlink(missing_ok=True)
 
-if [ "$action" = ping ]; then
-  SPLINTERM_SOCKET="$socket" "$bin_dir/splinterm" ping
-  exit 0
-fi
 
-SPLINTERM_SOCKET="$socket" \
-SPLINTERM_ENABLE_DEV_ATTACH=1 \
-  "$bin_dir/splinterm" launch --working-directory "$working_directory"
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "action", nargs="?", default="launch", choices=("launch", "ping", "stop", "restart")
+    )
+    action = parser.parse_args().action
+    repo = Path(os.getenv("SPLINTERM_REPO") or Path(__file__).resolve().parent).resolve(strict=True)
+    runtime = runtime_directory(repo)
+    socket = runtime / "splinterd.sock"
+    # Serialize startup and shutdown. Never let an explicit override join another checkout.
+    marker = runtime / ".splinterm-test-checkout"
+    if any(runtime.iterdir()) and not marker.is_file():
+        sys.exit("splinterm-test: choose an empty directory for the first run")
+    fd = os.open(marker, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "r+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        owner = lock.read()
+        if owner and owner != os.fsencode(repo):
+            sys.exit(f"splinterm-test: {runtime} belongs to another checkout")
+        if not owner:
+            lock.write(os.fsencode(repo))
+            lock.flush()
+        if socket.is_symlink() or (socket.exists() and not socket.is_socket()):
+            sys.exit(f"splinterm-test: expected a Unix socket at {socket}")
+        if action == "stop":
+            stop(socket)
+            return
+        client, daemon = build(repo)
+        private_directory(runtime / "state")
+        private_directory(runtime / "config")
+        if action == "restart":
+            stop(socket)
+        env = dict(
+            os.environ,
+            SPLINTERM_SOCKET=str(socket),
+            XDG_STATE_HOME=str(runtime / "state"),
+            XDG_CONFIG_HOME=str(runtime / "config"),
+            SPLINTERM_CONFIG=str(runtime / "config/splinterm/config.ini"),
+        )
+        env.pop("SPLINTERM_POLICY", None)
+        env.pop("SPLINTERM_REMOTES", None)
+
+        def ready() -> bool:
+            return (
+                subprocess.run(
+                    [client, "ping"],
+                    env=env,
+                    cwd=repo,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                ).returncode
+                == 0
+            )
+
+        if not ready():
+            stop(socket)
+            log = runtime / "daemon.log"
+            with log.open("wb") as stream:
+                child = subprocess.Popen(
+                    [daemon],
+                    env=dict(env, SPLINTERM_ENABLE_DEV_ATTACH="1"),
+                    cwd=repo,
+                    stdin=subprocess.DEVNULL,
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                )
+            socket.with_suffix(".pid").write_text(f"{child.pid}\n")
+            for _ in range(100):
+                if child.poll() is not None:
+                    socket.with_suffix(".pid").unlink(missing_ok=True)
+                    sys.exit(f"splinterm-test: daemon exited, see {log}")
+                if ready():
+                    break
+                time.sleep(0.05)
+            else:
+                stop(socket)
+                sys.exit(f"splinterm-test: daemon did not start, see {log}")
+
+    args = ["ping"] if action == "ping" else ["launch", "--working-directory", str(Path.cwd())]
+    if action != "ping":
+        env["SPLINTERM_ENABLE_DEV_ATTACH"] = "1"
+    os.chdir(repo)
+    os.execve(client, [client, *args], env)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit(error.returncode)
+    except OSError as error:
+        sys.exit(f"splinterm-test: {error}")
