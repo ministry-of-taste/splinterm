@@ -294,6 +294,7 @@ impl<'a> Client<'a> {
         };
         session.started = started;
         session.deadline = duration;
+        session.expected = self.incarnation;
         Ok(session)
     }
 
@@ -304,6 +305,7 @@ impl<'a> Client<'a> {
 
 pub(crate) struct DaemonSession<'a> {
     pub(crate) connection: Connection,
+    expected: Option<u64>,
     cancellation: &'a CancellationToken,
     started: tokio::time::Instant,
     deadline: Duration,
@@ -342,6 +344,7 @@ impl<'a> DaemonSession<'a> {
         };
         Ok(Self {
             connection,
+            expected: None,
             cancellation,
             started,
             deadline,
@@ -1667,6 +1670,7 @@ async fn mutation_preflight(
             if unique.len() != preparation.targets.len() {
                 return Err(DispatchFailure::internal());
             }
+            check_incarnation(session.expected, preparation.incarnation)?;
             Ok(preparation)
         }
         _ => Err(DispatchFailure::internal()),
@@ -2098,6 +2102,7 @@ async fn dispatch_mutation(
             let (ratio, _) = split_ratio(arguments)?;
             match session
                 .request(Request::SplitSplintAutomation {
+                    expected_incarnation: session.expected,
                     expected_topology_revision: preparation.topology_revision,
                     target_splint_id: target,
                     axis,
@@ -2177,6 +2182,7 @@ async fn dispatch_mutation(
             let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RelaunchSplintAutomation {
+                    expected_incarnation: session.expected,
                     expected_topology_revision: preparation.topology_revision,
                     splint_id,
                     launch,
@@ -2207,6 +2213,7 @@ async fn dispatch_mutation(
             let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RestoreSplint {
+                    expected_incarnation: session.expected,
                     expected_topology_revision: preparation.topology_revision,
                     splint_id,
                 })
@@ -2303,6 +2310,7 @@ async fn dispatch_mutation(
                 exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::CloseSplint {
+                    expected_incarnation: session.expected,
                     expected_topology_revision: preparation.topology_revision,
                     splint_id,
                 })
@@ -2400,6 +2408,7 @@ async fn dispatch_mutation(
             let (ratio, public_ratio) = split_ratio(arguments)?;
             match session
                 .request(Request::SetSplitRatio {
+                    expected_incarnation: session.expected,
                     expected_topology_revision: preparation.topology_revision,
                     target_splint_id: splint_id,
                     ancestor: 0,
@@ -2490,6 +2499,7 @@ async fn dispatch_mutation(
             let reset = arguments.get("use_app_name") == Some(&Value::Bool(true));
             let request = if reset {
                 Request::ResetSplintTitle {
+                    expected_incarnation: session.expected,
                     expected_topology_revision,
                     splint_id,
                 }
@@ -2498,6 +2508,7 @@ async fn dispatch_mutation(
                     .as_str()
                     .ok_or_else(DispatchFailure::internal)?;
                 Request::RenameSplint {
+                    expected_incarnation: session.expected,
                     expected_topology_revision,
                     splint_id,
                     title: title.to_owned(),
@@ -2540,6 +2551,7 @@ async fn dispatch_mutation(
             }
             match session
                 .request(Request::SetDojoDefaultFocus {
+                    expected_incarnation: session.expected,
                     expected_topology_revision: preparation.topology_revision,
                     dojo_id,
                     splint_id,
@@ -2784,7 +2796,7 @@ pub(crate) async fn dispatch_on(
             match client
                 .request(Request::AuthorizationStatus {
                     splint_id,
-                    incarnation: None,
+                    incarnation: client.incarnation,
                 })
                 .await?
             {
@@ -2799,6 +2811,7 @@ pub(crate) async fn dispatch_on(
                     persistent,
                     development_bypass,
                 } if incarnation > 0 => {
+                    check_incarnation(client.incarnation, Some(incarnation))?;
                     let mut scopes = BTreeSet::new();
                     for grant in grants {
                         if grant.splint_id != splint_id || grant.incarnation != incarnation {

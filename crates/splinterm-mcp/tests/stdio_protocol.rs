@@ -5505,6 +5505,7 @@ fn rename_splint_use_app_name_sends_the_title_reset() {
         assert_eq!(
             request,
             Request::ResetSplintTitle {
+                expected_incarnation: None,
                 expected_topology_revision: TopologyRevision::new(7),
                 splint_id: "018f4d8c-2a18-4b31-8c2f-9e7c5de77103".parse().unwrap(),
             }
@@ -5868,6 +5869,7 @@ fn lifecycle_mutation_tools_use_scoped_preflight_and_closed_commits() {
                     }
                 }
                 Request::RelaunchSplintAutomation {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: requested,
                     launch,
@@ -5882,6 +5884,7 @@ fn lifecycle_mutation_tools_use_scoped_preflight_and_closed_commits() {
                     }
                 }
                 Request::RestoreSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: requested,
                 } if expected_topology_revision.get() == 7 && requested == splint_id => {
@@ -5931,6 +5934,7 @@ fn lifecycle_mutation_tools_use_scoped_preflight_and_closed_commits() {
                     }
                 }
                 Request::CloseSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: requested,
                 } if expected_topology_revision.get() == 7 && requested == splint_id => {
@@ -5993,6 +5997,7 @@ fn lifecycle_mutation_tools_use_scoped_preflight_and_closed_commits() {
                     }
                 }
                 Request::RenameSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id: requested,
                     title,
@@ -6005,6 +6010,7 @@ fn lifecycle_mutation_tools_use_scoped_preflight_and_closed_commits() {
                     }
                 }
                 Request::SetDojoDefaultFocus {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     dojo_id: requested_window,
                     splint_id: requested_splint,
@@ -6891,6 +6897,374 @@ async fn code_uses_one_connection_and_preserves_trust_through_a_regex_wait() {
     assert_eq!(report["content_trust"], "untrusted_terminal_data");
     assert_eq!(report["calls"].as_array().unwrap().len(), 4);
     assert!(!report.to_string().contains("untrusted dojo"));
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "integration-test")]
+fn code_control_reply(i: usize, request: Request) -> Response {
+    let TerminalProvenance {
+        lair_id,
+        dojo_id,
+        splint_id,
+        ..
+    } = reviewed_terminal_provenance(9, 3);
+    match (i, request) {
+        (
+            0,
+            Request::SubscribeControl {
+                splint_id: id,
+                incarnation: 2,
+            },
+        ) if id == splint_id => Response::ControlSubscribed {
+            subscription_id: 12,
+            status: ControlStatus {
+                splint_id,
+                incarnation: 2,
+                controlled: false,
+                locally_owned: false,
+                lost_reason: None,
+            },
+        },
+        (
+            1,
+            Request::AcquireControl {
+                splint_id: id,
+                incarnation: 2,
+                modes,
+            },
+        ) if id == splint_id && modes == [ControlMode::Input, ControlMode::Resize] => {
+            Response::ControlGranted {
+                controller_id: 19,
+                lair_id,
+                dojo_id,
+            }
+        }
+        (
+            2,
+            Request::Input {
+                controller_id: 19,
+                splint_id: id,
+                incarnation: 2,
+                bytes,
+                focus_report: false,
+            },
+        ) if id == splint_id && bytes == b"work\n\r" => Response::TerminalActionAcknowledged {
+            lair_id,
+            dojo_id,
+            splint_id,
+            incarnation: 2,
+            terminal_revision: 10,
+            history_generation: 3,
+        },
+        (
+            3,
+            Request::Resize {
+                controller_id: 19,
+                splint_id: id,
+                incarnation: 2,
+                columns: 90,
+                rows: 24,
+                ..
+            },
+        ) if id == splint_id => Response::TerminalActionAcknowledged {
+            lair_id,
+            dojo_id,
+            splint_id,
+            incarnation: 2,
+            terminal_revision: 11,
+            history_generation: 3,
+        },
+        (4, Request::ReleaseControl { controller_id: 19 })
+        | (
+            5,
+            Request::Detach {
+                subscription_id: 12,
+            },
+        ) => Response::Acknowledged,
+        (6, Request::Ping) => Response::Pong,
+        _ => panic!("unexpected control operation at {i}"),
+    }
+}
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_scopes_share_a_lease_and_release_on_throw() {
+    let (directory, socket) = isolated_socket("code-controls");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = thread::spawn(move || {
+        let mut stream = accept_automation(&listener);
+        for i in 0..7 {
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected ordered control operation")
+            };
+            let result = code_control_reply(i, request);
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        }
+    });
+    let report = splinterm_mcp::code::execute_for_integration_test(
+        Path::new(SERVER),
+        &socket,
+        r#"
+        const s = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103",incarnation:2}
+        const result = []
+        let previous
+        try {
+          await sp.withControl(s, async outer => {
+            await sp.withControl(s, async inner => {
+              previous = inner
+              try { await inner.resize(50,20) } catch(e) { result.push(e.code) }
+              await inner.send("work\n","enter")
+            },{modes:["input"]})
+            try { await previous.press("tab") } catch(e) { result.push(e.code) }
+            await outer.resize(90,24)
+            throw new Error("private thrown value")
+          })
+        } catch(e) { result.push(e.name) }
+        await sp.ping()
+        return result
+    "#,
+    )
+    .await;
+    assert_eq!(
+        report["result"],
+        json!(["invalid_argument", "controller_unavailable", "Error"]),
+        "{report}"
+    );
+    assert_eq!(
+        report["calls"][3],
+        json!({"op":"input","ok":true,"bytes":6})
+    );
+    assert_eq!(report["content_trust"], "trusted_metadata");
+    assert!(!report.to_string().contains("work"));
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_control_status_respects_grant_order_and_window_reclaim() {
+    for reclaim in [false, true] {
+        let (directory, socket) = isolated_socket("code-control-status");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let fake =
+            thread::spawn(move || {
+                let mut stream = accept_automation(&listener);
+                let splint_id = reviewed_terminal_provenance(9, 3).splint_id;
+                let steps: &[usize] = if reclaim {
+                    &[0, 1, 6, 5]
+                } else {
+                    &[0, 1, 6, 2, 4, 5]
+                };
+                for &i in steps {
+                    let ClientFrame::Request {
+                        request_id,
+                        request,
+                        ..
+                    } = read_private_frame(&mut stream)
+                    else {
+                        panic!("expected control request {i}")
+                    };
+                    let result = code_control_reply(i, request);
+                    // Release of another connection's lease before our grant,
+                    // followed by our own status and optionally a real loss.
+                    let events: &[u64] = match i {
+                        1 => &[1],
+                        6 if reclaim => &[2, 3],
+                        6 => &[2],
+                        _ => &[],
+                    };
+                    for &sequence in events {
+                        write_private_frame(&mut stream, &ServerFrame::Event {
+                        subscription_id:12, sequence,
+                        event:SubscriptionEvent::ControlStatusChanged {
+                            status: ControlStatus {
+                                splint_id, incarnation:2, controlled:sequence != 1,
+                                locally_owned:sequence == 2,
+                                lost_reason:(sequence == 3).then_some(
+                                    splinterm_protocol::ControlLossReason::ReclaimedByWindow
+                                ),
+                            }
+                        }
+                    });
+                    }
+                    write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+                }
+            });
+        let report = splinterm_mcp::code::execute_for_integration_test(
+            Path::new(SERVER),
+            &socket,
+            r#"
+            const s = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103",incarnation:2}
+            return await sp.withControl(s, async c => {
+              await c.transfers()
+              await c.send("work\n","enter")
+              return "sent"
+            })
+        "#,
+        )
+        .await;
+        if reclaim {
+            let error = &report["error"];
+            assert_eq!(error["code"], "controller_unavailable", "{report}");
+            assert_eq!(error["retryable"], false);
+            assert!(error["next"].as_str().unwrap().contains("person"));
+        } else {
+            assert_eq!(report["result"], "sent", "{report}");
+        }
+        fake.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_commits_the_prepared_identity_and_never_suggests_replaying_a_write() {
+    let (directory, socket) = isolated_socket("code-mutation-retry");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = thread::spawn(move || {
+        let mut stream = accept_automation(&listener);
+        for step in 0..4 {
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected mutation scenario request")
+            };
+            let result = match (step, request) {
+                (0 | 3, Request::Ping) => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Error {
+                            request_id: Some(request_id),
+                            error: ProtocolError::new(ErrorCode::RateLimited, "try again"),
+                        },
+                    );
+                    continue;
+                }
+                (1, Request::PrepareMutation { mutation }) => Response::MutationPrepared {
+                    preparation: mutation_preparation(mutation),
+                },
+                (
+                    2,
+                    Request::RenameSplint {
+                        expected_incarnation: Some(2),
+                        expected_topology_revision,
+                        ..
+                    },
+                ) if expected_topology_revision.get() == 7 => Response::TopologyCommitted {
+                    topology_revision: TopologyRevision::new(8),
+                },
+                _ => panic!("unexpected mutation scenario request at {step}"),
+            };
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        }
+    });
+    let report = splinterm_mcp::code::execute_for_integration_test(
+        Path::new(SERVER),
+        &socket,
+        r#"
+        const s = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103",incarnation:2}
+        try { await sp.ping() } catch(e) { sp.log(e.retryable) }
+        await sp.rename(s,"renamed")
+        try { await sp.ping() } catch(e) { sp.log(e.retryable); throw e }
+    "#,
+    )
+    .await;
+    assert_eq!(report["logs"], json!(["true", "false"]), "{report}");
+    assert_eq!(report["error"]["code"], "resource_limit");
+    assert_eq!(report["error"]["retryable"], false);
+    assert!(
+        report["error"]["next"]
+            .as_str()
+            .unwrap()
+            .contains("earlier action succeeded")
+    );
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_consent_is_bounded_and_pending_requests_can_be_cancelled_in_a_later_run() {
+    let (directory, socket) = isolated_socket("code-consent");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lair = reviewed_terminal_provenance(9, 3).lair_id;
+    let fake = thread::spawn(move || {
+        for index in 0..2 {
+            let mut stream = accept_automation(&listener);
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected one authorization operation per run")
+            };
+            let result = match (index, request) {
+                (
+                    0,
+                    Request::RequestLairAccess {
+                        lair_id,
+                        level: None,
+                        scopes,
+                        wait_millis,
+                        ..
+                    },
+                ) if lair_id == lair
+                    && scopes == [AccessScope::AgentStatusReport]
+                    && (1..5000).contains(&wait_millis) =>
+                {
+                    Response::LairAccessPending {
+                        lair_id,
+                        topology_revision: TopologyRevision::new(9),
+                        request_id: 5,
+                        expires_at_unix_seconds: 1_800_000_120,
+                    }
+                }
+                (
+                    1,
+                    Request::CancelLairAccessRequest {
+                        lair_id,
+                        request_id: 5,
+                    },
+                ) if lair_id == lair => Response::LairAccessRequestCancelled {
+                    lair_id,
+                    topology_revision: TopologyRevision::new(9),
+                    request_id: 5,
+                },
+                _ => panic!("unexpected Code Mode workspace request"),
+            };
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        }
+    });
+    for (argument, status) in [
+        (r#"{scopes:["agent_status_report"]}"#, "pending"),
+        (r#"{cancelRequestId:"5"}"#, "cancelled"),
+    ] {
+        let code = format!(
+            r#"
+          const r = await sp.requestAccess("{lair}", {argument})
+          try {{ await sp.requestAccess("{lair}") }}
+          catch(e) {{ return [r.status, r.requestId, e.code] }}
+        "#
+        );
+        let report =
+            splinterm_mcp::code::execute_for_integration_test(Path::new(SERVER), &socket, &code)
+                .await;
+        assert_eq!(
+            report["result"],
+            json!([status, "5", "resource_limit"]),
+            "{report}"
+        );
+    }
     fake.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

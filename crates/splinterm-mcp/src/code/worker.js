@@ -92,8 +92,113 @@
       }
     }
   }
+  function launched({data, resource}) {
+    return {
+      id: data.splint_id ?? resource.splint_id,
+      incarnation: data.incarnation ?? resource.incarnation,
+      lair: resource.lair_id, dojo: data.dojo_id ?? resource.dojo_id
+    }
+  }
+  function restored({data}) {
+    return {restored:data.restored_count, failed:data.failed_count, partial:data.partial}
+  }
+  function launch(o) { return {argv:o.argv, cwd:o.cwd} }
+  function control(s, handle) {
+    const binding = {...s, controller_handle: handle}
+    function input(text, keys) {
+      call("input", {...binding, text, keys:keys.length ? keys : undefined})
+    }
+    function decide(t, decision) {
+      call("decide", {controller_handle:handle, transfer_handle:t?.id, decision})
+    }
+    return {
+      async send(text, ...keys) { input(text, keys) },
+      async type(text) { input(text, []) },
+      async press(...keys) { input(undefined, keys) },
+      async resize(columns, rows) { call("resize", {...binding, columns, rows}) },
+      async transfers() { return call("transfers", {controller_handle:handle}) },
+      async accept(t) { decide(t, "accept") },
+      async deny(t) { decide(t, "deny") }
+    }
+  }
+  const actions = {
+    async withControl(s, fn, o = {}) {
+      if (typeof fn !== "function") throw new TypeError()
+      const pane = ref(s)
+      const transfer = o.transfer === true
+      const takeover = transfer && o.takeover === false ? undefined : o.takeover
+      const handle = call(transfer ? "transfer" : "acquire",
+        {...pane, modes:o.modes ?? ["input","resize"], takeover})
+      let completed = false
+      try {
+        const result = await fn(control(pane, handle))
+        completed = true
+        return result
+      } finally {
+        // Preserve a failed operation if the connection also died on release.
+        try { call("release", {controller_handle:handle}) }
+        catch (e) { if (completed) throw e }
+      }
+    },
+    async requestAccess(lair, access = "look") {
+      const request = typeof access === "string" ? {level:access} :
+        {scopes:access?.scopes, cancel_request_id:access?.cancelRequestId}
+      const {data} = call("requestAccess", {lair_id:lair,...request})
+      return {
+        status:data.status ?? "granted", requestId:data.pending_request_id,
+        grantId:data.grant_id, scopes:data.granted_scopes,
+        expiresAt:data.expires_at, source:data.source
+      }
+    },
+    async createLair(o = {}) {
+      return launched(call("createLair", {...launch(o), name:o.name}))
+    },
+    async newDojo(lair, o = {}) {
+      return launched(call("newDojo", {...launch(o), lair_id:lair, name:o.name}))
+    },
+    async split(s, o = {}) {
+      return launched(call("split", {...ref(s), ...launch(o), axis:o.axis ?? "horizontal",
+        side:o.side ?? "after", ratio:o.ratio ?? 0.5}))
+    },
+    async relaunch(s, argv, o = {}) {
+      return launched(call("relaunch", {...ref(s), argv, cwd:o.cwd}))
+    },
+    async restore(s) { return launched(call("restore", ref(s))) },
+    async restoreDojo(dojo) { return restored(call("restoreDojo", {dojo_id:dojo})) },
+    async restoreLair(lair) { return restored(call("restoreLair", {lair_id:lair})) },
+    async rename(s, name) {
+      call("rename", {...ref(s), ...(name === null ? {use_app_name:true} : {title:name})})
+    },
+    async renameDojo(dojo, name) { call("renameDojo", {dojo_id:dojo, name}) },
+    async renameLair(lair, name) { call("renameLair", {lair_id:lair, name}) },
+    async setRatio(s, ratio) { call("setRatio", {...ref(s), ratio}) },
+    async setDefaultFocus(s) { call("setDefaultFocus", {...ref(s), dojo_id:s?.dojo}) },
+    async status(state, o = {}) {
+      // Only omission means the enclosing pane. Preserve malformed explicit
+      // targets across JSON serialization for the parent's schema check.
+      const s = o.splint
+      const target = "splint" in o ? {splint_id:s?.id ?? null, incarnation:s?.incarnation ?? null} : {}
+      call("status", {...target, state, detail:o.detail, ttl_seconds:o.ttlSeconds})
+    },
+    async kill(s, o) { call("kill", {...ref(s), confirm:o?.confirm}) },
+    async close(s, o) { call("close", {...ref(s), confirm:o?.confirm}) },
+    async closeDojo(dojo, o) { call("closeDojo", {dojo_id:dojo, confirm:o?.confirm}) },
+    async revoke(grantId, o) { call("revoke", {grant_id:grantId, confirm:o?.confirm}) },
+    admin: {
+      async authorizationStatus(s) {
+        const {data} = call("authorizationStatus", ref(s))
+        return {authorized:data.authorized, scopes:data.scopes, policyGeneration:data.policy_generation}
+      },
+      async audit(o = {}) {
+        const {data} = call("audit", {cursor:o.cursor, max_records:o.maxRecords})
+        return {retention:data.retention, retentionGap:data.retention_gap,
+          records:data.records.map(r => ({id:r.audit_id, operation:r.operation, outcome:r.outcome})),
+          cursor:data.continuation_cursor ?? undefined}
+      }
+    }
+  }
   const sp = {
-    ...reads,
+    ...reads, ...actions,
     async sleep(ms) { call("sleep", {ms}) },
     log(...values) {
       const text = values.map(v => typeof v === "string" ? v : stringify(v)).join(" ")

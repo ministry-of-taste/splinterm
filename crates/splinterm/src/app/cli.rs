@@ -806,6 +806,7 @@ async fn run_headless_on(
                     ),
                 },
                 LaunchSemantics::RemoteInteractive => Request::SplitSplintAutomation {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     target_splint_id,
                     axis: axis.into(),
@@ -821,6 +822,7 @@ async fn run_headless_on(
             print_response(
                 connection
                     .request(Request::CloseSplint {
+                        expected_incarnation: None,
                         expected_topology_revision,
                         splint_id,
                     })
@@ -837,6 +839,7 @@ async fn run_headless_on(
             print_response(
                 connection
                     .request(Request::SetSplitRatio {
+                        expected_incarnation: None,
                         expected_topology_revision,
                         target_splint_id,
                         ancestor: 0,
@@ -913,6 +916,7 @@ async fn run_headless_on(
             print_response(
                 connection
                     .request(Request::SetDojoDefaultFocus {
+                        expected_incarnation: None,
                         expected_topology_revision,
                         dojo_id,
                         splint_id,
@@ -928,11 +932,13 @@ async fn run_headless_on(
             let expected_topology_revision = connection.topology_revision().await?;
             let request = match title.filter(|_| !use_app_name) {
                 Some(title) => Request::RenameSplint {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id,
                     title,
                 },
                 None => Request::ResetSplintTitle {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id,
                 },
@@ -957,6 +963,7 @@ async fn run_headless_on(
                     ),
                 },
                 LaunchSemantics::RemoteInteractive => Request::RelaunchSplintAutomation {
+                    expected_incarnation: None,
                     expected_topology_revision,
                     splint_id,
                     launch: automation_launch(cwd, command),
@@ -969,6 +976,7 @@ async fn run_headless_on(
             print_response(
                 connection
                     .request(Request::RestoreSplint {
+                        expected_incarnation: None,
                         expected_topology_revision,
                         splint_id,
                     })

@@ -1,7 +1,7 @@
 //! Bounded Code Mode execution. Only this parent owns the deadline, call
 //! ledger, daemon credentials and trust decision.
 
-mod api;
+pub(crate) mod api;
 mod frame;
 mod sandbox;
 mod wait;
@@ -22,9 +22,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::dispatch::{Client, CursorRegistry, DispatchFailure};
+use crate::dispatch::{self, Client, CursorRegistry, DispatchFailure};
 use api::Api;
-use frame::{Fault, Frame, Op};
+pub(crate) use frame::Op;
+use frame::{Fault, Frame};
 
 pub const RUNNER: &str = "--splinterm-internal-code-runner-v1";
 const MAX_CALLS: usize = 64;
@@ -39,6 +40,34 @@ pub fn child() -> ExitCode {
     }
 }
 
+impl Op {
+    fn can_change_state(self, args: &Value) -> bool {
+        match self {
+            Self::Acquire => args["takeover"] == true,
+            Self::Sleep
+            | Self::Log
+            | Self::Ping
+            | Self::SelfPane
+            | Self::ListLairs
+            | Self::Lair
+            | Self::Lairs
+            | Self::Splint
+            | Self::Screen
+            | Self::Scrollback
+            | Self::Search
+            | Self::WaitFor
+            | Self::WaitNext
+            | Self::WaitEnd
+            | Self::Transfers
+            | Self::Release
+            | Self::AuthorizationStatus
+            | Self::Audit => false,
+            // New operations get conservative replay guidance by default.
+            _ => true,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Report {
     logs: Vec<String>,
@@ -48,20 +77,69 @@ struct Report {
     untrusted: bool,
     truncated: bool,
     timed_out: bool,
+    replay_warning: Option<&'static str>,
 }
 
-fn error_value(failure: &DispatchFailure) -> Value {
+fn error_value(failure: &DispatchFailure, replay_warning: Option<&str>) -> Value {
+    use crate::control;
+    // Classic recovery text sometimes names tools that this host cannot see.
+    let (message, next) = match failure.message.as_ref() {
+        control::TRANSFER_DENIED => (
+            "the owner denied the transfer",
+            Some("Wait for their instructions before requesting control again."),
+        ),
+        control::TRANSFER_CANCELLED => ("the control transfer was cancelled", None),
+        control::TRANSFER_TIMED_OUT => (
+            "the owner did not answer the transfer request in time",
+            None,
+        ),
+        control::TAKEOVER_NEEDS_GRANT => (
+            "a transfer or takeover needs Look and type or Manage access",
+            Some("Use sp.requestAccess(lair, 'look_and_type') if appropriate."),
+        ),
+        dispatch::ALREADY_CONTROLLED => (
+            "another client controls this pane",
+            Some("Ask the owner using sp.withControl(s, callback, {transfer:true})."),
+        ),
+        dispatch::NOBODY_CONTROLS => (
+            "the pane has no controller",
+            Some("Use sp.withControl(s, callback)."),
+        ),
+        dispatch::RECLAIMED_BY_WINDOW => (
+            "a person resized this pane and the Window took control",
+            Some("Wait for instructions from the person before requesting control again."),
+        ),
+        dispatch::STILL_RUNNING_RELAUNCH | dispatch::STILL_RUNNING_CLOSE => (
+            "this pane is still running",
+            Some("Check sp.splint(s) again after the process exits."),
+        ),
+        dispatch::DOJO_STILL_RUNNING => (
+            "the Dojo still has running panes",
+            Some("Check sp.lair() before closing it."),
+        ),
+        splinterm_protocol::NO_WORKSPACE_GRANT => (
+            "no workspace grant covers this read",
+            Some("Use sp.requestAccess(lair, 'look') if appropriate."),
+        ),
+        message if failure.code == "unauthorized" => (
+            message,
+            Some("Check scope and request access with sp.requestAccess() if appropriate."),
+        ),
+        message => (message, None),
+    };
+    let retryable = failure.retryable && failure.message != control::TRANSFER_DENIED;
     let mut value = json!({
-        "code": failure.code, "message": failure.message, "retryable": failure.retryable
+        "code": failure.code, "message": message, "retryable": retryable && replay_warning.is_none()
     });
-    if failure.code == "unauthorized" {
-        value["next"] =
-            json!("Check scope and request access with sp.requestAccess() if appropriate.");
+    if let Some(warning) = replay_warning.filter(|_| retryable || failure.code == "internal") {
+        value["next"] = json!(warning);
+    } else if let Some(next) = next {
+        value["next"] = json!(next);
     }
     value
 }
 
-fn invalid() -> DispatchFailure {
+pub(crate) fn invalid() -> DispatchFailure {
     DispatchFailure::new("invalid_argument", "invalid Code Mode arguments", false)
 }
 
@@ -85,7 +163,7 @@ impl Report {
                 }
                 None
             }
-            Err(failure) => Some(error_value(&failure)),
+            Err(failure) => Some(error_value(&failure, self.replay_warning)),
         };
         let mut envelope = json!({
             "schema": "splinterm.mcp.v3", "ok": error.is_none(), "result": result,
@@ -126,7 +204,30 @@ impl Report {
                     .ok_or_else(invalid)?;
                 sleep(Duration::from_millis(ms)).await;
             }
-            _ => return api.call(self, op, args).await,
+            _ => {
+                // A rejected preflight is safe to retry. A lost acknowledgement
+                // can leave an effect even when this call returned an error.
+                let write = op.can_change_state(&args);
+                let result = api.call(self, op, args).await;
+                if write {
+                    match &result {
+                        Ok(_) => {
+                            self.replay_warning.get_or_insert(
+                                "An earlier action succeeded. Check the current state before repeating it.",
+                            );
+                        }
+                        Err(error)
+                            if matches!(error.code, "timeout" | "cancelled" | "internal") =>
+                        {
+                            self.replay_warning = Some(
+                                "An action may have committed. Check the current state before repeating it.",
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                return result;
+            }
         }
         Ok(Value::Null)
     }
@@ -212,7 +313,7 @@ impl Report {
                     {
                         wait.finished = true;
                     }
-                    let value = error_value(&failure);
+                    let value = error_value(&failure, self.replay_warning);
                     self.errors.push((id, failure));
                     json!({"id":id,"error":value})
                 }
@@ -266,11 +367,7 @@ pub(crate) async fn execute_on(
     let until = Instant::now() + Duration::from_millis(timeout_ms);
     let mut client = Client::new(cancellation, socket);
     client.until = Some(until);
-    let mut api = Api {
-        client,
-        cursors,
-        wait: None,
-    };
+    let mut api = Api::new(client, cursors);
     let mut command = Command::new(binary);
     splinterm_inherited_fd::isolate_worker_stdio(command.as_std_mut());
     let Ok(mut child) = command
@@ -317,11 +414,7 @@ pub async fn operations_for_integration_test(socket: &Path, operations: &[(&str,
     let mut client = Client::new(&cancellation, Some(socket));
     client.until = Some(Instant::now() + Duration::from_secs(10));
     let cursors = Mutex::default();
-    let mut api = Api {
-        client,
-        cursors: &cursors,
-        wait: None,
-    };
+    let mut api = Api::new(client, &cursors);
     let mut report = Report::default();
     let mut results = Vec::new();
     for (op, args) in operations {
@@ -349,4 +442,31 @@ pub async fn execute_for_integration_test(binary: &Path, socket: &Path, code: &s
         &cursors,
     )
     .await
+}
+
+/// Drive a real run's bridge from the headless daemon integration tests.
+#[cfg(feature = "integration-test")]
+#[doc(hidden)]
+pub struct TestRun<'a>(Api<'a>);
+
+#[cfg(feature = "integration-test")]
+impl TestRun<'_> {
+    pub async fn call(&mut self, op: &str, args: Value) -> Result<Value, &'static str> {
+        let op = serde_json::from_value(json!(op)).map_err(|_| "invalid_argument")?;
+        let mut report = Report::default();
+        report
+            .operation(&mut self.0, op, args)
+            .await
+            .map_err(|e| e.code)
+    }
+}
+
+#[cfg(feature = "integration-test")]
+#[doc(hidden)]
+pub async fn test_run(socket: &Path, test: impl AsyncFnOnce(&mut TestRun<'_>)) {
+    let cancel = CancellationToken::new();
+    let cursors = Mutex::default();
+    let mut client = Client::new(&cancel, Some(socket));
+    client.until = Some(Instant::now() + Duration::from_secs(15));
+    test(&mut TestRun(Api::new(client, &cursors))).await;
 }

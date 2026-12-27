@@ -3684,11 +3684,17 @@ impl Connection {
         }
     }
 
+    /// Takes one event buffered during an earlier request, without reading the socket.
+    pub fn take_queued_event(&mut self) -> Option<ServerFrame> {
+        let (event, encoded_bytes) = self.queued_events.pop_front()?;
+        self.queued_event_bytes = self.queued_event_bytes.saturating_sub(encoded_bytes);
+        Some(event)
+    }
+
     /// Returns the next queued or newly received server frame.
     pub async fn next_server_frame(&mut self) -> Result<ServerFrame> {
         self.ensure_usable()?;
-        if let Some((event, encoded_bytes)) = self.queued_events.pop_front() {
-            self.queued_event_bytes = self.queued_event_bytes.saturating_sub(encoded_bytes);
+        if let Some(event) = self.take_queued_event() {
             return Ok(event);
         }
         let result = match self.read_server_frame().await {

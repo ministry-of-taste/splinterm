@@ -18,7 +18,7 @@ use splinterm_core::{
     TopologyRevision,
 };
 
-pub const PROTOCOL_VERSION: u16 = 49;
+pub const PROTOCOL_VERSION: u16 = 50;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -767,6 +767,9 @@ pub enum Request {
         generated_name: bool,
     },
     SplitSplintAutomation {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         target_splint_id: SplintId,
         axis: Axis,
@@ -775,6 +778,9 @@ pub enum Request {
         launch: AutomationLaunch,
     },
     RelaunchSplintAutomation {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         splint_id: SplintId,
         launch: AutomationLaunch,
@@ -826,6 +832,9 @@ pub enum Request {
         launch: LaunchParameters,
     },
     RestoreSplint {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         splint_id: SplintId,
     },
@@ -843,10 +852,16 @@ pub enum Request {
         retention: LairRetention,
     },
     CloseSplint {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         splint_id: SplintId,
     },
     SetSplitRatio {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         target_splint_id: SplintId,
         /// Zero selects the immediate parent; larger values select successively
@@ -903,11 +918,17 @@ pub enum Request {
         promote_transient_lair: bool,
     },
     SetDojoDefaultFocus {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         dojo_id: DojoId,
         splint_id: SplintId,
     },
     RenameSplint {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         splint_id: SplintId,
         title: String,
@@ -916,6 +937,9 @@ pub enum Request {
     /// Splint's foreground app name again (Plan 0069). Authorized, audited,
     /// and published exactly like [`Request::RenameSplint`].
     ResetSplintTitle {
+        /// Bind a prepared mutation to the same live or last durable process.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         splint_id: SplintId,
     },
@@ -7200,7 +7224,7 @@ mod tests {
 
     #[test]
     fn first_terminal_read_requests_are_explicit_protocol_v20_shapes() {
-        assert_eq!(PROTOCOL_VERSION, 49);
+        assert_eq!(PROTOCOL_VERSION, 50);
         let splint_id = SplintId::new();
         let attach = Request::Attach {
             splint_id,
@@ -8795,6 +8819,7 @@ mod tests {
     #[test]
     fn reset_splint_title_round_trips_as_its_own_request() {
         let request = Request::ResetSplintTitle {
+            expected_incarnation: None,
             expected_topology_revision: TopologyRevision::default(),
             splint_id: SplintId::new(),
         };
@@ -9324,8 +9349,8 @@ mod tests {
         // An undeclared hello keeps its exact protocol 41 shape.
         let plain = serde_json::json!({
             "type": "hello",
-            "minimum_version": 49,
-            "maximum_version": 49,
+            "minimum_version": 50,
+            "maximum_version": 50,
             "role": "trusted_ui",
         });
         assert_eq!(serde_json::to_value(hello(false)).unwrap(), plain);
