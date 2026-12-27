@@ -1,13 +1,16 @@
 //! Bounded Code Mode execution. Only this parent owns the deadline, call
 //! ledger, daemon credentials and trust decision.
 
+mod api;
 mod frame;
 mod sandbox;
+mod wait;
 mod worker;
 
 use std::{
     path::Path,
     process::{ExitCode, Stdio},
+    sync::Mutex,
     time::Duration,
 };
 
@@ -15,12 +18,13 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     process::{ChildStdin, ChildStdout, Command},
-    time::{sleep, timeout},
+    time::{Instant, sleep, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::dispatch::DispatchFailure;
-use frame::{Fault, Frame};
+use crate::dispatch::{Client, CursorRegistry, DispatchFailure};
+use api::Api;
+use frame::{Fault, Frame, Op};
 
 pub const RUNNER: &str = "--splinterm-internal-code-runner-v1";
 const MAX_CALLS: usize = 64;
@@ -107,28 +111,35 @@ impl Report {
         }
     }
 
-    async fn operation(&mut self, op: &str, args: &Value) -> Result<Value, DispatchFailure> {
+    async fn operation(
+        &mut self,
+        api: &mut Api<'_>,
+        op: Op,
+        args: Value,
+    ) -> Result<Value, DispatchFailure> {
         match op {
-            "log" => self.log(args["text"].as_str().ok_or_else(invalid)?),
-            "sleep" => {
+            Op::Log => self.log(args["text"].as_str().ok_or_else(invalid)?),
+            Op::Sleep => {
                 let ms = args["ms"]
                     .as_u64()
                     .filter(|ms| *ms <= 50_000)
                     .ok_or_else(invalid)?;
                 sleep(Duration::from_millis(ms)).await;
             }
-            _ => return Err(invalid()),
+            _ => return api.call(self, op, args).await,
         }
         Ok(Value::Null)
     }
 
     async fn exchange(
         &mut self,
+        api: &mut Api<'_>,
         mut input: ChildStdin,
         mut output: ChildStdout,
         code: &str,
     ) -> Result<Value, DispatchFailure> {
         send(&mut input, code.as_bytes()).await?;
+        let mut sequence = 0u32;
         loop {
             let size = output
                 .read_u32()
@@ -173,17 +184,34 @@ impl Report {
                 }
                 Frame::Call { id, op, args } => (id, op, args),
             };
-            if self.calls.len() >= MAX_CALLS {
-                return Err(limit());
-            }
-            if id as usize != self.calls.len() + 1 || !matches!(op.as_str(), "log" | "sleep") {
+            sequence = sequence.checked_add(1).ok_or_else(limit)?;
+            let continuation = matches!(op, Op::WaitNext | Op::WaitEnd);
+            if sequence != id
+                || api.wait.is_some() != continuation
+                || (matches!(op, Op::WaitNext)
+                    && api.wait.as_ref().is_some_and(|wait| wait.finished))
+            {
                 return Err(invalid());
             }
-            let result = self.operation(&op, &args).await;
-            self.calls.push(json!({"op": op, "ok": result.is_ok()}));
+            if !continuation {
+                if self.calls.len() >= MAX_CALLS {
+                    return Err(limit());
+                }
+                self.calls.push(json!({"op": op, "ok":false}));
+            }
+            let result = self.operation(api, op, args).await;
+            let summary = self.calls.last_mut().ok_or_else(invalid)?;
+            if !continuation || result.is_err() {
+                summary["ok"] = json!(result.is_ok());
+            }
             let reply = match result {
                 Ok(value) => json!({"id":id,"value":value}),
                 Err(failure) => {
+                    if matches!(op, Op::WaitNext)
+                        && let Some(wait) = api.wait.as_mut()
+                    {
+                        wait.finished = true;
+                    }
                     let value = error_value(&failure);
                     self.errors.push((id, failure));
                     json!({"id":id,"error":value})
@@ -216,6 +244,18 @@ pub async fn execute(
     timeout_ms: u64,
     cancellation: &CancellationToken,
 ) -> Value {
+    let cursors = Mutex::new(CursorRegistry::default());
+    execute_on(binary, code, timeout_ms, cancellation, None, &cursors).await
+}
+
+pub(crate) async fn execute_on(
+    binary: &Path,
+    code: &str,
+    timeout_ms: u64,
+    cancellation: &CancellationToken,
+    socket: Option<&Path>,
+    cursors: &Mutex<CursorRegistry>,
+) -> Value {
     let mut report = Report::default();
     if code.is_empty()
         || code.len() > crate::MAXIMUM_LINE_BYTES
@@ -223,6 +263,14 @@ pub async fn execute(
     {
         return report.finish(Err(invalid()));
     }
+    let until = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut client = Client::new(cancellation, socket);
+    client.until = Some(until);
+    let mut api = Api {
+        client,
+        cursors,
+        wait: None,
+    };
     let mut command = Command::new(binary);
     splinterm_inherited_fd::isolate_worker_stdio(command.as_std_mut());
     let Ok(mut child) = command
@@ -246,7 +294,7 @@ pub async fn execute(
         () = cancellation.cancelled() => {
             Err(DispatchFailure::new("cancelled", "the run was cancelled", false))
         }
-        result = timeout(Duration::from_millis(timeout_ms), report.exchange(input, output, code)) => {
+        result = timeout_at(until, report.exchange(&mut api, input, output, code)) => {
             result.unwrap_or_else(|_| {
                 report.timed_out = true;
                 Ok(Value::Null)
@@ -258,4 +306,47 @@ pub async fn execute(
     let _ = child.start_kill();
     let _ = child.wait().await;
     report.finish(result)
+}
+
+/// Sends the given bridge operations through a single run against a private
+/// daemon. Only the integration-test crate supplies the socket and operations.
+#[cfg(feature = "integration-test")]
+#[doc(hidden)]
+pub async fn operations_for_integration_test(socket: &Path, operations: &[(&str, Value)]) -> Value {
+    let cancellation = CancellationToken::new();
+    let mut client = Client::new(&cancellation, Some(socket));
+    client.until = Some(Instant::now() + Duration::from_secs(10));
+    let cursors = Mutex::default();
+    let mut api = Api {
+        client,
+        cursors: &cursors,
+        wait: None,
+    };
+    let mut report = Report::default();
+    let mut results = Vec::new();
+    for (op, args) in operations {
+        let Ok(op) = serde_json::from_value::<Op>(json!(op)) else {
+            return report.finish(Err(invalid()));
+        };
+        match report.operation(&mut api, op, args.clone()).await {
+            Ok(value) => results.push(value),
+            Err(error) => return report.finish(Err(error)),
+        }
+    }
+    report.finish(Ok(Value::Array(results)))
+}
+
+#[cfg(feature = "integration-test")]
+#[doc(hidden)]
+pub async fn execute_for_integration_test(binary: &Path, socket: &Path, code: &str) -> Value {
+    let cursors = Mutex::default();
+    execute_on(
+        binary,
+        code,
+        5000,
+        &CancellationToken::new(),
+        Some(socket),
+        &cursors,
+    )
+    .await
 }

@@ -259,23 +259,62 @@ pub(crate) fn deadline() -> Result<Duration, DispatchFailure> {
     Ok(Duration::from_millis(value))
 }
 
-struct DaemonSession<'a> {
-    connection: Connection,
+/// Classic constructs one client per call. Code Mode retains one for the
+/// run. A delayed connect keeps argument and cursor failures local. Once
+/// opened, even a failed connection is never replaced behind a caller's back.
+pub(crate) struct Client<'a> {
+    cancellation: &'a CancellationToken,
+    socket: Option<&'a Path>,
+    session: Option<DaemonSession<'a>>,
+    pub(crate) until: Option<tokio::time::Instant>,
+    pub(crate) incarnation: Option<u64>,
+}
+
+impl<'a> Client<'a> {
+    pub(crate) fn new(cancellation: &'a CancellationToken, socket: Option<&'a Path>) -> Self {
+        Self {
+            cancellation,
+            socket,
+            session: None,
+            until: None,
+            incarnation: None,
+        }
+    }
+
+    pub(crate) async fn session(&mut self) -> Result<&mut DaemonSession<'a>, DispatchFailure> {
+        let mut duration = deadline()?;
+        if let Some(until) = self.until {
+            duration = duration.min(until.saturating_duration_since(tokio::time::Instant::now()));
+        }
+        let started = tokio::time::Instant::now();
+        let session = match &mut self.session {
+            Some(session) => session,
+            slot @ None => slot
+                .insert(DaemonSession::connect_to(self.cancellation, self.socket, duration).await?),
+        };
+        session.started = started;
+        session.deadline = duration;
+        Ok(session)
+    }
+
+    pub(crate) async fn request(&mut self, request: Request) -> Result<Response, DispatchFailure> {
+        self.session().await?.request(request).await
+    }
+}
+
+pub(crate) struct DaemonSession<'a> {
+    pub(crate) connection: Connection,
     cancellation: &'a CancellationToken,
     started: tokio::time::Instant,
     deadline: Duration,
 }
 
 impl<'a> DaemonSession<'a> {
-    async fn connect(cancellation: &'a CancellationToken) -> Result<Self, DispatchFailure> {
-        Self::connect_to(cancellation, None).await
-    }
-
     async fn connect_to(
         cancellation: &'a CancellationToken,
         socket: Option<&Path>,
+        deadline: Duration,
     ) -> Result<Self, DispatchFailure> {
-        let deadline = deadline()?;
         let started = tokio::time::Instant::now();
         let connect = async {
             match socket {
@@ -309,7 +348,7 @@ impl<'a> DaemonSession<'a> {
         })
     }
 
-    async fn request(&mut self, request: Request) -> Result<Response, DispatchFailure> {
+    pub(crate) async fn request(&mut self, request: Request) -> Result<Response, DispatchFailure> {
         self.request_raw(request)
             .await
             .map_err(|error| map_client_error(&error))
@@ -339,16 +378,6 @@ impl<'a> DaemonSession<'a> {
     fn search_limit(requested: usize) -> usize {
         requested.min(MAXIMUM_MCP_PAGE).min(MAX_SEARCH_RESULTS)
     }
-}
-
-async fn daemon_request(
-    request: Request,
-    cancellation: &CancellationToken,
-) -> Result<Response, DispatchFailure> {
-    DaemonSession::connect(cancellation)
-        .await?
-        .request(request)
-        .await
 }
 
 /// What a tool call whose daemon connection ended says (Plan 0061 M3.12b).
@@ -561,7 +590,7 @@ fn success(tool: &str, resource: Value, data: Value, truncated: bool, trust: &st
     })
 }
 
-fn parse_splint(arguments: &Value) -> Result<SplintId, DispatchFailure> {
+pub(crate) fn parse_splint(arguments: &Value) -> Result<SplintId, DispatchFailure> {
     arguments["splint_id"]
         .as_str()
         .and_then(|value| value.parse().ok())
@@ -646,7 +675,7 @@ fn level_from_name(value: &str) -> Option<splinterm_protocol::AccessLevel> {
 async fn request_lair_access(
     tool: &str,
     arguments: &Value,
-    cancellation: &CancellationToken,
+    client: &mut Client<'_>,
 ) -> Result<Value, DispatchFailure> {
     let lair_id = parse_lair(arguments)?;
     let level = arguments.get("level").and_then(Value::as_str);
@@ -655,7 +684,7 @@ async fn request_lair_access(
     let request = match (level, scopes, cancel) {
         (None, None, Some(_)) => {
             let request_id = parse_cancel_request_id(arguments)?;
-            return cancel_lair_access(tool, lair_id, request_id, cancellation).await;
+            return cancel_lair_access(tool, lair_id, request_id, client).await;
         }
         (Some(level), None, None) => (
             Some(level_from_name(level).ok_or_else(DispatchFailure::internal)?),
@@ -684,7 +713,7 @@ async fn request_lair_access(
         }
     };
     let (level, scopes) = request;
-    let mut session = DaemonSession::connect(cancellation).await?;
+    let session = client.session().await?;
     let wait_millis = session.consent_wait_millis();
     let response = session
         .request_raw(Request::RequestLairAccess {
@@ -797,16 +826,14 @@ async fn cancel_lair_access(
     tool: &str,
     lair_id: LairId,
     request_id: u64,
-    cancellation: &CancellationToken,
+    client: &mut Client<'_>,
 ) -> Result<Value, DispatchFailure> {
-    match daemon_request(
-        Request::CancelLairAccessRequest {
+    match client
+        .request(Request::CancelLairAccessRequest {
             lair_id,
             request_id,
-        },
-        cancellation,
-    )
-    .await?
+        })
+        .await?
     {
         Response::LairAccessRequestCancelled {
             lair_id: cancelled_lair,
@@ -1119,7 +1146,7 @@ fn take_terminal_cursor(
         .take(value, expected_splint, search, query)
 }
 
-fn terminal_snapshot_output(
+pub(crate) fn terminal_snapshot_output(
     tool: &str,
     format: TerminalFormat,
     requested_splint: SplintId,
@@ -1356,15 +1383,16 @@ fn parse_terminal_format(arguments: &Value) -> Result<TerminalFormat, DispatchFa
 
 async fn read_terminal(
     arguments: &Value,
-    cancellation: &CancellationToken,
+    client: &mut Client<'_>,
 ) -> Result<Value, DispatchFailure> {
     let splint_id = parse_splint(arguments)?;
     let format = parse_terminal_format(arguments)?;
-    let mut session = DaemonSession::connect(cancellation).await?;
+    let expected = client.incarnation;
+    let session = client.session().await?;
     let response = session
         .request(Request::Attach {
             splint_id,
-            incarnation: None,
+            incarnation: expected,
             scrollback_rows: 0,
         })
         .await?;
@@ -1393,7 +1421,7 @@ async fn read_terminal(
 
 async fn read_scrollback(
     arguments: &Value,
-    cancellation: &CancellationToken,
+    client: &mut Client<'_>,
     cursor_registry: &Mutex<CursorRegistry>,
 ) -> Result<Value, DispatchFailure> {
     let splint_id = parse_splint(arguments)?;
@@ -1408,7 +1436,8 @@ async fn read_scrollback(
         .and_then(Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(DEFAULT_PAGE_SIZE);
-    let mut session = DaemonSession::connect(cancellation).await?;
+    let expected = client.incarnation;
+    let session = client.session().await?;
     let max_rows = session.scrollback_limit(requested);
     if max_rows == 0 {
         return Err(DispatchFailure::resource_limit());
@@ -1416,7 +1445,7 @@ async fn read_scrollback(
     let request = match cursor {
         None => Request::StartScrollbackPage {
             splint_id,
-            incarnation: None,
+            incarnation: expected,
             max_rows,
         },
         Some(TerminalCursorState::Scrollback {
@@ -1435,6 +1464,9 @@ async fn read_scrollback(
         },
         Some(TerminalCursorState::Search { .. }) => unreachable!(),
     };
+    if let Request::ScrollbackPage { incarnation, .. } = &request {
+        check_incarnation(expected, Some(*incarnation))?;
+    }
     match session.request(request).await? {
         Response::ScrollbackPage { provenance, page } => {
             scrollback_output(cursor_registry, format, splint_id, &provenance, &page)
@@ -1457,7 +1489,7 @@ async fn read_scrollback(
 
 async fn search_scrollback(
     arguments: &Value,
-    cancellation: &CancellationToken,
+    client: &mut Client<'_>,
     cursor_registry: &Mutex<CursorRegistry>,
 ) -> Result<Value, DispatchFailure> {
     let splint_id = parse_splint(arguments)?;
@@ -1491,12 +1523,13 @@ async fn search_scrollback(
         .and_then(Value::as_u64)
         .and_then(|value| usize::try_from(value).ok())
         .unwrap_or(DEFAULT_PAGE_SIZE);
-    let mut session = DaemonSession::connect(cancellation).await?;
+    let expected = client.incarnation;
+    let session = client.session().await?;
     let max_results = DaemonSession::search_limit(requested);
     let request = match cursor {
         None => Request::StartSearchScrollback {
             splint_id,
-            incarnation: None,
+            incarnation: expected,
             query: query.to_owned(),
             case_sensitive,
             max_results,
@@ -1519,6 +1552,9 @@ async fn search_scrollback(
         },
         Some(TerminalCursorState::Scrollback { .. }) => unreachable!(),
     };
+    if let Request::SearchScrollback { incarnation, .. } = &request {
+        check_incarnation(expected, Some(*incarnation))?;
+    }
     match session.request(request).await? {
         Response::SearchResults { provenance, page } => search_output(
             cursor_registry,
@@ -1816,9 +1852,18 @@ const MALFORMED_SPLINT_ENVIRONMENT: DispatchFailure = DispatchFailure::new(
     false,
 );
 
-/// Resolves the report target from explicit arguments, else from the
-/// adapter's own environment, which it inherits from the agent. The values
-/// are discovery hints only: the daemon decides authority from the peer.
+/// Resolve only the enclosing pane hint. The daemon authorizes the read.
+pub(crate) fn self_target() -> Result<Option<(SplintId, u64)>, DispatchFailure> {
+    if [SPLINT_ID_ENV, SPLINT_INCARNATION_ENV]
+        .into_iter()
+        .all(|key| env::var_os(key).is_none_or(|v| v.is_empty()))
+    {
+        return Ok(None);
+    }
+    agent_status_target(&Value::Null, |name| env::var_os(name)).map(Some)
+}
+
+/// Prefer explicit report targets to the adapter's inherited hints.
 fn agent_status_target(
     arguments: &Value,
     environment: impl Fn(&str) -> Option<std::ffi::OsString>,
@@ -1901,13 +1946,12 @@ fn agent_status_report(arguments: &Value) -> Result<Option<AgentStatusReport>, D
 async fn report_agent_status(
     tool: &str,
     arguments: &Value,
-    cancellation: &CancellationToken,
-    socket: Option<&Path>,
+    client: &mut Client<'_>,
 ) -> Result<Value, DispatchFailure> {
     let status = agent_status_report(arguments)?;
     let (splint_id, incarnation) = agent_status_target(arguments, |name| env::var_os(name))?;
     let state = status.as_ref().map(|status| status.state);
-    let mut session = DaemonSession::connect_to(cancellation, socket).await?;
+    let session = client.session().await?;
     match session
         .request(Request::ReportAgentStatus {
             splint_id,
@@ -1939,14 +1983,6 @@ async fn report_agent_status(
     }
 }
 
-async fn dispatch_mutation(
-    tool: &str,
-    arguments: &Value,
-    cancellation: &CancellationToken,
-) -> Result<Value, DispatchFailure> {
-    dispatch_mutation_to(tool, arguments, cancellation, None).await
-}
-
 #[cfg(feature = "integration-test")]
 pub(crate) async fn dispatch_mutation_at(
     tool: &str,
@@ -1954,21 +1990,25 @@ pub(crate) async fn dispatch_mutation_at(
     cancellation: &CancellationToken,
     socket: &Path,
 ) -> Result<Value, DispatchFailure> {
-    dispatch_mutation_to(tool, arguments, cancellation, Some(socket)).await
+    dispatch_mutation(
+        tool,
+        arguments,
+        &mut Client::new(cancellation, Some(socket)),
+    )
+    .await
 }
 
 #[allow(
     clippy::too_many_lines,
     reason = "Slice 6 keeps exact request/result correlations adjacent for security review"
 )]
-async fn dispatch_mutation_to(
+async fn dispatch_mutation(
     tool: &str,
     arguments: &Value,
-    cancellation: &CancellationToken,
-    socket: Option<&Path>,
+    client: &mut Client<'_>,
 ) -> Result<Value, DispatchFailure> {
     if tool == "splinterm.report_agent_status" {
-        return report_agent_status(tool, arguments, cancellation, socket).await;
+        return report_agent_status(tool, arguments, client).await;
     }
     if matches!(
         tool,
@@ -1982,12 +2022,11 @@ async fn dispatch_mutation_to(
     if matches!(tool, "splinterm.split_splint" | "splinterm.set_split_ratio") {
         let _ = split_ratio(arguments)?;
     }
-    let mut session = DaemonSession::connect_to(cancellation, socket).await?;
+    let session = client.session().await?;
     match tool {
         "splinterm.create_lair" => {
             let launch = automation_launch(arguments)?;
-            let preparation =
-                mutation_preflight(&mut session, MutationPreflight::CreateLair).await?;
+            let preparation = mutation_preflight(session, MutationPreflight::CreateLair).await?;
             if preparation.lair_id.is_some()
                 || preparation.dojo_id.is_some()
                 || preparation.splint_id.is_some()
@@ -2041,7 +2080,7 @@ async fn dispatch_mutation_to(
             let target = parse_splint(arguments)?;
             let launch = automation_launch(arguments)?;
             let preparation = mutation_preflight(
-                &mut session,
+                session,
                 MutationPreflight::SplitSplint { splint_id: target },
             )
             .await?;
@@ -2089,7 +2128,7 @@ async fn dispatch_mutation_to(
             let lair_id = parse_lair(arguments)?;
             let launch = automation_launch(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::NewDojo { lair_id }).await?;
+                mutation_preflight(session, MutationPreflight::NewDojo { lair_id }).await?;
             exact_lair_preparation(&preparation, lair_id)?;
             // Left out, the daemon names it like a person's New Dojo.
             let name = match arguments.get("name").map(Value::as_str) {
@@ -2132,11 +2171,9 @@ async fn dispatch_mutation_to(
         "splinterm.relaunch_splint" => {
             let splint_id = parse_splint(arguments)?;
             let launch = automation_launch(arguments)?;
-            let preparation = mutation_preflight(
-                &mut session,
-                MutationPreflight::RelaunchSplint { splint_id },
-            )
-            .await?;
+            let preparation =
+                mutation_preflight(session, MutationPreflight::RelaunchSplint { splint_id })
+                    .await?;
             let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RelaunchSplintAutomation {
@@ -2166,8 +2203,7 @@ async fn dispatch_mutation_to(
         "splinterm.restore_splint" => {
             let splint_id = parse_splint(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::RestoreSplint { splint_id })
-                    .await?;
+                mutation_preflight(session, MutationPreflight::RestoreSplint { splint_id }).await?;
             let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RestoreSplint {
@@ -2207,8 +2243,7 @@ async fn dispatch_mutation_to(
         "splinterm.restore_dojo" => {
             let dojo_id = parse_dojo(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::RestoreDojo { dojo_id })
-                    .await?;
+                mutation_preflight(session, MutationPreflight::RestoreDojo { dojo_id }).await?;
             let lair_id = preparation.lair_id.ok_or_else(DispatchFailure::internal)?;
             if preparation.dojo_id != Some(dojo_id) || preparation.targets.is_empty() {
                 return Err(DispatchFailure::internal());
@@ -2236,8 +2271,7 @@ async fn dispatch_mutation_to(
         "splinterm.restore_lair" => {
             let lair_id = parse_lair(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::RestoreLair { lair_id })
-                    .await?;
+                mutation_preflight(session, MutationPreflight::RestoreLair { lair_id }).await?;
             if preparation.lair_id != Some(lair_id) || preparation.targets.is_empty() {
                 return Err(DispatchFailure::internal());
             }
@@ -2264,8 +2298,7 @@ async fn dispatch_mutation_to(
         "splinterm.close_splint" => {
             let splint_id = parse_splint(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::CloseSplint { splint_id })
-                    .await?;
+                mutation_preflight(session, MutationPreflight::CloseSplint { splint_id }).await?;
             let (lair_id, dojo_id, incarnation) =
                 exact_splint_preparation(&preparation, splint_id)?;
             match session
@@ -2291,7 +2324,7 @@ async fn dispatch_mutation_to(
         "splinterm.close_dojo" => {
             let dojo_id = parse_dojo(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::CloseDojo { dojo_id }).await?;
+                mutation_preflight(session, MutationPreflight::CloseDojo { dojo_id }).await?;
             let lair_id = exact_dojo_preparation(&preparation, dojo_id)?;
             match session
                 .request(Request::CloseDojo {
@@ -2317,7 +2350,7 @@ async fn dispatch_mutation_to(
             let splint_id = parse_splint(arguments)?;
             let incarnation = parse_incarnation(arguments)?;
             let preparation = mutation_preflight(
-                &mut session,
+                session,
                 MutationPreflight::KillSplint {
                     splint_id,
                     incarnation,
@@ -2361,8 +2394,7 @@ async fn dispatch_mutation_to(
         "splinterm.set_split_ratio" => {
             let splint_id = parse_splint(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::SetSplitRatio { splint_id })
-                    .await?;
+                mutation_preflight(session, MutationPreflight::SetSplitRatio { splint_id }).await?;
             let (lair_id, dojo_id, incarnation) =
                 exact_splint_preparation(&preparation, splint_id)?;
             let (ratio, public_ratio) = split_ratio(arguments)?;
@@ -2391,7 +2423,7 @@ async fn dispatch_mutation_to(
         "splinterm.rename_lair" => {
             let lair_id = parse_lair(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::RenameLair { lair_id }).await?;
+                mutation_preflight(session, MutationPreflight::RenameLair { lair_id }).await?;
             exact_lair_preparation(&preparation, lair_id)?;
             let name = arguments["name"]
                 .as_str()
@@ -2420,7 +2452,7 @@ async fn dispatch_mutation_to(
         "splinterm.rename_dojo" => {
             let dojo_id = parse_dojo(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::RenameDojo { dojo_id }).await?;
+                mutation_preflight(session, MutationPreflight::RenameDojo { dojo_id }).await?;
             let lair_id = exact_dojo_preparation(&preparation, dojo_id)?;
             let name = arguments["name"]
                 .as_str()
@@ -2450,8 +2482,7 @@ async fn dispatch_mutation_to(
         "splinterm.rename_splint" => {
             let splint_id = parse_splint(arguments)?;
             let preparation =
-                mutation_preflight(&mut session, MutationPreflight::RenameSplint { splint_id })
-                    .await?;
+                mutation_preflight(session, MutationPreflight::RenameSplint { splint_id }).await?;
             let (lair_id, dojo_id, incarnation) =
                 exact_splint_preparation(&preparation, splint_id)?;
             let expected_topology_revision = preparation.topology_revision;
@@ -2495,7 +2526,7 @@ async fn dispatch_mutation_to(
             let dojo_id = parse_dojo(arguments)?;
             let splint_id = parse_splint(arguments)?;
             let preparation = mutation_preflight(
-                &mut session,
+                session,
                 MutationPreflight::SetDojoDefaultFocus { dojo_id, splint_id },
             )
             .await?;
@@ -2553,18 +2584,47 @@ fn audit_outcome(decision: AuditDecision, outcome: Option<AuditOutcome>) -> &'st
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the exhaustive Slice 4 tool-to-private-request table stays contiguous for security review"
-)]
+pub(crate) fn check_incarnation(
+    expected: Option<u64>,
+    actual: Option<u64>,
+) -> Result<(), DispatchFailure> {
+    if expected.is_some() && expected != actual {
+        return Err(DispatchFailure::new(
+            "stale_incarnation",
+            "the Splint incarnation changed",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) async fn dispatch(
     tool: &str,
     arguments: &Value,
     cancellation: &CancellationToken,
     cursor_registry: &Mutex<CursorRegistry>,
 ) -> Result<Value, DispatchFailure> {
+    dispatch_on(
+        tool,
+        arguments,
+        &mut Client::new(cancellation, None),
+        cursor_registry,
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the exhaustive Slice 4 tool-to-private-request table stays contiguous for security review"
+)]
+pub(crate) async fn dispatch_on(
+    tool: &str,
+    arguments: &Value,
+    client: &mut Client<'_>,
+    cursor_registry: &Mutex<CursorRegistry>,
+) -> Result<Value, DispatchFailure> {
     match tool {
-        "splinterm.ping" => match daemon_request(Request::Ping, cancellation).await? {
+        "splinterm.ping" => match client.request(Request::Ping).await? {
             Response::Pong => Ok(success(
                 tool,
                 json!({"kind": "daemon"}),
@@ -2574,7 +2634,7 @@ pub(crate) async fn dispatch(
             )),
             _ => Err(DispatchFailure::internal()),
         },
-        "splinterm.list_lairs" => match daemon_request(Request::ListLairs, cancellation).await? {
+        "splinterm.list_lairs" => match client.request(Request::ListLairs).await? {
             Response::Lairs {
                 lairs,
                 topology_revision,
@@ -2592,21 +2652,19 @@ pub(crate) async fn dispatch(
             )),
             _ => Err(DispatchFailure::internal()),
         },
-        "splinterm.inspect_topology" => {
-            match daemon_request(Request::InspectTopology, cancellation).await? {
-                Response::Topology { snapshot } => Ok(success(
-                    tool,
-                    json!({"kind": "topology", "topology_revision": snapshot.revision.get()}),
-                    topology_data(&snapshot, true)?,
-                    false,
-                    "untrusted_terminal_data",
-                )),
-                _ => Err(DispatchFailure::internal()),
-            }
-        }
+        "splinterm.inspect_topology" => match client.request(Request::InspectTopology).await? {
+            Response::Topology { snapshot } => Ok(success(
+                tool,
+                json!({"kind": "topology", "topology_revision": snapshot.revision.get()}),
+                topology_data(&snapshot, true)?,
+                false,
+                "untrusted_terminal_data",
+            )),
+            _ => Err(DispatchFailure::internal()),
+        },
         "splinterm.inspect_splint" => {
             let splint_id = parse_splint(arguments)?;
-            match daemon_request(Request::InspectSplint { splint_id }, cancellation).await? {
+            match client.request(Request::InspectSplint { splint_id }).await? {
                 Response::Splint {
                     lair_id,
                     dojo_id,
@@ -2615,6 +2673,10 @@ pub(crate) async fn dispatch(
                     runtime,
                     ..
                 } if runtime.splint_id == splint_id => {
+                    check_incarnation(
+                        client.incarnation,
+                        runtime.live_incarnation.or(runtime.last_incarnation),
+                    )?;
                     let mut data = json!({"title": title, "state": state_name(&runtime)});
                     if let Some(status) = agent_status_value(&runtime)? {
                         data["agent_status"] = status;
@@ -2641,12 +2703,10 @@ pub(crate) async fn dispatch(
                 _ => Err(DispatchFailure::internal()),
             }
         }
-        "splinterm.read_terminal" => read_terminal(arguments, cancellation).await,
-        "splinterm.read_scrollback" => {
-            read_scrollback(arguments, cancellation, cursor_registry).await
-        }
+        "splinterm.read_terminal" => read_terminal(arguments, client).await,
+        "splinterm.read_scrollback" => read_scrollback(arguments, client, cursor_registry).await,
         "splinterm.search_scrollback" => {
-            search_scrollback(arguments, cancellation, cursor_registry).await
+            search_scrollback(arguments, client, cursor_registry).await
         }
         "splinterm.create_lair"
         | "splinterm.split_splint"
@@ -2663,7 +2723,7 @@ pub(crate) async fn dispatch(
         | "splinterm.rename_dojo"
         | "splinterm.rename_splint"
         | "splinterm.set_dojo_default_focus"
-        | "splinterm.report_agent_status" => dispatch_mutation(tool, arguments, cancellation).await,
+        | "splinterm.report_agent_status" => dispatch_mutation(tool, arguments, client).await,
         "splinterm.request_access" => {
             let splint_id = parse_splint(arguments)?;
             let incarnation = parse_incarnation(arguments)?;
@@ -2680,15 +2740,13 @@ pub(crate) async fn dispatch(
                         false,
                     )
                 })?;
-            match daemon_request(
-                Request::RequestAccess {
+            match client
+                .request(Request::RequestAccess {
                     splint_id,
                     incarnation,
                     scopes,
-                },
-                cancellation,
-            )
-            .await?
+                })
+                .await?
             {
                 Response::AccessGranted {
                     lair_id,
@@ -2719,18 +2777,16 @@ pub(crate) async fn dispatch(
             }
         }
         "splinterm.request_lair_access" => {
-            Box::pin(request_lair_access(tool, arguments, cancellation)).await
+            Box::pin(request_lair_access(tool, arguments, client)).await
         }
         "splinterm.authorization_status" => {
             let splint_id = parse_splint(arguments)?;
-            match daemon_request(
-                Request::AuthorizationStatus {
+            match client
+                .request(Request::AuthorizationStatus {
                     splint_id,
                     incarnation: None,
-                },
-                cancellation,
-            )
-            .await?
+                })
+                .await?
             {
                 Response::AuthorizationStatus {
                     lair_id,
@@ -2783,7 +2839,7 @@ pub(crate) async fn dispatch(
         }
         "splinterm.revoke_access" => {
             let grant_id = parse_grant_id(arguments)?;
-            match daemon_request(Request::RevokeAccess { grant_id }, cancellation).await? {
+            match client.request(Request::RevokeAccess { grant_id }).await? {
                 Response::AccessRevoked {
                     lair_id,
                     dojo_id,
@@ -2842,14 +2898,12 @@ pub(crate) async fn dispatch(
                     false,
                 ));
             }
-            match daemon_request(
-                Request::AuditInspect {
+            match client
+                .request(Request::AuditInspect {
                     after_audit_id,
                     max_records,
-                },
-                cancellation,
-            )
-            .await?
+                })
+                .await?
             {
                 Response::AuditPage { page } => {
                     let continuation_cursor = page.next_after_audit_id.and_then(audit_cursor);

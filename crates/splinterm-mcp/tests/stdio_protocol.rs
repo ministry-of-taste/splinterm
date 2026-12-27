@@ -6628,3 +6628,269 @@ fn a_lost_resource_subscription_reads_stale_then_resubscribes_from_a_fresh_snaps
     fake.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }
+
+#[cfg(feature = "integration-test")]
+fn history_reset(transition: splinterm_protocol::HistoryTransition) -> SubscriptionEvent {
+    SubscriptionEvent::Update {
+        update: TerminalUpdate {
+            base_revision: 9,
+            revision: 10,
+            rows: vec![],
+            scrolls: vec![],
+            cursor: None,
+            title: None,
+            input_modes: None,
+            active_screen: None,
+            palette: None,
+            default_colors: None,
+            columns: None,
+            row_count: None,
+            scrollback: Some(splinterm_protocol::TerminalScrollbackUpdate {
+                transition,
+                history_generation: 4,
+                oldest_available_row_id: None,
+                newest_available_row_id: None,
+                rows: vec![],
+                available_rows: 0,
+                omitted_oldest_rows: 0,
+            }),
+            images: None,
+        },
+    }
+}
+
+#[cfg(feature = "integration-test")]
+fn wait_refresh_reply(index: u64, request: Request, changed: bool) -> Response {
+    match (index, request) {
+        (
+            0 | 2,
+            Request::Attach {
+                splint_id,
+                incarnation: Some(2),
+                scrollback_rows: 0,
+            },
+        ) => {
+            let mut snapshot = reviewed_terminal_snapshot();
+            assert_eq!(snapshot.splint_id, splint_id);
+            if index == 2 {
+                snapshot.revision = 10;
+                snapshot.history_generation = 4;
+                snapshot.incarnation += u64::from(changed);
+                "Z".clone_into(&mut snapshot.visible_rows[0].cells[0].content);
+            }
+            let mut provenance =
+                reviewed_terminal_provenance(snapshot.revision, snapshot.history_generation);
+            provenance.incarnation = snapshot.incarnation;
+            Response::Attached {
+                subscription_id: index + 1,
+                provenance,
+                snapshot,
+            }
+        }
+        (1 | 3, Request::Detach { subscription_id }) if subscription_id == index => {
+            Response::Acknowledged
+        }
+        (4, Request::Ping) => Response::Pong,
+        _ => panic!("wrong order or subscription at {index}"),
+    }
+}
+
+// A clear or reflow invalidates the retained screen. A fresh, authorized
+// snapshot may satisfy the same wait, but must never follow a new process.
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_wait_refreshes_invalidated_history_on_the_same_incarnation() {
+    use splinterm_protocol::HistoryTransition::{Clear, Reflow, Replace};
+
+    for (event, changed) in [
+        (history_reset(Clear), false),
+        (history_reset(Reflow), false),
+        (history_reset(Replace), false),
+        (
+            SubscriptionEvent::ResyncRequired {
+                current_revision: 10,
+            },
+            false,
+        ),
+        (history_reset(Clear), true),
+    ] {
+        let (directory, socket) = isolated_socket("wait-refresh");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let fake = thread::spawn(move || {
+            let mut stream = accept_automation(&listener);
+            let mut event = Some(event);
+            for index in 0..5 {
+                let ClientFrame::Request {
+                    request_id,
+                    request,
+                    ..
+                } = read_private_frame(&mut stream)
+                else {
+                    panic!("expected wait request")
+                };
+                let result = wait_refresh_reply(index, request, changed);
+                write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+                if let Some(event) = event.take() {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Event {
+                            subscription_id: 1,
+                            sequence: 1,
+                            event,
+                        },
+                    );
+                }
+            }
+        });
+        let report = splinterm_mcp::code::execute_for_integration_test(
+            Path::new(SERVER),
+            &socket,
+            r#"
+            const pane={id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103",incarnation:2}
+            let result
+            try {
+                const value = await sp.waitFor(pane,{text:"Z界",timeoutMs:2000})
+                result = !value.timedOut && value.text.startsWith("Z界")
+            } catch(e) { result=e.code }
+            await sp.ping()
+            return result
+        "#,
+        )
+        .await;
+        assert_eq!(
+            report["result"],
+            if changed {
+                json!("stale_incarnation")
+            } else {
+                json!(true)
+            },
+            "{report}"
+        );
+        assert_eq!(report["content_trust"], "untrusted_terminal_data");
+        assert_eq!(
+            report["calls"],
+            json!([{"op":"waitFor","ok":!changed},{"op":"ping","ok":true}])
+        );
+        fake.join().unwrap();
+        fs::remove_dir_all(directory).unwrap();
+    }
+}
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_wait_preserves_a_policy_reload_refusal_when_the_connection_closes() {
+    let (directory, socket) = isolated_socket("wait-revoked");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = thread::spawn(move || {
+        let mut stream = accept_automation(&listener);
+        let ClientFrame::Request {
+            request_id,
+            request,
+            ..
+        } = read_private_frame(&mut stream)
+        else {
+            panic!("expected attach")
+        };
+        let result = wait_refresh_reply(0, request, false);
+        write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        write_private_frame(
+            &mut stream,
+            &ServerFrame::Error {
+                request_id: None,
+                error: ProtocolError::new(ErrorCode::Unauthorized, "private daemon message"),
+            },
+        );
+    });
+    let report = splinterm_mcp::code::execute_for_integration_test(
+        Path::new(SERVER),
+        &socket,
+        r#"
+        const pane={id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103",incarnation:2}
+        return await sp.waitFor(pane,{text:"never",timeoutMs:2000})
+        "#,
+    )
+    .await;
+    assert_eq!(report["error"]["code"], "unauthorized", "{report}");
+    assert_eq!(report["error"]["retryable"], false);
+    assert!(!report.to_string().contains("private daemon message"));
+    assert!(report["result"].is_null());
+    assert_eq!(report["content_trust"], "untrusted_terminal_data");
+    assert_eq!(report["calls"], json!([{"op":"waitFor","ok":false}]));
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[cfg(feature = "integration-test")]
+#[tokio::test]
+async fn code_uses_one_connection_and_preserves_trust_through_a_regex_wait() {
+    let (directory, socket) = isolated_socket("code-read");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let fake = thread::spawn(move || {
+        let mut stream = accept_automation(&listener);
+        let topology = reviewed_topology();
+        let pane = topology.runtimes[0].splint_id;
+        for index in 0..6 {
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected one ordered request");
+            };
+            let result = match (index, request) {
+                (0, Request::InspectTopology) => Response::Topology {
+                    snapshot: topology.clone(),
+                },
+                (
+                    1 | 3,
+                    Request::Attach {
+                        splint_id,
+                        incarnation: Some(2),
+                        scrollback_rows: 0,
+                    },
+                ) if splint_id == pane => Response::Attached {
+                    subscription_id: index,
+                    provenance: reviewed_terminal_provenance(9, 3),
+                    snapshot: reviewed_terminal_snapshot(),
+                },
+                (2, Request::Detach { subscription_id: 1 })
+                | (4, Request::Detach { subscription_id: 3 }) => Response::Acknowledged,
+                (5, Request::Ping) => Response::Pong,
+                _ => panic!("wrong order, target, incarnation or subscription"),
+            };
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+            if index == 3 {
+                let mut snapshot = reviewed_terminal_snapshot();
+                snapshot.revision += 1;
+                "Z".clone_into(&mut snapshot.visible_rows[0].cells[0].content);
+                write_private_frame(
+                    &mut stream,
+                    &ServerFrame::Event {
+                        subscription_id: 3,
+                        sequence: 1,
+                        event: SubscriptionEvent::Snapshot { snapshot },
+                    },
+                );
+            }
+        }
+    });
+    let report = splinterm_mcp::code::execute_for_integration_test(
+        Path::new(SERVER),
+        &socket,
+        r"
+        const s = (await sp.lairs())[0].dojos[0].splints[0]
+        const screen = await sp.screen(s, {cells:true})
+        const output = await sp.waitFor(s, {text:/Z界/, timeoutMs:1500})
+        await sp.ping()
+        return [screen.rows[0].cells[1].width, output.timedOut, output.text.startsWith('Z界')]
+    ",
+    )
+    .await;
+    assert_eq!(report["result"], json!([2, false, true]), "{report}");
+    assert_eq!(report["content_trust"], "untrusted_terminal_data");
+    assert_eq!(report["calls"].as_array().unwrap().len(), 4);
+    assert!(!report.to_string().contains("untrusted dojo"));
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}

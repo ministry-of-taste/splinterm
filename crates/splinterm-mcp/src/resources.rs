@@ -298,7 +298,7 @@ fn read_result(uri: ResourceUri, value: &Value) -> Result<ReadResourceResult, Er
 }
 
 #[derive(Debug)]
-enum Retained {
+pub(crate) enum Retained {
     Topology {
         snapshot: TopologySnapshot,
         resync_revision: Option<TopologyRevision>,
@@ -521,7 +521,7 @@ async fn one_shot(
     retained.document(uri, modes, 1, false)
 }
 
-fn update_retained(
+pub(crate) fn update_retained(
     retained: &mut Retained,
     uri: ResourceUri,
     event: SubscriptionEvent,
