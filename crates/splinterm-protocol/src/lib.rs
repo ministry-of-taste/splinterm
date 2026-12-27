@@ -18,7 +18,7 @@ use splinterm_core::{
     TopologyRevision,
 };
 
-pub const PROTOCOL_VERSION: u16 = 50;
+pub const PROTOCOL_VERSION: u16 = 51;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -2734,6 +2734,31 @@ pub enum AutomationScope {
     AgentStatusReport,
 }
 
+/// Protected adapter paths reported by a host-wide MCP policy.
+pub const SYSTEM_MCP_PATH: &str = "/usr/bin/splinterm-mcp";
+pub const NIXOS_MCP_PATH: &str = "/run/current-system/sw/bin/splinterm-mcp";
+
+/// Adding an automation scope must never silently extend a host's opt-in.
+/// Administration still requires an exact digest.
+pub const SYSTEM_MCP_SCOPES: &[AutomationScope] = &[
+    AutomationScope::TopologyMetadataRead,
+    AutomationScope::TopologySubscribe,
+    AutomationScope::TerminalVisibleRead,
+    AutomationScope::TerminalSubscribe,
+    AutomationScope::ScrollbackRead,
+    AutomationScope::ScrollbackSearch,
+    AutomationScope::ControllerAcquire,
+    AutomationScope::ControllerTransfer,
+    AutomationScope::Input,
+    AutomationScope::Resize,
+    AutomationScope::ProcessSpawn,
+    AutomationScope::ProcessRestore,
+    AutomationScope::ProcessTerminate,
+    AutomationScope::TopologyLayoutMutate,
+    AutomationScope::TopologyNameMutate,
+    AutomationScope::AgentStatusReport,
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AuditOperation {
@@ -3661,7 +3686,8 @@ pub enum AccessEntryKind {
     Remembered,
     /// A workspace request waiting for the person's answer.
     Pending,
-    /// A policy-file rule that matches a connected agent: read-only here.
+    /// A system MCP rule or a digest rule matching a connected agent.
+    /// Policy rules are read-only here.
     PersistentPolicy,
 }
 
@@ -3724,9 +3750,17 @@ pub struct AccessWorkspace {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccessPolicyResource {
     Daemon,
-    Lair { lair_id: LairId },
-    Dojo { dojo_id: DojoId },
-    Splint { splint_id: SplintId },
+    /// All present and future workspaces and their panes, including temporary ones.
+    AllWorkspaces {},
+    Lair {
+        lair_id: LairId,
+    },
+    Dojo {
+        dojo_id: DojoId,
+    },
+    Splint {
+        splint_id: SplintId,
+    },
 }
 
 /// One access inventory entry.
@@ -3847,6 +3881,36 @@ impl AccessEntry {
         Ok(())
     }
 
+    fn validate_policy_identity(&self) -> Result<(), &'static str> {
+        let all = self
+            .policy_resources
+            .contains(&AccessPolicyResource::AllWorkspaces {});
+        if !all && self.identity.kind == AccessIdentityKind::PolicyDigest {
+            return Ok(());
+        }
+        let protected = matches!(
+            (self.identity.kind, self.identity.executable_path.as_str()),
+            (AccessIdentityKind::ProtectedInstall, SYSTEM_MCP_PATH)
+                | (AccessIdentityKind::NixProfile, NIXOS_MCP_PATH)
+        );
+        if !all
+            || !protected
+            || self.policy_resources.iter().any(|r| {
+                !matches!(
+                    r,
+                    AccessPolicyResource::Daemon | AccessPolicyResource::AllWorkspaces {}
+                )
+            })
+            || self
+                .policy_scopes
+                .iter()
+                .any(|scope| !SYSTEM_MCP_SCOPES.contains(scope))
+        {
+            return Err("policy identity does not match its scopes or selectors");
+        }
+        Ok(())
+    }
+
     fn validate_shape(&self) -> Result<(), &'static str> {
         let policy = self.kind == AccessEntryKind::PersistentPolicy;
         let key_matches = matches!(
@@ -3890,6 +3954,7 @@ impl AccessEntry {
             {
                 return Err("policy access entry has a grant shape");
             }
+            self.validate_policy_identity()?;
         } else if (self.workspace.is_none() && self.splint_id.is_none())
             || self.scopes.is_empty()
             || !self.policy_scopes.is_empty()
@@ -6544,7 +6609,11 @@ mod tests {
             kind,
             grant_id,
             identity: AccessIdentity {
-                kind: AccessIdentityKind::ProtectedInstall,
+                kind: if policy {
+                    AccessIdentityKind::PolicyDigest
+                } else {
+                    AccessIdentityKind::ProtectedInstall
+                },
                 executable_path: "/usr/bin/splinterm-mcp".to_owned(),
                 pid: None,
                 display_name: Some("claude-code".to_owned()),
@@ -7224,7 +7293,7 @@ mod tests {
 
     #[test]
     fn first_terminal_read_requests_are_explicit_protocol_v20_shapes() {
-        assert_eq!(PROTOCOL_VERSION, 50);
+        assert_eq!(PROTOCOL_VERSION, 51);
         let splint_id = SplintId::new();
         let attach = Request::Attach {
             splint_id,
@@ -9349,8 +9418,8 @@ mod tests {
         // An undeclared hello keeps its exact protocol 41 shape.
         let plain = serde_json::json!({
             "type": "hello",
-            "minimum_version": 50,
-            "maximum_version": 50,
+            "minimum_version": 51,
+            "maximum_version": 51,
             "role": "trusted_ui",
         });
         assert_eq!(serde_json::to_value(hello(false)).unwrap(), plain);

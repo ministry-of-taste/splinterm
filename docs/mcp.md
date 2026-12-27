@@ -5,8 +5,10 @@ and `2025-11-25` (preferred). It is an
 optional split package and a separately authorized third-party client, not a
 trusted part of `splinterd`. Installing it, or adding it to an agent host,
 grants nothing: the daemon denies every operation until the person grants
-access in Splinterm's consent prompt or writes an exact executable path and
-digest policy.
+access in Splinterm's consent prompt or installs a policy. Choose an
+[exact digest and specific resources](#least-privileged-policy) for narrow
+access. A separate [system adapter policy](#all-workspaces-on-a-trusted-host)
+can cover all workspaces on a host you trust.
 
 ## Choose a catalog
 
@@ -331,6 +333,66 @@ capability names remain rejected, and all existing transport limits apply.
 `sp.ping()` and classic `splinterm.ping` report the adapter's preferred
 version. Read `initialize` for the version negotiated by this session.
 
+## All workspaces on a trusted host
+
+Use this only on a machine where **every client that can run the packaged
+adapter as your user** may read terminal history, type commands, start and
+end processes, and change layouts in every workspace. This includes temporary
+terminals and workspaces created later. There is no Splinterm consent prompt.
+The client name and MCP catalog make no difference. An agent can explicitly
+take control from a Window with `takeover: true` without a second prompt.
+Audit access and permission administration are excluded. Revision checks,
+confirmation fields and limits still apply. The template permits 64 creation
+requests (new Lairs, Dojos and splits) per rule per policy generation and
+four live subscriptions per connection. Restore and relaunch are separate.
+
+Check `splinterm upgrade` before installing this rule. It requires a compatible
+daemon and client (private protocol 51). Follow the [upgrade
+instructions](headless.md#runtime-state-restart-and-recovery) before using
+the new format. Older daemons reject the entire document. On NixOS, register
+the active system adapter using `--adapter /run/current-system/sw/bin/splinterm-mcp`
+if the host currently points to a different build.
+
+Generate a candidate in a private file. Use `splinterm policy mcp-template
+--nixos` on NixOS to select `/run/current-system/sw/bin/splinterm-mcp`.
+The default selects `/usr/bin/splinterm-mcp`.
+
+```bash
+umask 077
+install -d -m 700 "$HOME/.config/splinterm"
+candidate=$(mktemp "$HOME/.config/splinterm/policy.XXXXXXXX")
+splinterm policy mcp-template >"$candidate"
+splinterm policy validate "$candidate"
+splinterm policy inspect "$candidate"
+```
+
+Review the file on each host. For an existing policy, merge the new rule
+into a private copy, preserving unrelated rules. Retire obsolete workspace
+snapshots for the adapter. A missing workspace in even one old rule can
+invalidate the entire policy. Validate the combined file before atomically
+installing it as `~/.config/splinterm/policy.json` with mode `0600`.
+
+Set only `SPLINTERM_POLICY` in `~/.config/splinterm/daemon.env` to the absolute
+path of that file, preserving other settings. Protect `daemon.env` with mode
+`0600`. Changing the setting requires a daemon restart, which ends live
+terminals. With the setting already in use, run `splinterm policy reload`. Reconnect
+and check `splinterm access list` for `policy:system-mcp-workspaces` even when
+the adapter is idle. To opt out, remove the rule, validate and reload. Reloading
+disconnects automation clients. Independent consent grants and other rules
+remain in force.
+
+Use direct operations or check workspace access with `sp.requestAccess`
+(classic `splinterm.request_lair_access`). The legacy per-Splint
+`splinterm.request_access` requires an independent grant ID. A system
+rule alone returns `unauthorized` for that request so a separate grant
+cannot outlive the rule.
+
+Each new connection must run the protected system file. On NixOS the daemon
+checks the executable against the active system profile. A development copy,
+a user profile pointing to another build or an old package cannot substitute
+for that file. Restart adapter processes after upgrading. Changing the host
+entry, installing the package or printing a template never opts a host in.
+
 ## Least-privileged policy
 
 Create `~/.config/splinterm/policy.json` mode `0600`, substituting the digest and
@@ -405,7 +467,7 @@ Validate and atomically reload:
 ```bash
 splinterm policy validate ~/.config/splinterm/policy.json
 systemctl --user reload splinterd.service
-splinterm policy inspect
+splinterm policy inspect ~/.config/splinterm/policy.json
 ```
 
 No policy, a different digest, missing scope, wrong resource/incarnation, stale
@@ -720,8 +782,8 @@ belongs to the adapter executable, not to one process, connection, or MCP host.
 **After a package upgrade.** An "always" grant keeps working without a new
 prompt or a policy edit, but only for adapter processes started after the
 upgrade. Restart the MCP server, or the agent host, so it runs the new file. The
-policy-file upgrade steps below are unchanged and still require a digest
-update.
+[system adapter policy](#all-workspaces-on-a-trusted-host) also follows
+a protected upgrade. Exact policy rules still require a digest update.
 
 **Limits.** Easy agent access does not change what MCP can do. It bounds a
 cooperating agent and shows the person what it can reach; it is not a sandbox.
@@ -869,9 +931,10 @@ transport.
 
 ## Upgrade, revocation, and troubleshooting
 
-A package upgrade changes the binary digest. Stop MCP hosts, review the new
-binary, update the policy digest explicitly, reload policy, then reconnect. The
-package never edits or broadens policy. Removing `splinterm-mcp` removes its
+For an exact digest rule, stop MCP hosts, review the new binary, update
+the digest, reload policy and reconnect. A system adapter rule needs a fresh
+adapter process after a protected upgrade. The package never edits policy.
+Removing `splinterm-mcp` removes its
 binary/docs; user policy and host configuration remain user-owned. Remove a
 host entry with `splinterm mcp remove HOST`.
 
@@ -898,10 +961,13 @@ server reconnects without a restart:
 
 Troubleshooting checklist:
 
-1. `test -x /usr/bin/splinterm-mcp` and verify `sha256sum` matches policy.
-2. Confirm `SPLINTERM_SOCKET`, or `$XDG_RUNTIME_DIR/splinterd.sock`, belongs to
-   the same user and the daemon is running.
-3. Run `splinterm policy validate` and inspect the published generation.
+1. Confirm the host starts the installed adapter. Check `sha256sum` for
+   digest rules. For a system rule, check the protected package path or
+   the active NixOS system profile.
+2. Confirm `SPLINTERM_SOCKET`, or `$XDG_RUNTIME_DIR/splinterm/splinterd.sock`,
+   belongs to the same user and the daemon is running.
+3. Run `splinterm policy validate ~/.config/splinterm/policy.json`. Inspect
+   active grants and system rules with `splinterm access list`.
 4. Treat `unauthorized`, `stale_topology`, `stale_incarnation`, controller
    denial, timeout, and `resync_required` as state to reconcile—not permission
    to retry blindly or broaden policy.

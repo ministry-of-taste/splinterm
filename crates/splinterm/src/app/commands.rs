@@ -658,6 +658,13 @@ pub(in crate::app) enum IntegrationAction {
 
 #[derive(Debug, Subcommand)]
 pub(in crate::app) enum PolicyCommand {
+    /// Print an opt-in policy for the system MCP adapter to manage all present
+    /// and future workspaces, including temporary terminals. Writes no files.
+    McpTemplate {
+        /// Trust the `NixOS` system profile instead of `/usr/bin`.
+        #[arg(long)]
+        nixos: bool,
+    },
     /// Validate a policy using the daemon's secure loader without publishing it.
     Validate { path: PathBuf },
     /// Print the normalized, validated policy document.
@@ -681,8 +688,8 @@ pub(in crate::app) enum AuthorizationCommand {
 
 #[derive(Debug, Subcommand)]
 pub(in crate::app) enum AccessCommand {
-    /// List every agent grant of every duration, pending requests, and the
-    /// policy rules that match a connected agent.
+    /// List agent grants, pending requests, system MCP rules and digest
+    /// rules that match a connected agent.
     List {
         /// Continue after this entry ID (machine output pages).
         #[arg(long, value_name = "ID")]

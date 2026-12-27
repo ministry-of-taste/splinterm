@@ -14,7 +14,9 @@ use anyhow::{Context, Result, bail};
 use rustix::fs::{Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use splinterm_core::{DojoId, LairId, LayoutNode, SplintId, Topology};
-use splinterm_protocol::AutomationScope as OperationScope;
+use splinterm_protocol::{
+    AutomationScope as OperationScope, NIXOS_MCP_PATH, SYSTEM_MCP_PATH, SYSTEM_MCP_SCOPES,
+};
 
 use crate::executable_identity::ExecutableIdentity;
 
@@ -46,47 +48,75 @@ impl PolicyDocument {
         }
     }
 
+    /// An explicit opt-in for the system adapter. This is a template only.
+    /// The ordinary secure policy loader and publication checks still apply.
+    #[must_use]
+    pub fn mcp_template(system_mcp: SystemMcp) -> Self {
+        let mut document = Self::deny_all();
+        document.rules.push(PolicyRule {
+            id: "system-mcp-workspaces".into(),
+            executable: ExecutableMatcher::SystemMcp { system_mcp },
+            expires_at_unix_seconds: None,
+            scopes: SYSTEM_MCP_SCOPES.to_vec(),
+            resources: vec![
+                ResourceSelector::Daemon {},
+                ResourceSelector::AllWorkspaces {},
+            ],
+            limits: PolicyLimits {
+                max_returned_rows: Some(80),
+                max_results: Some(64),
+                max_returned_bytes: Some(8 * 1024 * 1024),
+                max_live_subscriptions: Some(4),
+                max_spawn_count: Some(64),
+                deadline_ms: Some(300_000),
+            },
+        });
+        document
+    }
+
     #[must_use]
     pub fn rule_count(&self) -> usize {
         self.rules.len()
     }
 
-    /// The validated rules, read-only: the access inventory lists those that
-    /// match a connected agent (ADR 0014).
+    /// Validated rules for the access inventory, including host-wide rules
+    /// that remain visible between connections.
     #[must_use]
     pub fn rules(&self) -> &[PolicyRule] {
         &self.rules
     }
 
     #[must_use]
-    pub fn authorize(
+    pub fn authorize<'a>(
         &self,
-        executable: &ExecutableIdentity,
+        peer: impl Into<PolicyPeer<'a>>,
         request: &PolicyRequest<'_>,
         now_unix_seconds: u64,
     ) -> Option<PolicyMatch> {
+        let peer = peer.into();
         self.rules.iter().find_map(|rule| {
             let resources = self.resolved_resources.get(&rule.id)?;
-            rule.matches(executable, request, resources, now_unix_seconds)
+            rule.matches(peer, request, resources, now_unix_seconds)
                 .then(|| PolicyMatch {
                     rule_id: rule.id.clone(),
+                    from_system_mcp: matches!(rule.executable, ExecutableMatcher::SystemMcp { .. }),
                     max_spawn_count: rule.limits.max_spawn_count,
                     max_returned_bytes: rule.limits.max_returned_bytes,
                 })
         })
     }
 
-    fn status(
+    fn status<'a>(
         &self,
-        executable: &ExecutableIdentity,
+        peer: impl Into<PolicyPeer<'a>>,
         resource: PolicyResource,
         now_unix_seconds: u64,
     ) -> Vec<splinterm_protocol::PersistentAuthorizationStatus> {
+        let peer = peer.into();
         self.rules
             .iter()
             .filter(|rule| {
-                rule.executable.path == executable.path
-                    && rule.executable.sha256 == executable.sha256
+                rule.executable.matches(peer)
                     && rule
                         .expires_at_unix_seconds
                         .is_none_or(|expiration| expiration > now_unix_seconds)
@@ -111,8 +141,11 @@ impl PolicyDocument {
             let mut resources = HashSet::new();
             for selector in &rule.resources {
                 match selector {
-                    ResourceSelector::Daemon => {
+                    ResourceSelector::Daemon {} => {
                         insert_resolved(&mut resources, ResolvedResourceSelector::Daemon)?;
+                    }
+                    ResourceSelector::AllWorkspaces {} => {
+                        insert_resolved(&mut resources, ResolvedResourceSelector::AllWorkspaces)?;
                     }
                     ResourceSelector::Lair { lair_id } => {
                         let lair = topology.find_lair(*lair_id).context(
@@ -200,17 +233,95 @@ pub struct PolicyRule {
     pub limits: PolicyLimits,
 }
 
+/// Only the two system installations can follow an MCP package upgrade.
+/// The spelling is part of the contract. A user profile is never a substitute.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(try_from = "String", into = "&'static str")]
+pub enum SystemMcp {
+    System,
+    NixOs,
+}
+
+impl TryFrom<String> for SystemMcp {
+    type Error = &'static str;
+
+    fn try_from(path: String) -> Result<Self, Self::Error> {
+        match path.as_str() {
+            SYSTEM_MCP_PATH => Ok(Self::System),
+            NIXOS_MCP_PATH => Ok(Self::NixOs),
+            _ => Err("expected the system MCP adapter path"),
+        }
+    }
+}
+
+impl From<SystemMcp> for &'static str {
+    fn from(installation: SystemMcp) -> Self {
+        match installation {
+            SystemMcp::System => SYSTEM_MCP_PATH,
+            SystemMcp::NixOs => NIXOS_MCP_PATH,
+        }
+    }
+}
+
+impl SystemMcp {
+    #[must_use]
+    pub fn path(self) -> &'static Path {
+        Path::new(<&str>::from(self))
+    }
+}
+
+/// Evidence from one pidfd-pinned connection. The daemon sets `system_mcp`
+/// only after the protected path walk matched the executing device and inode.
+#[derive(Clone, Copy, Debug)]
+pub struct PolicyPeer<'a> {
+    pub executable: &'a ExecutableIdentity,
+    pub system_mcp: Option<SystemMcp>,
+}
+
+impl<'a> From<&'a ExecutableIdentity> for PolicyPeer<'a> {
+    fn from(executable: &'a ExecutableIdentity) -> Self {
+        Self {
+            executable,
+            system_mcp: None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExecutableMatcher {
-    pub path: PathBuf,
-    pub sha256: String,
+#[serde(untagged, deny_unknown_fields)]
+pub enum ExecutableMatcher {
+    Exact { path: PathBuf, sha256: String },
+    SystemMcp { system_mcp: SystemMcp },
+}
+
+impl ExecutableMatcher {
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Exact { path, .. } => path,
+            Self::SystemMcp { system_mcp } => system_mcp.path(),
+        }
+    }
+
+    #[must_use]
+    pub fn matches(&self, peer: PolicyPeer<'_>) -> bool {
+        match self {
+            Self::Exact { path, sha256 } => {
+                *path == peer.executable.path && *sha256 == peer.executable.sha256
+            }
+            Self::SystemMcp { system_mcp } => peer.system_mcp == Some(*system_mcp),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResourceSelector {
-    Daemon,
+    // Empty struct variants make serde reject stray fields on these tagged
+    // selectors. A unit variant silently discards an apparent restriction.
+    Daemon {},
+    /// Every current and future workspace and its descendants. Excludes the daemon.
+    AllWorkspaces {},
     Lair {
         lair_id: LairId,
     },
@@ -233,6 +344,7 @@ pub enum IncarnationSelector {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum ResolvedResourceSelector {
     Daemon,
+    AllWorkspaces,
     Lair(LairId),
     Dojo(DojoId),
     Splint {
@@ -297,6 +409,8 @@ pub struct PolicyRequest<'a> {
 #[derive(Clone, Debug)]
 pub struct PolicyMatch {
     pub rule_id: String,
+    /// A system rule cannot be exchanged for a separate process grant.
+    pub from_system_mcp: bool,
     max_spawn_count: Option<usize>,
     pub max_returned_bytes: Option<usize>,
 }
@@ -304,13 +418,12 @@ pub struct PolicyMatch {
 impl PolicyRule {
     fn matches(
         &self,
-        executable: &ExecutableIdentity,
+        peer: PolicyPeer<'_>,
         request: &PolicyRequest<'_>,
         resolved_resources: &[ResolvedResourceSelector],
         now_unix_seconds: u64,
     ) -> bool {
-        self.executable.path == executable.path
-            && self.executable.sha256 == executable.sha256
+        self.executable.matches(peer)
             && self
                 .expires_at_unix_seconds
                 .is_none_or(|expiration| expiration > now_unix_seconds)
@@ -336,7 +449,13 @@ impl PolicyRule {
 impl ResolvedResourceSelector {
     fn matches(&self, resource: PolicyResource) -> bool {
         match (self, resource) {
-            (Self::Daemon, PolicyResource::Daemon) => true,
+            (Self::Daemon, PolicyResource::Daemon)
+            | (
+                Self::AllWorkspaces,
+                PolicyResource::Lair { .. }
+                | PolicyResource::Dojo { .. }
+                | PolicyResource::Splint { .. },
+            ) => true,
             (Self::Lair(expected), PolicyResource::Lair { lair_id }) => *expected == lair_id,
             (Self::Dojo(expected), PolicyResource::Dojo { dojo_id, .. }) => *expected == dojo_id,
             (
@@ -453,16 +572,16 @@ impl PolicyStore {
         self.generation.clone()
     }
 
-    pub fn authorize(
+    pub fn authorize<'a>(
         &mut self,
-        executable: &ExecutableIdentity,
+        peer: impl Into<PolicyPeer<'a>>,
         request: &PolicyRequest<'_>,
         now_unix_seconds: u64,
     ) -> Option<PolicyMatch> {
         let matched = self
             .generation
             .document
-            .authorize(executable, request, now_unix_seconds)?;
+            .authorize(peer, request, now_unix_seconds)?;
         if let Some(requested) = request.limits.spawn_count {
             let allowed = matched.max_spawn_count?;
             let used = self
@@ -479,15 +598,15 @@ impl PolicyStore {
     }
 
     #[must_use]
-    pub fn status(
+    pub fn status<'a>(
         &self,
-        executable: &ExecutableIdentity,
+        peer: impl Into<PolicyPeer<'a>>,
         resource: PolicyResource,
         now_unix_seconds: u64,
     ) -> Vec<splinterm_protocol::PersistentAuthorizationStatus> {
         self.generation
             .document
-            .status(executable, resource, now_unix_seconds)
+            .status(peer, resource, now_unix_seconds)
     }
 
     pub fn reload(&mut self, path: Option<&Path>, lair: &Topology) -> PolicyGeneration {
@@ -690,15 +809,39 @@ fn validate_rule(rule: &PolicyRule, now: u64) -> Result<()> {
     {
         bail!("policy rule ID is invalid");
     }
-    validate_policy_path(&rule.executable.path).context("invalid executable policy path")?;
-    if rule.executable.sha256.len() != 64
-        || !rule
-            .executable
-            .sha256
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        bail!("policy executable SHA-256 is invalid");
+    match &rule.executable {
+        ExecutableMatcher::Exact { path, sha256 } => {
+            validate_policy_path(path).context("invalid executable policy path")?;
+            if sha256.len() != 64
+                || !sha256
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                bail!("policy executable SHA-256 is invalid");
+            }
+            if rule.resources.contains(&ResourceSelector::AllWorkspaces {}) {
+                bail!("all_workspaces requires a system_mcp identity");
+            }
+        }
+        ExecutableMatcher::SystemMcp { .. } => {
+            if !rule.resources.contains(&ResourceSelector::AllWorkspaces {})
+                || rule.resources.iter().any(|r| {
+                    !matches!(
+                        r,
+                        ResourceSelector::AllWorkspaces {} | ResourceSelector::Daemon {}
+                    )
+                })
+            {
+                bail!("system_mcp requires all_workspaces and optionally daemon");
+            }
+            if rule
+                .scopes
+                .iter()
+                .any(|scope| !SYSTEM_MCP_SCOPES.contains(scope))
+            {
+                bail!("administrative scopes require an exact executable digest");
+            }
+        }
     }
     if rule
         .expires_at_unix_seconds
@@ -785,6 +928,146 @@ mod tests {
         let mut lair = Topology::new();
         lair.insert_lair_at(lair.revision(), dojo).unwrap();
         (lair, lair_id, dojo_id)
+    }
+
+    #[test]
+    fn system_mcp_requires_explicit_closed_identity_resources_and_scopes() {
+        let path = test_path("mcp-policy");
+        let mut doc =
+            serde_json::to_value(PolicyDocument::mcp_template(SystemMcp::System)).unwrap();
+        write_policy(&path, &doc.to_string(), 0o600);
+        assert_eq!(
+            serde_json::to_value(inspect_file(&path).unwrap()).unwrap(),
+            doc
+        );
+        for (key, value) in [
+            (
+                "resources",
+                serde_json::json!([{"kind":"all_workspaces"},{"kind":"daemon","lair_id":LairId::new()}]),
+            ),
+            (
+                "executable",
+                serde_json::json!({"system_mcp":"/tmp/splinterm-mcp"}),
+            ),
+            (
+                "executable",
+                serde_json::json!({"system_mcp":{"/usr/bin/splinterm-mcp":null}}),
+            ),
+            ("executable", serde_json::json!(["/usr/bin/splinterm-mcp"])),
+            (
+                "executable",
+                serde_json::json!({"system_mcp":"/home/u/.nix-profile/bin/splinterm-mcp"}),
+            ),
+            (
+                "executable",
+                serde_json::json!({"system_mcp":"/usr/bin/splinterm-mcp", "sha256":"a".repeat(64)}),
+            ),
+            (
+                "executable",
+                serde_json::json!({"path":"/usr/bin/splinterm-mcp","sha256":"b".repeat(64)}),
+            ),
+            ("resources", serde_json::json!([{"kind":"daemon"}])),
+            (
+                "resources",
+                serde_json::json!([{"kind":"all_workspaces","lair_id":LairId::new()}]),
+            ),
+            (
+                "resources",
+                serde_json::json!([{"kind":"all_workspaces"},{"kind":"lair","lair_id":LairId::new()}]),
+            ),
+            ("scopes", serde_json::json!(["authorization_inspect"])),
+            ("scopes", serde_json::json!(["authorization_revoke"])),
+            ("scopes", serde_json::json!(["audit_inspect"])),
+        ] {
+            let original = doc["rules"][0][key].take();
+            doc["rules"][0][key] = value;
+            write_policy(&path, &doc.to_string(), 0o600);
+            assert!(inspect_file(&path).is_err(), "accepted {doc}");
+            doc["rules"][0][key] = original;
+        }
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn system_mcp_follows_new_resources_but_keeps_expiry_limits_and_daemon_separate() {
+        let path = test_path("mcp-scope");
+        let mut document = PolicyDocument::mcp_template(SystemMcp::NixOs);
+        let rule = &mut document.rules[0];
+        rule.resources = vec![ResourceSelector::AllWorkspaces {}];
+        rule.limits.max_spawn_count = Some(1);
+        rule.expires_at_unix_seconds = Some(u64::MAX);
+        write_policy(&path, &serde_json::to_string(&document).unwrap(), 0o600);
+        let mut store = PolicyStore::default();
+        assert!(
+            store
+                .reload(Some(&path), &Topology::new())
+                .diagnostic
+                .is_none()
+        );
+        fs::remove_file(path).unwrap();
+        let executable = ExecutableIdentity {
+            path: PathBuf::from("/nix/store/adapter/bin/splinterm-mcp"),
+            device: 1,
+            inode: 2,
+            owner_uid: 0,
+            mode: 0o555,
+            size: 1,
+            sha256: "a".repeat(64),
+        };
+        let peer = PolicyPeer {
+            executable: &executable,
+            system_mcp: Some(SystemMcp::NixOs),
+        };
+        let lair_id = LairId::new();
+        let dojo_id = DojoId::new();
+        let pane = PolicyResource::Splint {
+            lair_id,
+            dojo_id,
+            splint_id: SplintId::new(),
+            incarnation: Some(12),
+        };
+        let request = PolicyRequest {
+            required_scopes: &[OperationScope::Input, OperationScope::Resize],
+            any_scope: &[],
+            resources: &[
+                PolicyResource::Lair { lair_id },
+                PolicyResource::Dojo { lair_id, dojo_id },
+                pane,
+            ],
+            limits: RequestedLimits::default(),
+        };
+        assert!(store.authorize(peer, &request, 0).is_some());
+        assert!(store.authorize(&executable, &request, 0).is_none());
+        let other = PolicyPeer {
+            system_mcp: Some(SystemMcp::System),
+            ..peer
+        };
+        assert!(store.authorize(other, &request, 0).is_none());
+        assert!(store.authorize(peer, &request, u64::MAX).is_none());
+        assert!(store.status(other, pane, 0).is_empty());
+        assert_eq!(store.status(peer, pane, 0).len(), 1);
+        let daemon = PolicyRequest {
+            resources: &[PolicyResource::Daemon],
+            ..request
+        };
+        assert!(store.authorize(peer, &daemon, 0).is_none());
+        let admin = PolicyRequest {
+            required_scopes: &[OperationScope::AuditInspect],
+            ..request
+        };
+        assert!(store.authorize(peer, &admin, 0).is_none());
+        let spawn = PolicyRequest {
+            required_scopes: &[OperationScope::ProcessSpawn],
+            limits: RequestedLimits {
+                spawn_count: Some(1),
+                ..RequestedLimits::default()
+            },
+            ..request
+        };
+        assert!(store.authorize(peer, &spawn, 0).is_some());
+        assert!(store.authorize(peer, &spawn, 0).is_none());
+        store.reload(None, &Topology::new());
+        assert!(store.authorize(peer, &request, 0).is_none());
     }
 
     #[test]

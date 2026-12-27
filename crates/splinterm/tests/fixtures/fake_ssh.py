@@ -172,7 +172,7 @@ while True:
                     continue
                 private_write(channel, {
                     'type': 'hello',
-                    'version': 50,
+                    'version': 51,
                     'limits': {
                         'maximum_frame_bytes': 16777216,
                         'maximum_input_bytes': 65536,

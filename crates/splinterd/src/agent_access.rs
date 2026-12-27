@@ -60,6 +60,7 @@ use splinterm_core::{LairId, Topology};
 use splinterm_policy::durable_identity::{
     self, DurableIdentity, FileId, IdentityRoot, is_known_interpreter,
 };
+use splinterm_policy::policy::SystemMcp;
 use splinterm_protocol::AccessScope;
 
 use crate::{consent::PeerIdentity, executable_identity::ExecutableIdentity};
@@ -258,6 +259,8 @@ pub struct DurableEvidence {
     /// Profile entries named after the executing file that resolve to it,
     /// in priority order.
     nix_profiles: Vec<PathBuf>,
+    /// The system profile and all intermediate links were protected.
+    nixos_mcp: bool,
     /// The executing file's basename names a known interpreter.
     interpreter: bool,
     /// The peer executes the installed relay (by device and inode).
@@ -280,6 +283,18 @@ impl DurableEvidence {
             })
     }
 
+    /// Match only the package entry on this host. Evidence for a user Nix
+    /// profile, a development copy, an interpreter or the relay never suffices.
+    pub fn system_mcp(&self) -> Option<SystemMcp> {
+        if self.installed_relay || self.interpreter {
+            return None;
+        }
+        if self.protected_install.as_deref() == Some(SystemMcp::System.path()) {
+            return Some(SystemMcp::System);
+        }
+        self.nixos_mcp.then_some(SystemMcp::NixOs)
+    }
+
     /// Whether a stored identity is one this connection qualifies for now.
     #[must_use]
     pub fn matches(&self, identity: &DurableIdentity) -> bool {
@@ -300,6 +315,7 @@ impl DurableEvidence {
         Self {
             protected_install: protected_install.map(PathBuf::from),
             nix_profiles: nix_profiles.iter().map(PathBuf::from).collect(),
+            nixos_mcp: false,
             interpreter,
             installed_relay: false,
         }
@@ -358,9 +374,14 @@ impl IdentityContext {
                 )
             })
             .unwrap_or_default();
+        let nixos_mcp = nix_profiles
+            .iter()
+            .any(|path| path == SystemMcp::NixOs.path())
+            && durable_identity::check_nixos_mcp(&self.root, executing).is_ok();
         DurableEvidence {
             protected_install,
             nix_profiles,
+            nixos_mcp,
             interpreter: is_known_interpreter(name),
             installed_relay: false,
         }

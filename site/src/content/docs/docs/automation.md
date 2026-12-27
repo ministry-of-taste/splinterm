@@ -123,7 +123,7 @@ The `permission_prompt` matcher prevents Claude Code's idle notification from ov
 
 ## Persistent policy (`policy.json`)
 
-For unattended scripts, headless servers, or tightly pinned setups, `~/.config/splinterm/policy.json` (mode `0600`) defines fail-closed rules binding:
+For unattended scripts or headless servers, use `~/.config/splinterm/policy.json` with mode `0600`. Each exact rule specifies the following.
 
 - the canonical executable path and SHA-256 digest;
 - one or more of the 19 explicit operation scopes (no wildcards);
@@ -131,7 +131,7 @@ For unattended scripts, headless servers, or tightly pinned setups, `~/.config/s
 - row, byte, result, subscription, spawn, and deadline limits; and
 - an optional expiration timestamp.
 
-A broken policy file installs a deny-all generation rather than partially loading.
+An invalid file disables all persistent rules. On builds targeting 0.3.0, a separate [system MCP rule](/docs/mcp/#all-workspaces-on-a-trusted-host) can follow protected upgrades and cover all current and future workspaces. Enable it only on a host where you trust every client of the adapter.
 
 ## Controller ownership
 

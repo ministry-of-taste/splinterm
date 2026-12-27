@@ -45,6 +45,11 @@ per-Splint control-status/transfer events. Command arguments
 are never rebuilt as a shell string. Protocol DTOs remain separate from
 terminal and daemon runtime structs.
 
+Private protocol 51 reports the `all_workspaces` policy selector in the
+access inventory. The daemon checks the protected system adapter at
+connection time and evaluates the selector against live resources. See the
+[host opt-in](mcp.md#all-workspaces-on-a-trusted-host).
+
 Private protocol 50 lets a client bind a prepared single-Splint mutation
 to a process incarnation. Relaunch and restore can change that identity
 without advancing the topology revision. The daemon checks the guard under

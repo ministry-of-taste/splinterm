@@ -8955,7 +8955,7 @@ async fn lair_scoped_topology_authorization(
     }
     // A Lair-scoped rule shows its Lair, and the reply keeps its byte limit.
     let mut lair_policy_byte_limit = None;
-    if let Some(executable) = peer.persistent_executable()
+    if let Some(subject) = peer.policy_peer()
         && !remaining.is_empty()
     {
         let mut rules = state.policy.lock().await;
@@ -8965,7 +8965,7 @@ async fn lair_scoped_topology_authorization(
                 resources: &resources,
                 ..*policy_request
             };
-            if let Some(matched) = rules.authorize(executable, &request, now) {
+            if let Some(matched) = rules.authorize(subject, &request, now) {
                 lair_policy_byte_limit =
                     tighter_byte_limit(lair_policy_byte_limit, matched.max_returned_bytes);
                 granted.insert(lair_id);
@@ -9070,9 +9070,9 @@ async fn authorize_request(
         resources: &resources,
         limits: requested_limits(request, active_subscriptions),
     };
-    let matched = if let Some(executable) = peer.persistent_executable() {
+    let matched = if let Some(subject) = peer.policy_peer() {
         state.policy.lock().await.authorize(
-            executable,
+            subject,
             &policy_request,
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -10134,7 +10134,20 @@ async fn handle_authorized_request(
                     .lock()
                     .await
                     .authorize(peer, splint_id, incarnation, &scopes);
-            if authorization.policy_authorized() {
+            if authorization
+                .policy_match
+                .as_ref()
+                .is_some_and(|m| m.from_system_mcp)
+            {
+                // The legacy per-Splint response must name a real, revocable
+                // grant. Never mint or expand one using the system policy:
+                // it would survive policy expiry or removal on reconnect.
+                let id = existing_grant.ok_or_else(|| ProtocolError::new(
+                    ErrorCode::Unauthorized,
+                    "system MCP policy cannot create a separate Splint grant. Use direct operations or request_lair_access",
+                ))?;
+                existing_access_response(state, id, splint_id, incarnation).await?
+            } else if authorization.policy_authorized() {
                 grant_access_response(state, peer, splint_id, incarnation, scopes).await?
             } else if state.development_terminal_access {
                 nonstored_access_response(
@@ -10337,9 +10350,9 @@ async fn handle_authorized_request(
             .and_then(|resources| resources.into_iter().next());
             let policy = state.policy.lock().await;
             let policy_generation = policy.snapshot().id;
-            let persistent = match (peer.persistent_executable(), resource) {
-                (Some(executable), Some(resource)) => policy.status(
-                    executable,
+            let persistent = match (peer.policy_peer(), resource) {
+                (Some(subject), Some(resource)) => policy.status(
+                    subject,
                     resource,
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
@@ -30664,6 +30677,289 @@ mod tests {
             .await
             .reload(Some(path.as_path()), &topology);
         assert_eq!(generation.diagnostic, None);
+    }
+
+    /// Resolve the fixture's private package file through the same device,
+    /// inode, directory and profile checks as a new pinned connection.
+    fn package_peer(fixture: &AgentFixture, path: &str, sha: char) -> PeerIdentity {
+        let metadata = std::fs::metadata(fixture.root.join("tree").join(&path[1..])).unwrap();
+        let executable = executable_identity::ExecutableIdentity {
+            path: PathBuf::from(path),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            owner_uid: metadata.uid(),
+            mode: metadata.mode(),
+            size: metadata.len(),
+            sha256: sha.to_string().repeat(64),
+        };
+        let evidence = fixture.state.identity_context.evaluate(&executable);
+        PeerIdentity::for_test_executing(executable, evidence)
+    }
+
+    async fn install_mcp_template(fixture: &AgentFixture, system_mcp: policy::SystemMcp) {
+        let template = policy::PolicyDocument::mcp_template(system_mcp);
+        install_policy(fixture, serde_json::to_value(template.rules()).unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn system_mcp_covers_future_temporary_workspaces_and_is_revocable() {
+        use splinterm_protocol::{AccessIdentityKind, AccessPolicyResource};
+
+        let fixture = agent_fixture().await;
+        let state = &fixture.state;
+        let installed = "/usr/bin/splinterm-mcp";
+        std::fs::copy(
+            fixture.root.join("tree/usr/bin/agent"),
+            fixture.root.join("tree/usr/bin/splinterm-mcp"),
+        )
+        .unwrap();
+        let peer = package_peer(&fixture, installed, 'a');
+        assert_eq!(
+            fixture.inspect(&peer).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        install_mcp_template(&fixture, policy::SystemMcp::System).await;
+        assert!(fixture.inspect(&peer).await.unwrap().policy_authorized());
+        assert!(fixture.rename(&peer).await.unwrap().policy_authorized());
+        assert_eq!(
+            fixture.inspect(&fixture.peer).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        let temporary = Lair::transient("new", PathBuf::from("/tmp"));
+        let lair_id = temporary.id;
+        let splint_id = temporary.dojos[0].default_focus;
+        {
+            let mut topology = state.topology.write().await;
+            let at = topology.revision();
+            topology.insert_lair_at(at, temporary).unwrap();
+        }
+        assert!(shown_lairs(state, &peer).await.unwrap().contains(&lair_id));
+        assert!(
+            authorize_request(
+                &Request::InspectSplint { splint_id },
+                state,
+                &peer,
+                0,
+                false,
+                false
+            )
+            .await
+            .unwrap()
+            .policy_authorized()
+        );
+        for request in [
+            Request::ListAccess {
+                after: None,
+                max_entries: 8,
+            },
+            Request::RevokeAllAccess { dry_run: true },
+        ] {
+            assert_eq!(
+                authorize_request(&request, state, &peer, 0, false, false)
+                    .await
+                    .unwrap_err()
+                    .code,
+                ErrorCode::Unauthorized
+            );
+        }
+        // Auditable even when the adapter has no open connection.
+        let entries = inventory(state).await;
+        let [entry] = entries.as_slice() else {
+            panic!("expected one system MCP policy")
+        };
+        assert_eq!(entry.connections, 0);
+        assert!(!entry.revocable);
+        assert_eq!(entry.identity.kind, AccessIdentityKind::ProtectedInstall);
+        assert_eq!(entry.identity.executable_path, installed);
+        assert_eq!(
+            entry.policy_resources,
+            [
+                AccessPolicyResource::Daemon,
+                AccessPolicyResource::AllWorkspaces {}
+            ]
+        );
+        assert!(entry.validate().is_ok());
+        install_policy(&fixture, serde_json::json!([])).await;
+        assert!(inventory(state).await.is_empty());
+        assert_eq!(
+            fixture.inspect(&peer).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn system_mcp_never_mints_or_extends_a_separate_once_grant() {
+        let mut fixture = agent_fixture().await;
+        Arc::get_mut(&mut fixture.state).unwrap().pty_backend = test_pty_backend();
+        let state = &fixture.state;
+        let bin = fixture.root.join("tree/usr/bin");
+        std::fs::copy(bin.join("agent"), bin.join("splinterm-mcp")).unwrap();
+        let peer = package_peer(&fixture, "/usr/bin/splinterm-mcp", 'a');
+        install_mcp_template(&fixture, policy::SystemMcp::System).await;
+        let handle = live_cat_splints(state, 1).await.pop().unwrap();
+        let splint_id = handle.splint_id;
+        let incarnation = handle.incarnation.value();
+        let grant = granted(
+            ask(
+                state,
+                &peer,
+                lair_request(fixture.lair_id, &[AccessScope::Input], 0),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(
+            grant.source,
+            splinterm_protocol::AccessGrantSource::PersistentPolicy
+        );
+        assert_eq!(grant.grant_id, 0);
+        let takeover = Request::ForceControlTransfer {
+            splint_id,
+            incarnation,
+        };
+        assert!(
+            authorize_request(&takeover, state, &peer, 0, false, false)
+                .await
+                .unwrap()
+                .policy_authorized()
+        );
+
+        let request = |scope| Request::RequestAccess {
+            splint_id,
+            incarnation,
+            scopes: vec![scope],
+        };
+        assert_eq!(
+            ask(state, &peer, request(AccessScope::Input))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+        assert!(
+            state
+                .grants
+                .lock()
+                .await
+                .status(splint_id, incarnation)
+                .is_empty()
+        );
+
+        let before = state.grants.lock().await.grant(
+            &peer,
+            splint_id,
+            incarnation,
+            vec![AccessScope::Observe],
+        );
+        assert_eq!(
+            ask(state, &peer, request(AccessScope::Input))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+        let Response::AccessGranted { grant, .. } =
+            ask(state, &peer, request(AccessScope::Observe))
+                .await
+                .unwrap()
+        else {
+            panic!("independent consent should remain available")
+        };
+        assert_eq!(grant, before.grant);
+        install_policy(&fixture, serde_json::json!([])).await;
+        let mut store = state.grants.lock().await;
+        assert_eq!(store.status(splint_id, incarnation), vec![before.grant]);
+        assert_eq!(
+            store.authorize(&peer, splint_id, incarnation, &[AccessScope::Input]),
+            None
+        );
+        drop(store);
+        reap_all(state).await;
+    }
+
+    #[tokio::test]
+    async fn system_mcp_follows_a_protected_replacement_but_rejects_an_old_inode_or_writable_file()
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let fixture = agent_fixture().await;
+        let bin = fixture.root.join("tree/usr/bin");
+        let installed = "/usr/bin/splinterm-mcp";
+        let file = bin.join("splinterm-mcp");
+        std::fs::copy(bin.join("agent"), &file).unwrap();
+        let peer = package_peer(&fixture, installed, 'a');
+        install_mcp_template(&fixture, policy::SystemMcp::System).await;
+        assert!(fixture.inspect(&peer).await.is_ok());
+        std::fs::rename(bin.join("agent"), &file).unwrap();
+        let stale = peer.persistent_executable().unwrap().clone();
+        let evidence = fixture.state.identity_context.evaluate(&stale);
+        let reconnected = PeerIdentity::for_test_executing(stale, evidence);
+        assert_eq!(
+            fixture.inspect(&reconnected).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        let new_peer = package_peer(&fixture, installed, 'b');
+        assert!(fixture.inspect(&new_peer).await.is_ok());
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let writable = package_peer(&fixture, installed, 'b');
+        assert_eq!(
+            fixture.inspect(&writable).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn system_mcp_tracks_only_the_active_nixos_system_package() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let mut fixture = agent_fixture().await;
+        let tree = fixture.root.join("tree");
+        let root = splinterm_policy::durable_identity::IdentityRoot::at(
+            tree.clone(),
+            vec![rustix::process::geteuid().as_raw()],
+        );
+        Arc::get_mut(&mut fixture.state).unwrap().identity_context =
+            Arc::new(agent_access::IdentityContext::at(
+                root,
+                Some((PathBuf::from("/home/user"), "user".into())),
+            ));
+        let current = tree.join("run/current-system/sw");
+        std::fs::create_dir_all(current.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(tree.join("home/user")).unwrap();
+        let mut paths = Vec::new();
+        for name in ["old", "new"] {
+            let object = format!("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-{name}");
+            let bin = tree.join(&object[1..]).join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            for dir in [
+                tree.join("nix"),
+                tree.join("nix/store"),
+                tree.join(&object[1..]),
+                bin.clone(),
+            ] {
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::copy(tree.join("usr/bin/agent"), bin.join("splinterm-mcp")).unwrap();
+            paths.push(format!("{object}/bin/splinterm-mcp"));
+            let link = if name == "old" {
+                current.clone()
+            } else {
+                tree.join("home/user/.nix-profile")
+            };
+            symlink(object, link).unwrap();
+        }
+        install_mcp_template(&fixture, policy::SystemMcp::NixOs).await;
+        let allowed = |i: usize| package_peer(&fixture, &paths[i], 'a');
+        assert!(fixture.inspect(&allowed(0)).await.is_ok());
+        assert_eq!(
+            fixture.inspect(&allowed(1)).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        std::fs::rename(tree.join("home/user/.nix-profile"), current).unwrap();
+        assert_eq!(
+            fixture.inspect(&allowed(0)).await.unwrap_err().code,
+            ErrorCode::Unauthorized
+        );
+        assert!(fixture.inspect(&allowed(1)).await.is_ok());
     }
 
     #[tokio::test]

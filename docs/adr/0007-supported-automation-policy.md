@@ -23,7 +23,7 @@ transport authentication into authorization.
 
 ### Canonical executable identity
 
-A persistent rule identifies one executable with both:
+An exact persistent rule identifies one executable using both of these fields.
 
 - an absolute, normalized path with no `.` or `..` components; and
 - the SHA-256 digest of the exact regular executable file opened for the peer.
@@ -140,8 +140,8 @@ Policy v1 uses these closed scopes:
 - `agent_status_report` (protocol 38 amendment).
 
 Clipboard scopes remain reserved internal consent scopes until a daemon
-clipboard operation exists. Forced controller takeover is trusted-UI-only in
-policy v1 and cannot be granted persistently. Policy administration is not a
+clipboard operation exists. Forced controller takeover requires the explicit
+authority in the matrix below. Policy administration is not a
 socket scope. New requests and new sensitive behavior default to unauthorized
 until this ADR's matrix is revised.
 
@@ -191,7 +191,7 @@ checked in addition to every listed scope.
 | `SubscribeControl` | `terminal_visible_read` for Splint |
 | `RequestControlTransfer` | `controller_transfer` plus at least one of `input` or `resize` |
 | `DecideControlTransfer` | own pending transfer as current controller; no additional scope |
-| `ForceControlTransfer` | trusted graphical UI confirmation only: the daemon's own dialog for the installed client, or (v47) the forcing remote Window's own consent responder, its relay outside every Splint; no persistent policy scope |
+| `ForceControlTransfer` | policy with both `controller_acquire` and `controller_transfer`, a grant covering takeover, or confirmed trusted UI action (a remote Window needs its own responder and a relay outside every Splint) |
 | `ReclaimControl` (v47) | installed trusted graphical client or remote Window only, without confirmation; no persistent policy scope or grant; audited as `reclaim_control` |
 | `ReleaseControl` | own controller; no additional scope |
 | `Input` | own controller and `input` |
@@ -293,13 +293,12 @@ consent window, kept in a daemon-owned store separate from `policy.json`. It
 also adds a daemon-lifetime "While this workspace is open" grant keyed by the
 canonical path and digest identity defined above.
 
-The policy file is unchanged. Rules still require path and digest. Package
+At the time of ADR 0014, rules still required path and digest. Package
 replacement still inherits no policy authority. Policy selectors keep their
 snapshot semantics, and policy reload neither reads nor changes remembered
-grants. The exclusion of "current file at this path" matching above applies to
-policy rules and stays in force for them.
+grants. The protocol 51 amendment below adds a separate opt-in for the system MCP package.
 
-Remembered grants are the one, narrowly scoped exception. They may name a
+Remembered grants introduced the first narrowly scoped exception. They may name a
 durable identity instead of a digest, so that they survive agent upgrades, and
 they accept exactly two kinds:
 
@@ -333,9 +332,8 @@ Remembered grants bound cooperating agents and make their access visible; they
 do not contain a hostile process running as the account. Documentation must
 state both.
 
-**Takeover.** "Forced controller takeover is trusted-UI-only in policy v1 and
-cannot be granted persistently" in the closed-scope section above now applies
-only to policy rules.
+**Takeover.** A policy needs both controller scopes to force a takeover.
+Consent grants and trusted UI actions follow their own checks.
 
 - Interactive Lair consent can already grant `control_takeover` for five
   minutes.
@@ -413,12 +411,31 @@ reclaim has no dialog:
 - Request IDs, stable resource IDs, incarnation, revisions, ownership, policy
   generation, and cursors prevent replay from silently targeting new state.
 
+### Amendment for protocol 51
+
+A host may explicitly authorize the system MCP package across upgrades and
+across all current and future workspaces. This addresses unattended use on
+machines where the operator trusts all clients of that adapter. The default
+remains deny-all. The [opt-in template](../mcp.md#all-workspaces-on-a-trusted-host)
+uses a separate `system_mcp` matcher and `all_workspaces` selector. The daemon
+selector is separate. Neither matcher nor selector can widen an exact rule.
+
+The pidfd-pinned executable must also match the protected `/usr/bin/splinterm-mcp`
+file or the root-owned store target of `/run/current-system/sw/bin/splinterm-mcp`
+on connection. User-controlled profiles, interpreters and relays supply no
+such proof. The management scope allowlist excludes permission administration
+and audit. Both controller scopes allow explicit takeover from a Window.
+The legacy per-Splint `RequestAccess` cannot turn a system rule into a
+separate grant. `RequestLairAccess` reports the policy source directly.
+The access inventory shows this rule between connections. Removing
+it and reloading ends its authority. Independent grants retain their lifetimes.
+
 ## Consequences
 
 - Headless access is possible only after an explicit least-privileged policy is
   installed; missing graphical consent otherwise denies access.
-- Package upgrades intentionally require policy digest review instead of
-  silently transferring authority to replacement code.
+- Exact rules require a digest review on upgrade. A system MCP rule explicitly
+  follows protected replacements.
 - Relay and adapter identities remain disposable clients with no bypass.
 - The first implementation must add scopes and authorization checks before
   exposing machine CLI contracts.

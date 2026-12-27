@@ -75,6 +75,14 @@ Review the whole script before approving it. The daemon checks each operation. I
 
 To keep the individual tools and existing host permissions, set `SPLINTERM_MCP_SURFACE=classic` in the adapter's environment before upgrading. Restart the host to refresh the catalog. A single adapter serves one catalog.
 
+## All workspaces on a trusted host
+
+Builds targeting 0.3.0 offer a per-host opt-in. **Any client running the packaged adapter as your user can read history, type commands, start and end processes and change layouts in every workspace without a prompt.** This includes temporary terminals and new workspaces. An agent can use `takeover: true` to take control from a Window. The rule excludes audit access and permission administration. Upgrade to a matching client and daemon before installing the rule.
+
+Print the proposed rule with `splinterm policy mcp-template` for `/usr/bin/splinterm-mcp` or `splinterm policy mcp-template --nixos` for `/run/current-system/sw/bin/splinterm-mcp`. Neither command writes files. Review the rule and merge it into your policy, preserving unrelated entries. Follow the [installation and revocation instructions](https://github.com/ministry-of-taste/splinterm/blob/main/docs/mcp.md#all-workspaces-on-a-trusted-host).
+
+Use `splinterm access list` to verify the rule. Restart the adapter after protected package upgrades. To opt out, remove the rule, validate the policy and reload it. Other grants remain active.
+
 ## Headless or unattended setup (`policy.json`)
 
 For unattended automation—or if you prefer pinned rules over interactive prompts—compute the adapter's canonical path and SHA-256 digest:
