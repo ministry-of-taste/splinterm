@@ -661,7 +661,7 @@ pub(in crate::app) enum PolicyCommand {
     /// Print an opt-in policy for the system MCP adapter to manage all present
     /// and future workspaces, including temporary terminals. Writes no files.
     McpTemplate {
-        /// Trust the NixOS system profile instead of /usr/bin.
+        /// Trust the `NixOS` system profile instead of `/usr/bin`.
         #[arg(long)]
         nixos: bool,
     },
