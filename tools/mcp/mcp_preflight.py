@@ -8,7 +8,7 @@ directories, a private socket, and no automation policy (deny-all), then:
 
 - initializes MCP `2025-11-25` exactly and confirms with
   `notifications/initialized`;
-- records the discovered catalog and validates the 11 required tools by name
+- records the classic catalog and validates the 11 required tools by name
   and wire schema without pinning the total count;
 - proves `splinterm.ping` succeeds and `splinterm.inspect_topology` fails
   closed with the structured `unauthorized` code;
@@ -935,7 +935,8 @@ class Preflight:
         assert self.root is not None
         host = McpHost(
             [self.identities["splinterm-mcp"].canonical_path],
-            isolated_environment(self.root),
+            # This demo's contract is v2, including its two-tool read allowlist.
+            isolated_environment(self.root) | {"SPLINTERM_MCP_SURFACE": "classic"},
             cwd=self.root.path / "home",
             event_sink=lambda event: self.evidence.event({**event, "session": session}),
         )

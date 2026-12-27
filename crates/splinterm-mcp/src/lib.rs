@@ -2,9 +2,8 @@
 
 //! Bounded stdio MCP adapter for Splinterm.
 //!
-//! Provides the reviewed 34-tool catalog and three bounded resource forms over
-//! policy-scoped daemon connections. Adversarial behavior and packaging remain
-//! regression-covered by the adapter and package test suites.
+//! Code Mode runs isolated JavaScript against the same daemon permissions
+//! as the classic catalog. Both expose three bounded resource forms.
 
 #[doc(hidden)]
 pub mod code;
@@ -123,7 +122,7 @@ pub async fn run_stdio() -> anyhow::Result<()> {
     let failure = transport::TransportFailure::new(cancellation.clone());
     let input = BoundedLineReader::with_failure(tokio::io::stdin(), failure.clone());
     let output = transport::FailClosedWriter::new(tokio::io::stdout(), failure.clone());
-    let server = SplintermServer::new();
+    let server = SplintermServer::from_environment()?;
     let resources = server.resource_registry();
     let controls = server.control_registry();
     let service = server

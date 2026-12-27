@@ -807,8 +807,8 @@ notify = ["/bin/sh", "-c", "splinterm agent-status set done >/dev/null 2>&1 || t
 
 Codex's documented `notify` hook has no prompt-submitted or approval event, so
 `working` and `needs_input` are left unreported there unless a wrapper reports
-them. Any other agent can call the same commands, or the MCP tool
-`splinterm.report_agent_status` described in [mcp.md](mcp.md).
+them. Any other agent can call the same commands, or use `sp.status` in MCP Code Mode or the classic
+`splinterm.report_agent_status` tool. See [MCP status reporting](mcp.md#reporting-agent-status).
 
 ## Audit v2
 

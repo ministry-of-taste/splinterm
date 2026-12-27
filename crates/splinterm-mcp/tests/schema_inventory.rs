@@ -392,13 +392,46 @@ fn schema_inventory_is_exactly_34_tools_and_three_resources() {
     assert_eq!(actual_error_codes, ERROR_CODES);
 
     assert_eq!(REVIEWED_SCHEMA_FNV64.len(), 73);
-    for (relative_path, expected_hash) in REVIEWED_SCHEMA_FNV64 {
+    assert_reviewed_schemas(&schema_root, "v2", REVIEWED_SCHEMA_FNV64);
+}
+
+#[test]
+fn code_mode_has_two_inputs_and_one_reviewed_result() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/schemas/mcp/v3");
+    assert_eq!(
+        file_stems(&root.join("tools"), ".schema.json"),
+        BTreeSet::from(["docs.input".to_owned(), "run.input".to_owned()])
+    );
+    assert_eq!(
+        file_stems(&root, ".schema.json"),
+        BTreeSet::from(["result".to_owned()])
+    );
+    let result: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.join("result.schema.json")).unwrap()).unwrap();
+    assert_eq!(
+        result["properties"]["error"]["properties"]["code"]["enum"],
+        serde_json::json!(ERROR_CODES)
+    );
+    assert_reviewed_schemas(
+        &root,
+        "v3",
+        &[
+            ("result.schema.json", 0x78eb_bc64_327b_1328),
+            ("tools/docs.input.schema.json", 0x453e_a52c_3af7_38b5),
+            ("tools/run.input.schema.json", 0x722c_8c55_24fd_3765),
+        ],
+    );
+}
+
+fn assert_reviewed_schemas(schema_root: &Path, version: &str, reviewed: &[(&str, u64)]) {
+    for (relative_path, expected_hash) in reviewed {
         let path = schema_root.join(relative_path);
         let schema: serde_json::Value = serde_json::from_slice(
             &fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
         )
         .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
-        let expected_id = format!("https://splinterm.oldjobobo.com/schemas/mcp/v2/{relative_path}");
+        let expected_id =
+            format!("https://splinterm.oldjobobo.com/schemas/mcp/{version}/{relative_path}");
         assert_eq!(
             schema["$schema"],
             "https://json-schema.org/draft/2020-12/schema",

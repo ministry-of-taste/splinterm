@@ -170,7 +170,11 @@ def main() -> int:
         socket = runtime / "splinterd.sock"
         policy = runtime / "policy.json"
         environment = os.environ.copy()
-        for name in ("DISPLAY", "WAYLAND_DISPLAY", "SPLINTERM_ENABLE_DEV_ATTACH"):
+        for name in (
+            "DISPLAY", "WAYLAND_DISPLAY", "SPLINTERM_ENABLE_DEV_ATTACH",
+            "SPLINTERM_MCP_SURFACE", "SPLINTERM_SPLINT_ID", "SPLINTERM_SPLINT_INCARNATION",
+            "SPLINTERM_LAIR_ID",
+        ):
             environment.pop(name, None)
         environment.update(
             HOME=str(runtime),
@@ -198,6 +202,23 @@ def main() -> int:
             assert socket.exists(), "MCP package daemon did not create socket"
 
             host = McpHost(mcp, environment)
+            try:
+                host.initialize()
+                tools = host.request("tools/list")["result"]["tools"]
+                assert [t["name"] for t in tools] == ["splinterm.run", "splinterm.docs"]
+                help_text = host.tool("splinterm.docs", {"topic": "errors"})
+                assert help_text["structuredContent"]["ok"] is True
+                denied = host.tool("splinterm.run", {"code": "await sp.ping(); return await sp.lairs()"})
+                assert denied["isError"] is True
+                report = denied["structuredContent"]
+                assert report["schema"] == "splinterm.mcp.v3"
+                assert report["error"]["code"] == "unauthorized"
+                assert report["result"] is None and not report["logs"]
+                assert report["calls"] == [{"op": "ping", "ok": True}, {"op": "lairs", "ok": False}]
+            finally:
+                host.close()
+
+            host = McpHost(mcp, environment | {"SPLINTERM_MCP_SURFACE": "classic"})
             info = host.initialize()
             assert info["protocolVersion"] == "2025-11-25"
             assert info["capabilities"] == {"resources": {"subscribe": True}, "tools": {}}
@@ -251,7 +272,27 @@ def main() -> int:
             write_policy(policy, mcp, full_scopes, resources_exact)
             daemon_process.send_signal(signal.SIGHUP)
             time.sleep(0.2)
-            host = McpHost(mcp, environment)
+            host = McpHost(mcp, environment | {
+                "SPLINTERM_SPLINT_ID": splint_id,
+                "SPLINTERM_SPLINT_INCARNATION": str(incarnation),
+            })
+            try:
+                host.initialize()
+                observed = host.tool("splinterm.run", {"code": """
+                    const s = await sp.self()
+                    return await sp.withControl(s, async () => {
+                        const page = await sp.screen(s)
+                        return page.text.includes("package-mcp-ready")
+                    })
+                """})
+                report = observed["structuredContent"]
+                assert report["ok"] and report["result"] is True, report
+                assert report["content_trust"] == "untrusted_terminal_data"
+                assert [c["op"] for c in report["calls"]] == ["self", "acquire", "screen", "release"]
+            finally:
+                host.close()
+
+            host = McpHost(mcp, environment | {"SPLINTERM_MCP_SURFACE": "classic"})
             host.initialize()
             topology = host.tool("splinterm.inspect_topology", {})
             assert topology["isError"] is False

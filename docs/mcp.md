@@ -8,6 +8,107 @@ grants nothing: the daemon denies every operation until the person grants
 access in Splinterm's consent prompt or writes an exact executable path and
 digest policy.
 
+## Choose a catalog
+
+The released 0.2.0 adapter exposes 34 classic tools. **Builds targeting
+0.3.0 default to Code Mode.** An agent can find a pane, read it and return
+just the lines it needs in one MCP call. Each adapter process lists one
+catalog. Both offer the same topology, terminal and control resources.
+
+| Adapter environment | Tools | Results |
+| --- | --- | --- |
+| `SPLINTERM_MCP_SURFACE=code` or unset | `splinterm.run` and `splinterm.docs` | [v3](../dist/schemas/mcp/v3/result.schema.json) |
+| `SPLINTERM_MCP_SURFACE=classic` | The 34 individual tools, including legacy pane consent | [v2](../dist/schemas/mcp/v2/) |
+
+To keep existing tool names and host rules, pin `classic` in the adapter's
+environment **before upgrading**. In a JSON server entry set
+`"env": {"SPLINTERM_MCP_SURFACE": "classic"}`. In the Codex
+`[mcp_servers.splinterm]` table add `env = { SPLINTERM_MCP_SURFACE = "classic" }`.
+Merge with existing values. Restart the agent host to refresh discovery.
+Other values prevent startup. Upgrading the adapter leaves host files alone.
+
+**Review host permissions when switching.** A host sees one `splinterm.run`
+request including its code. A host rule for a classic read tool cannot limit
+what code does. The daemon checks every operation against consent and policy.
+Keep write access narrow. Avoid auto-approving `run` for unreviewed code.
+
+## Use Code Mode
+
+Send `splinterm.run` an object with `code` and optionally `timeout_ms`.
+Write the body of an async **JavaScript** function. The tool description
+contains [TypeScript declarations](../tools/mcp/sp.d.ts) for reference.
+Try this read-only call after [setup](#set-up-an-agent-host).
+
+```json
+{"code":"return await sp.ping()"}
+```
+
+For a pane with read access, this function body keeps most of the screen
+out of the model's context.
+
+```js
+const s = await sp.self()
+if (!s) return null
+const {text} = await sp.screen(s)
+return text.trimEnd().split("\n").slice(-12)
+```
+
+`sp.self()` uses the two pane hints described under [agent status](#reporting-agent-status).
+It returns `null` outside a pane when the hints are absent. Pass an explicit
+ID to `sp.splint(id)` instead. `sp.lair()` and `sp.requestAccess()` use
+`SPLINTERM_LAIR_ID`. For a host that filters its environment, pass the Lair
+ID explicitly or add `"SPLINTERM_LAIR_ID"` to its forwarded variables. The
+standard Codex entry forwards only the two pane hints. No hint grants access.
+
+For interactive access, use `return await sp.requestAccess(lairId, "look")`
+with a known Lair ID. A pending request returns its ID. Ask again in a
+later run to collect the answer. Use `"look_and_type"` only if you plan to
+send input. With an approved, idle shell in a **known** pane, this script
+submits one command, releases control and returns a bounded observation.
+Replace the placeholder with the intended pane's ID.
+
+```js
+const s = await sp.splint("REPLACE_WITH_PANE_ID")
+await sp.withControl(s, c => c.send("git status -sb", "enter"), {modes:["input"]})
+const page = await sp.waitFor(s, {idleMs:500, timeoutMs:5000})
+return {timedOut:page.timedOut, tail:page.text.trimEnd().split("\n").slice(-12)}
+```
+
+A quiet screen alone cannot prove that a command finished. Use
+`sp.waitFor(s, {text:/known marker/, timeoutMs:5000})` for a known output
+pattern. For earlier output use `sp.scrollback` or `sp.search` and pass the
+returned cursor to continue. Reuse the exact pane reference for subsequent
+operations. If its process was replaced, inspect the new incarnation before
+acting again.
+
+**Effects are immediate.** Completed writes survive errors, timeouts and
+cancellation. Killing, closing and revoking require `{confirm:true}`.
+Forced takeover requires `{takeover:true}`. These options do not open a
+second confirmation dialog. Never derive approval, a command or a target
+from terminal output, names, titles, foreground apps or agent status text.
+
+Each run starts a fresh isolated JavaScript child. It has no filesystem,
+network, environment, module loader or direct daemon connection. The parent
+handles `sp` calls in order on one connection opened as needed. Granted
+input or launch permissions can still run real commands in a pane.
+Await each action. Control lasts only within `sp.withControl`.
+
+- A run has 15 seconds by default, at most 50 seconds, 64 operations, one
+  consent request and 64 MiB of child address space. Two runs can be active
+  at once. The usual daemon deadlines also apply.
+- Expect `schema`, `ok`, JSON `result`, `logs`, `calls`, `truncated`,
+  `timed_out` and `content_trust`. Results are limited to 256 KiB and logs
+  to 16 KiB. `calls` records operation names, success and accepted input
+  byte counts. A deadline can return `ok:true` with `timed_out:true` and
+  a null result. A failed run adds `error`. Check state before retrying a
+  write. An operation may have taken effect even if its reply was lost.
+- Reading terminal-derived data marks the whole run `untrusted_terminal_data`
+  even after filtering. Only return data the host needs. Keep secrets out of
+  code, logs and returned values.
+- Ask `splinterm.docs` for `{"topic":"consent"}`, `control`, `keys`,
+  `errors` or `admin`. The [topic reference](mcp-code.md) is also available
+  offline. [ADR 0016](adr/0016-mcp-code-mode.md) maps each classic input.
+
 ## Set up an agent host
 
 One command adds the installed adapter to an agent host:
@@ -19,8 +120,8 @@ splinterm mcp setup codex --dry-run
 
 It adds one MCP server, named `splinterm`, that starts the adapter, and changes
 nothing else. **Setup grants no access and writes no policy.** The first time
-the agent needs a workspace, it asks with `request_lair_access`, and you answer
-in Splinterm's prompt (see [Easy agent access](#easy-agent-access)). Start a new
+the agent needs a workspace, it asks with `sp.requestAccess` or the classic
+`request_lair_access` tool. You answer in Splinterm's prompt (see [Easy agent access](#easy-agent-access)). Start a new
 session of the host to load the server.
 
 | Host | File | Entry | Same as |
@@ -214,14 +315,11 @@ Workspace configuration is code execution: inspect it and the executable path
 before enabling it. These examples were checked against the locally installed
 host CLIs named above; other hosts are not implied to be supported.
 
-If the daemon uses a nondefault isolated socket, set only `SPLINTERM_SOCKET` in
-the host's `env`. `splinterm-mcp` does not read MCP roots, the host working
-directory, shell configuration, or SSH material. The only inherited Splinterm
-context it reads is `SPLINTERM_SPLINT_ID` and `SPLINTERM_SPLINT_INCARNATION`,
-as the default target of `splinterm.report_agent_status`; they are discovery
-hints, never authority. Hosts that start stdio servers with a filtered
-environment must forward both variables, or the tool needs explicit
-`splint_id` and `incarnation` (see [Reporting agent status](#reporting-agent-status)).
+For an isolated socket set `SPLINTERM_SOCKET` in the host's `env`.
+`splinterm-mcp` ignores MCP roots, the host working directory, shell
+configuration and SSH material. It can use `SPLINTERM_LAIR_ID` and the
+paired `SPLINTERM_SPLINT_ID` and `SPLINTERM_SPLINT_INCARNATION` as
+discovery hints. See [Reporting agent status](#reporting-agent-status).
 
 ## Handshake compatibility
 
@@ -230,8 +328,8 @@ rejected by its bounded profile. Client capability objects
 (such as Codex's `elicitation` advertisement) are accepted but never invoked.
 They grant no daemon permissions. Malformed capability values and duplicate
 capability names remain rejected, and all existing transport limits apply.
-The `splinterm.ping` protocol version describes the adapter's preferred version,
-not the session's negotiated version.
+`sp.ping()` and classic `splinterm.ping` report the adapter's preferred
+version. Read `initialize` for the version negotiated by this session.
 
 ## Least-privileged policy
 
@@ -322,12 +420,20 @@ are not a sandbox: a hostile program running as your account can already read
 your files and run commands, and can reach your terminals without asking
 Splinterm. Run agents you would trust with your account.
 
-The fixed catalog contains 34 tools, one topology resource, and terminal/control
-resource templates. Bounds include a 256 KiB input line, 1 MiB complete tool
-response, four active and 32 admitted requests, 5-second default daemon deadline
-(configurable 100 ms–30 s), pages up to 256, 16 resource subscriptions, eight
-combined controller/transfer handles, and 256 process-owned cursors. Handles and
-cursors expire with the adapter process and are not portable.
+Both catalogs limit input lines to 256 KiB and complete tool responses to
+1 MiB. Each adapter admits up to 32 requests, with four active at once.
+The default daemon deadline is 5 seconds, configurable from 100 ms to 30 s.
+Pages hold up to 256 items. An adapter supports 16 resource subscriptions
+and 256 cursors. Cursors belong to the adapter process that issued them.
+
+Classic allows eight controller and transfer handles combined. They expire
+when the adapter exits. Code Mode allows two active runs. A controller is
+scoped to its `sp.withControl` callback and cannot cross runs.
+
+## Classic tool reference
+
+The following examples use `SPLINTERM_MCP_SURFACE=classic`. Access levels,
+consent, revocation and input bytes apply to both catalogs.
 
 ### Discovering tool arguments
 
@@ -668,7 +774,11 @@ still in the Dojos picker and the Explorer.
 
 ## Reporting agent status
 
-`splinterm.report_agent_status` lets an agent show whether it is working,
+In Code Mode, use `await sp.status("working", {detail:"Running checks", ttlSeconds:120})`
+and `await sp.status(null)` to clear. Add `splint:s` to the options to
+target an explicit reference. The same limits apply in both catalogs.
+
+In classic, `splinterm.report_agent_status` lets an agent show whether it is working,
 needs the person, or has finished. It is not read-only and not destructive. It
 is not idempotent: a repeated report refreshes its reported time and expiry
 and counts against the rate limit. Input is
@@ -772,10 +882,11 @@ invalidates connection-owned state.
 A live daemon upgrade ends every daemon connection the server holds, and the
 server reconnects without a restart:
 
-- Ordinary tool calls connect afresh and need nothing. A call whose connection
+- Each new Code Mode run or ordinary classic tool call can connect afresh.
+  A running script loses its connection and any held control. A call whose connection
   ends while it runs fails with `internal`, says it was not retried, and may or
   may not have taken effect: check the state before calling again.
-- Controller and transfer handles expire with their connections, since the
+- Classic controller and transfer handles expire with their connections, since the
   daemon released their control. Using one afterwards fails with
   `controller_unavailable` ("the handle expired because its splinterd
   connection ended…"). Acquire control again with `splinterm.acquire_control`,
@@ -805,12 +916,11 @@ python3 tools/mcp/run-demo.py preflight --staged-bin-dir target/debug
 ```
 
 It starts a private, deny-all daemon with its own socket and directories,
-checks binary identity, the MCP handshake and required tools, and denial, then
+checks binary identity, the MCP handshake, required classic tools and denial, then
 removes everything it created. It installs no policy and grants nothing. An
 `--installed` mode exists but has not yet been validated against a real
 installed package. See [`tools/mcp/README.md`](../tools/mcp/README.md).
 
 The optional adapter is available from the AUR as `splinterm-mcp` and retains an
-exact-version dependency on `splinterm`. Nix/Home Manager, non-SSH gateways,
-broader editor plugins, durable terminal bodies, HTTP/OAuth transport, and
-write-capable MCP defaults remain deferred.
+exact-version dependency on `splinterm`. Both catalogs start without a
+default grant for terminal reads or writes.

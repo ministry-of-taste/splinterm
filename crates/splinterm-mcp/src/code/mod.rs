@@ -4,6 +4,7 @@
 pub(crate) mod api;
 mod frame;
 mod sandbox;
+pub(crate) mod surface;
 mod wait;
 mod worker;
 
