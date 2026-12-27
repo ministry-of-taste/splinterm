@@ -431,6 +431,9 @@ fn policy_resources_text(resources: &[AccessPolicyResource]) -> String {
         .iter()
         .map(|resource| match resource {
             AccessPolicyResource::Daemon => "the daemon".to_owned(),
+            AccessPolicyResource::AllWorkspaces {} => {
+                "all current and future workspaces, including temporary ones".to_owned()
+            }
             AccessPolicyResource::Lair { lair_id } => format!("Lair {}", short_id(lair_id)),
             AccessPolicyResource::Dojo { dojo_id } => format!("Dojo {}", short_id(dojo_id)),
             AccessPolicyResource::Splint { splint_id } => {
@@ -532,7 +535,7 @@ fn hint(entry: &AccessEntry) -> String {
             "Waiting for your answer in its prompt; Revoke all access also ends it".to_owned()
         }
         (AccessEntryKind::PersistentPolicy, _) => {
-            "Read-only here: remove it from policy.json to revoke".to_owned()
+            "To revoke, remove it from policy.json and reload the policy".to_owned()
         }
         (AccessEntryKind::Remembered, AccessEntryState::RemovalPending) => {
             "Revoked, but returns after a restart until the store is written".to_owned()
@@ -1180,7 +1183,7 @@ impl RevokeAccessUi {
                 if !entry.policy_rules.is_empty() {
                     let _ = write!(
                         body,
-                        "\nAccess continues under policy rule {}; edit policy.json to remove it.",
+                        "\nAccess continues under policy rule {}. Remove it from policy.json and reload the policy.",
                         rule_list(&entry.policy_rules)
                     );
                 }
@@ -1369,7 +1372,8 @@ impl AccessMarks {
                     }
                     for resource in &entry.policy_resources {
                         match resource {
-                            AccessPolicyResource::Daemon => {
+                            AccessPolicyResource::Daemon
+                            | AccessPolicyResource::AllWorkspaces {} => {
                                 marks.every_lair = marks.every_lair.max(reach);
                             }
                             AccessPolicyResource::Lair { lair_id } => {
@@ -1642,7 +1646,7 @@ pub(crate) mod tests {
         assert_eq!(ui.activate(), None);
         assert_eq!(
             ui.footer(),
-            "Read-only here: remove it from policy.json to revoke"
+            "To revoke, remove it from policy.json and reload the policy"
         );
         assert!(ui.select_index(3));
         assert_eq!(ui.activate(), None);

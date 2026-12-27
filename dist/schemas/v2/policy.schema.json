@@ -50,7 +50,7 @@
       ]
     },
     "selector": {
-      "description": "A policy-generation selector. Lair and Dojo selectors snapshot only resources present when the generation is published; policy v2 has no future-descendant selector.",
+      "description": "Lair and Dojo selectors snapshot current descendants. Only an explicit system_mcp rule may use all_workspaces.",
       "oneOf": [
         {
           "type": "object",
@@ -61,6 +61,18 @@
           "properties": {
             "kind": {
               "const": "daemon"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "all_workspaces"
             }
           }
         },
@@ -181,23 +193,42 @@
           "pattern": "^[a-z][a-z0-9-]{0,63}$"
         },
         "executable": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": [
-            "path",
-            "sha256"
-          ],
-          "properties": {
-            "path": {
-              "type": "string",
-              "pattern": "^/(?!.*(?:^|/)\\.\\.?/)(?!.*//$).+$",
-              "maxLength": 4096
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "path",
+                "sha256"
+              ],
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^/(?!.*(?:^|/)\\.\\.?/)(?!.*//$).+$",
+                  "maxLength": 4096
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              }
             },
-            "sha256": {
-              "type": "string",
-              "pattern": "^[0-9a-f]{64}$"
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "system_mcp"
+              ],
+              "properties": {
+                "system_mcp": {
+                  "enum": [
+                    "/usr/bin/splinterm-mcp",
+                    "/run/current-system/sw/bin/splinterm-mcp"
+                  ]
+                }
+              }
             }
-          }
+          ]
         },
         "expires_at_unix_seconds": {
           "type": "integer",
@@ -223,6 +254,64 @@
         },
         "limits": {
           "$ref": "#/$defs/limits"
+        }
+      },
+      "if": {
+        "properties": {
+          "executable": {
+            "required": [
+              "system_mcp"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "resources": {
+            "contains": {
+              "properties": {
+                "kind": {
+                  "const": "all_workspaces"
+                }
+              }
+            },
+            "items": {
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "all_workspaces",
+                    "daemon"
+                  ]
+                }
+              }
+            }
+          },
+          "scopes": {
+            "items": {
+              "not": {
+                "enum": [
+                  "authorization_inspect",
+                  "authorization_revoke",
+                  "audit_inspect"
+                ]
+              }
+            }
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "resources": {
+            "not": {
+              "contains": {
+                "properties": {
+                  "kind": {
+                    "const": "all_workspaces"
+                  }
+                }
+              }
+            }
+          }
         }
       }
     }

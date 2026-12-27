@@ -253,6 +253,9 @@ fn policy_resources_text(resources: &[AccessPolicyResource]) -> String {
         .iter()
         .map(|resource| match resource {
             AccessPolicyResource::Daemon => "the daemon".to_owned(),
+            AccessPolicyResource::AllWorkspaces {} => {
+                "all current and future workspaces, including temporary ones".to_owned()
+            }
             AccessPolicyResource::Lair { lair_id } => format!("Lair {lair_id}"),
             AccessPolicyResource::Dojo { dojo_id } => format!("Dojo {dojo_id}"),
             AccessPolicyResource::Splint { splint_id } => format!("Splint {splint_id}"),
@@ -352,14 +355,14 @@ pub(in crate::app) fn render_inventory(
         if !entry.policy_rules.is_empty() {
             let _ = writeln!(
                 output,
-                "  Access continues under policy rule {} after a revoke; edit the policy file to remove it.",
+                "  Access continues under policy rule {} after a revoke. Remove the rule and reload the policy.",
                 entry.policy_rules.join(", ")
             );
         }
         output.push('\n');
     }
     output.push_str(
-        "Revoke one with `splinterm access revoke ID`, or everything with `splinterm access revoke --all`.\n",
+        "Revoke a grant with `splinterm access revoke ID`. Use `splinterm access revoke --all` to end all consent grants and pending requests. Policy rules stay active.\n",
     );
     output
 }

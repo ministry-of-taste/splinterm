@@ -374,6 +374,17 @@ impl PeerIdentity {
         self.persistent_executable.as_ref()
     }
 
+    /// A digest remains usable without durable evidence. A system MCP rule
+    /// also needs this connection's protected installation proof.
+    pub fn policy_peer(&self) -> Option<splinterm_policy::policy::PolicyPeer<'_>> {
+        Some(splinterm_policy::policy::PolicyPeer {
+            executable: self.persistent_executable()?,
+            system_mcp: self
+                .durable_evidence()
+                .and_then(DurableEvidence::system_mcp),
+        })
+    }
+
     /// Records the durable-identity evidence its pinned verification read,
     /// marking whether the peer executes the installed relay. The relay is
     /// recognized by either executable snapshot this connection took (the

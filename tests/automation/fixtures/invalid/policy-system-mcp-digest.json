@@ -1,0 +1,28 @@
+{
+  "$schema_file": "policy.schema.json",
+  "document": {
+    "schema": "splinterm.policy.v2",
+    "rules": [
+      {
+        "id": "system-mcp-workspaces",
+        "executable": {
+          "path": "/usr/bin/splinterm-mcp",
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "scopes": [
+          "terminal_visible_read",
+          "input",
+          "controller_acquire"
+        ],
+        "resources": [
+          {
+            "kind": "all_workspaces"
+          }
+        ],
+        "limits": {
+          "max_returned_rows": 80
+        }
+      }
+    ]
+  }
+}

@@ -373,7 +373,37 @@ pub fn nix_profile_target(
         return Err(IdentityRefusal::InvalidPath);
     }
     let root_directory = root.open()?;
-    let (physical, status) = walk(&root_directory, bytes)?;
+    let (physical, status) = walk(&root_directory, bytes, None)?;
+    store_target(root, &root_directory, &physical, &status)
+}
+
+/// Verify the active system MCP entry without trusting a user-controlled
+/// link on the way to the store. Remembered user profiles only need a
+/// protected final target and keep their separate resolution rules.
+///
+/// # Errors
+/// The first unsafe path component, invalid target or executing-file mismatch.
+pub fn check_nixos_mcp(root: &IdentityRoot, executing: FileId) -> Result<(), IdentityRefusal> {
+    let directory = root.open()?;
+    require_protected(root, &directory, &stat(&directory)?)?;
+    let (physical, status) = walk(
+        &directory,
+        splinterm_protocol::NIXOS_MCP_PATH.as_bytes(),
+        Some(root),
+    )?;
+    let (_, target) = store_target(root, &directory, &physical, &status)?;
+    if target != executing {
+        return Err(IdentityRefusal::DifferentFile);
+    }
+    Ok(())
+}
+
+fn store_target(
+    root: &IdentityRoot,
+    root_directory: &OwnedFd,
+    physical: &PhysicalPath,
+    status: &Stat,
+) -> Result<(PathBuf, FileId), IdentityRefusal> {
     if FileType::from_raw_mode(status.st_mode) != FileType::RegularFile
         || status.st_mode & 0o111 == 0
     {
@@ -387,17 +417,9 @@ pub fn nix_profile_target(
         return Err(IdentityRefusal::MalformedStoreName);
     }
     // `/` and `/nix`: root-owned and unwritable.
-    require_unwritable_owner(root, &stat(&root_directory)?)?;
+    require_unwritable_owner(root, &stat(root_directory)?)?;
     require_unwritable_owner(root, &stat(&physical[0].1)?)?;
-    // `/nix/store`: root-owned; the usual sticky group-writable store
-    // directory is accepted, a world-writable one is not.
-    let store = stat(&physical[1].1)?;
-    if !root.trusts(store.st_uid) {
-        return Err(IdentityRefusal::UntrustedOwner);
-    }
-    if store.st_mode & 0o002 != 0 || (store.st_mode & 0o020 != 0 && store.st_mode & 0o1000 == 0) {
-        return Err(IdentityRefusal::Writable);
-    }
+    require_store_directory(root, &stat(&physical[1].1)?)?;
     // The store object and everything beneath it on the physical path.
     for (_, descriptor) in &physical[2..] {
         require_unwritable_owner(root, &stat(descriptor)?)?;
@@ -406,7 +428,19 @@ pub fn nix_profile_target(
     for name in names {
         resolved.push(name);
     }
-    Ok((resolved, file_id(&status)))
+    Ok((resolved, file_id(status)))
+}
+
+fn require_store_directory(root: &IdentityRoot, store: &Stat) -> Result<(), IdentityRefusal> {
+    // `/nix/store`: root-owned; the usual sticky group-writable store
+    // directory is accepted, a world-writable one is not.
+    if !root.trusts(store.st_uid) {
+        return Err(IdentityRefusal::UntrustedOwner);
+    }
+    if store.st_mode & 0o002 != 0 || (store.st_mode & 0o020 != 0 && store.st_mode & 0o1000 == 0) {
+        return Err(IdentityRefusal::Writable);
+    }
+    Ok(())
 }
 
 /// One walk step's physical path so far: each component below the root with
@@ -416,7 +450,11 @@ type PhysicalPath = Vec<(OsString, OwnedFd)>;
 /// Walks `path` from `root_directory`, one component at a time, following
 /// links as ADR 0014 specifies, and returns the physical path of the file it
 /// ends at with that file's status.
-fn walk(root_directory: &OwnedFd, path: &[u8]) -> Result<(PhysicalPath, Stat), IdentityRefusal> {
+fn walk(
+    root_directory: &OwnedFd,
+    path: &[u8],
+    system_root: Option<&IdentityRoot>,
+) -> Result<(PhysicalPath, Stat), IdentityRefusal> {
     let mut physical: PhysicalPath = Vec::new();
     let mut pending = split_components(path);
     let mut links = 0_usize;
@@ -438,12 +476,16 @@ fn walk(root_directory: &OwnedFd, path: &[u8]) -> Result<(PhysicalPath, Stat), I
         let status = stat(&descriptor)?;
         match FileType::from_raw_mode(status.st_mode) {
             FileType::Symlink => {
+                if system_root.is_some_and(|root| !root.trusts(status.st_uid)) {
+                    return Err(IdentityRefusal::UntrustedOwner);
+                }
                 links += 1;
                 if links > MAX_LINKS {
                     return Err(IdentityRefusal::TooManyLinks);
                 }
-                let target = rustix::fs::readlinkat(parent, name.as_os_str(), Vec::new())
-                    .map_err(open_refusal)?;
+                // Read the same link we just opened and inspected.
+                let target =
+                    rustix::fs::readlinkat(&descriptor, "", Vec::new()).map_err(open_refusal)?;
                 let target = target.as_bytes();
                 check_link_text(target)?;
                 if target.first() == Some(&b'/') {
@@ -457,6 +499,19 @@ fn walk(root_directory: &OwnedFd, path: &[u8]) -> Result<(PhysicalPath, Stat), I
                 }
             }
             kind => {
+                // An absolute link or ".." can discard earlier components.
+                // Check them before proceeding, including the store itself.
+                if let Some(root) = system_root {
+                    if kind == FileType::Directory
+                        && physical.len() == 1
+                        && physical[0].0 == "nix"
+                        && name == "store"
+                    {
+                        require_store_directory(root, &status)?;
+                    } else {
+                        require_protected(root, &descriptor, &status)?;
+                    }
+                }
                 physical.push((name, descriptor));
                 if joined_length(physical.iter().map(|(name, _)| name)) > MAX_PATH_BYTES {
                     return Err(IdentityRefusal::PathTooLong);
@@ -1091,6 +1146,28 @@ mod tests {
             "/nix/var/nix/profiles/per-user/u/profile",
         );
         executing
+    }
+
+    #[test]
+    fn system_mcp_checks_components_discarded_by_the_next_absolute_link() {
+        let tree = Tree::new();
+        let object = format!("/nix/store/{HASH}-adapter");
+        let target = tree.executable(&format!("{object}/bin/splinterm-mcp"));
+        tree.link("/run/current-system", "/profiles/current");
+        tree.link("/profiles/current/sw", &object);
+        tree.chmod("/nix/store", 0o1775);
+        let root = tree.identity_root();
+        assert_eq!(check_nixos_mcp(&root, target), Ok(()));
+        tree.chmod("/profiles", 0o775);
+        assert_eq!(
+            check_nixos_mcp(&root, target),
+            Err(IdentityRefusal::Writable)
+        );
+        // An ordinary profile still identifies the protected final file.
+        assert!(
+            resolve_nix_profile_entry(&root, Path::new(splinterm_protocol::NIXOS_MCP_PATH), target)
+                .is_ok()
+        );
     }
 
     #[test]

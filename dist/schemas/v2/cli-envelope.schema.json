@@ -3197,6 +3197,18 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "kind"
+          ],
+          "properties": {
+            "kind": {
+              "const": "all_workspaces"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "kind",
             "lair_id"
           ],
@@ -3528,11 +3540,86 @@
               },
               "policy_resources": {
                 "minItems": 1
-              },
-              "agent": {
-                "properties": {
-                  "identity": {
-                    "const": "policy_digest"
+              }
+            },
+            "if": {
+              "properties": {
+                "policy_resources": {
+                  "contains": {
+                    "properties": {
+                      "kind": {
+                        "const": "all_workspaces"
+                      }
+                    }
+                  }
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "agent": {
+                  "oneOf": [
+                    {
+                      "properties": {
+                        "identity": {
+                          "const": "protected_install"
+                        },
+                        "executable_path": {
+                          "const": "/usr/bin/splinterm-mcp"
+                        }
+                      }
+                    },
+                    {
+                      "properties": {
+                        "identity": {
+                          "const": "nix_profile"
+                        },
+                        "executable_path": {
+                          "const": "/run/current-system/sw/bin/splinterm-mcp"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "policy_resources": {
+                  "contains": {
+                    "properties": {
+                      "kind": {
+                        "const": "all_workspaces"
+                      }
+                    }
+                  },
+                  "items": {
+                    "properties": {
+                      "kind": {
+                        "enum": [
+                          "all_workspaces",
+                          "daemon"
+                        ]
+                      }
+                    }
+                  }
+                },
+                "policy_scopes": {
+                  "items": {
+                    "not": {
+                      "enum": [
+                        "authorization_inspect",
+                        "authorization_revoke",
+                        "audit_inspect"
+                      ]
+                    }
+                  }
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "agent": {
+                  "properties": {
+                    "identity": {
+                      "const": "policy_digest"
+                    }
                   }
                 }
               }

@@ -260,18 +260,22 @@ a matching resource selector. Terminal/control subscriptions preflight with
 `InspectSplint` and require `topology_metadata_read` for that Splint. The daemon
 request matrix in ADR 0007 remains authoritative for each individual request.
 
-A v2 rule has:
+Each v2 rule has a unique bounded ID, an executable matcher, explicit
+resource selectors, one or more operation scopes from ADR 0007 and
+operation limits. It may also have a Unix expiry time. The default matcher
+requires both the absolute canonical executable path and its SHA-256 digest.
 
-- a unique bounded rule ID;
-- an absolute canonical executable path and the SHA-256 digest of the exact
-  executable file;
-- one or more closed operation scopes from ADR 0007;
-- explicit resource selectors;
-- operation limits; and
-- an optional Unix expiry time.
+The optional [system MCP rule](mcp.md#all-workspaces-on-a-trusted-host) pairs
+`{"system_mcp":"/usr/bin/splinterm-mcp"}` (or the NixOS system profile)
+with `{"kind":"all_workspaces"}` and optionally `{"kind":"daemon"}`.
+The first selector covers all present and future Lairs, Dojos and Splints,
+including transient ones, without expanding a snapshot. The second enables
+daemon operations such as creating a Lair. Only terminal management scopes
+are available to this identity. It requires protected installation evidence
+on each connection. It cannot be combined with individual selectors.
 
-There are no wildcard scopes, basename identities, path-only identities, or
-implicit future resources. A `splint` selector identifies an exact Splint and
+Exact digest rules keep their snapshot behavior and cannot use
+`all_workspaces`. A `splint` selector identifies an exact Splint and
 either an exact incarnation or the conspicuous value `current`. When a policy
 generation is published, a `lair` selector snapshots that Lair plus its existing
 Dojos and Splints; a `dojo` selector snapshots that Dojo plus its existing
@@ -317,7 +321,7 @@ shows on the display of the computer the agent runs on, in a Splinterm Window
 connected to that computer over SSH, or in `splinterm approvals` in your own
 terminal on that computer.
 Unattended and administrative access keeps using the
-[policy file](#persistent-policy-v2), which does not change.
+[policy file](#persistent-policy-v2).
 
 What it protects: it keeps cooperating agents inside what you agreed to and
 shows you which agent can reach what. It is not a sandbox. A program running as
@@ -530,8 +534,9 @@ exact build, a protected install, or a Nix profile entry), the workspace, the
 level or Custom scopes, when it was created, when an "Always" grant was last
 used, when a shorter one expires, and what it is doing now: the agent
 connections it authorizes and the control it holds. Pending requests are
-listed too, and so are policy rules that match a connected agent, marked as
-coming from the policy file and read-only here.
+listed too. System MCP policy rules remain visible between connections.
+Digest rules appear while a matching agent is connected. Both kinds of rule
+are read-only here.
 
 **Agent access** in the command palette shows the same list in a Window,
 grouped by kind under the headers `always`, `while open`, `once`, `waiting`

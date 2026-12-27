@@ -77,6 +77,20 @@ pub(in crate::app) fn run_relay_command(stdio: bool, graphical_stdio: bool) -> R
 
 pub(in crate::app) fn run_policy_command(command: PolicyCommand) -> Result<()> {
     match command {
+        PolicyCommand::McpTemplate { nixos } => {
+            use splinterm_policy::policy::{PolicyDocument, SystemMcp};
+            let installation = if nixos {
+                SystemMcp::NixOs
+            } else {
+                SystemMcp::System
+            };
+            serde_json::to_writer_pretty(
+                io::stdout().lock(),
+                &PolicyDocument::mcp_template(installation),
+            )
+            .context("failed to write MCP policy template")?;
+            println!();
+        }
         PolicyCommand::Validate { path } => {
             let (rule_count, _) = splinterm_policy::inspect_policy_file(&path)
                 .with_context(|| format!("policy validation failed for {}", path.display()))?;

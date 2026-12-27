@@ -134,13 +134,12 @@ is intended to receive that authority.
 Authorizing the general `splinterm` CLI delegates the selected rule to every
 same-account process able to invoke that exact binary; running inside a Splint
 does not narrow or grant that authority. This can support a supervised CLI-based
-coding agent, but the optional `splinterm-mcp` split package uses its own exact
-executable identity for a narrower production boundary; see [mcp.md](mcp.md).
+coding agent. The optional `splinterm-mcp` split package uses its own identity.
 Lair and Dojo rules snapshot only resources present when the policy generation
-is published. To
-authorize a newly created child, review the concrete resource, update policy,
-reload the service, and reconnect; broad future-descendant authority is not part
-of policy v2.
+is published. To authorize a new child, review the resource, reload policy
+and reconnect. On a trusted machine, an explicit [system adapter
+rule](mcp.md#all-workspaces-on-a-trusted-host) can instead grant every
+client of that package continuing access to all workspaces.
 
 Validate and inspect the file offline through the daemon's exact secure loader:
 

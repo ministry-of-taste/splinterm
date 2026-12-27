@@ -3,8 +3,8 @@
 //!
 //! The inventory lists every grant definition of every duration ("just this
 //! once" for a Lair or one Splint, "while this workspace is open", and
-//! remembered), every pending workspace request, and every policy-file rule
-//! that matches a connected agent, with each entry's active use: the
+//! remembered), every pending workspace request, system MCP rules and
+//! digest rules matching a connected agent. Each entry reports the
 //! automation connections it authorizes now and the controllers it
 //! authorized. Remembered entries are named by their durable entry ID and
 //! every other grant by its runtime grant ID, so the two never mix.
@@ -31,7 +31,10 @@ use std::{
 };
 
 use splinterm_core::{LairId, Topology};
-use splinterm_policy::{durable_identity::DurableIdentity, policy::ResourceSelector};
+use splinterm_policy::{
+    durable_identity::DurableIdentity,
+    policy::{ExecutableMatcher, ResourceSelector, SystemMcp},
+};
 use splinterm_protocol::{
     AccessEntry, AccessEntryKey, AccessEntryKind, AccessEntryState, AccessIdentity,
     AccessIdentityKind, AccessLevel, AccessPolicyResource, AccessRevocation,
@@ -133,7 +136,7 @@ fn workspace(topology: &Topology, lair_id: LairId) -> AccessWorkspace {
 /// The Lair each policy selector resolves into now, from live topology.
 fn selector_lair(topology: &Topology, selector: &ResourceSelector) -> Option<LairId> {
     match selector {
-        ResourceSelector::Daemon => None,
+        ResourceSelector::Daemon {} | ResourceSelector::AllWorkspaces {} => None,
         ResourceSelector::Lair { lair_id } => Some(*lair_id),
         ResourceSelector::Dojo { dojo_id } => topology
             .lairs()
@@ -147,18 +150,25 @@ fn selector_lair(topology: &Topology, selector: &ResourceSelector) -> Option<Lai
 
 struct PolicyView<'a> {
     rule: &'a splinterm_policy::policy::PolicyRule,
-    /// Lairs the rule's selectors reach now.
+    /// Display only. The system profile can resolve to a different store
+    /// path after a switch. Authority always uses connection evidence.
+    canonical_path: Option<&'a Path>,
+    /// Individual Lairs the rule's selectors reach now.
     lairs: BTreeSet<LairId>,
 }
 
 impl PolicyView<'_> {
     fn matches_executable(&self, path: &Path, sha256: &str) -> bool {
-        self.rule.executable.path == path && self.rule.executable.sha256 == sha256
+        self.canonical_path == Some(path)
+            && match &self.rule.executable {
+                ExecutableMatcher::Exact { sha256: digest, .. } => digest == sha256,
+                ExecutableMatcher::SystemMcp { .. } => true,
+            }
     }
 
     fn matches_peer(&self, peer: &consent::PeerIdentity) -> bool {
-        peer.persistent_executable()
-            .is_some_and(|executable| self.matches_executable(&executable.path, &executable.sha256))
+        peer.policy_peer()
+            .is_some_and(|subject| self.rule.executable.matches(subject))
     }
 }
 
@@ -176,10 +186,16 @@ fn continuing_rules(
 ) -> Vec<String> {
     policies
         .iter()
-        .filter(|policy| policy.lairs.contains(&lair_id))
+        .filter(|policy| {
+            policy.lairs.contains(&lair_id)
+                || policy
+                    .rule
+                    .resources
+                    .contains(&ResourceSelector::AllWorkspaces {})
+        })
         .filter(|policy| {
             exact.is_some_and(|(path, sha256)| policy.matches_executable(path, sha256))
-                || path.is_some_and(|path| policy.rule.executable.path == path)
+                || path.is_some_and(|path| policy.canonical_path == Some(path))
                 || peers.iter().any(|peer| policy.matches_peer(peer))
         })
         .map(|policy| policy.rule.id.clone())
@@ -216,16 +232,28 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
         .collect();
     let once = state.grants.lock().await.inventory();
     let engine = state.agent_access.inventory();
+    let generation = state.policy.lock().await.snapshot();
+    let system_profile = DurableIdentity::NixProfile(SystemMcp::NixOs.path().to_path_buf());
     // The canonical file each remembered identity names now, so a policy
     // rule for the same program is named even with the agent disconnected:
     // a Nix profile entry is walked to its physical store path (blocking).
     let canonical_targets: HashMap<DurableIdentity, PathBuf> = {
         let context = Arc::clone(&state.identity_context);
-        let identities: BTreeSet<DurableIdentity> = engine
+        let mut identities: BTreeSet<DurableIdentity> = engine
             .remembered
             .iter()
             .map(|remembered| remembered.entry.identity.clone())
             .collect();
+        if generation.document.rules().iter().any(|rule| {
+            matches!(
+                rule.executable,
+                ExecutableMatcher::SystemMcp {
+                    system_mcp: SystemMcp::NixOs
+                }
+            )
+        }) {
+            identities.insert(system_profile.clone());
+        }
         tokio::task::spawn_blocking(move || {
             identities
                 .into_iter()
@@ -239,7 +267,6 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
         .unwrap_or_default()
     };
     let pending = state.pending_access.inventory();
-    let generation = state.policy.lock().await.snapshot();
     let now = unix_seconds_now();
 
     let policies: Vec<PolicyView<'_>> = generation
@@ -252,6 +279,12 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
         })
         .map(|rule| PolicyView {
             rule,
+            canonical_path: match rule.executable {
+                ExecutableMatcher::SystemMcp {
+                    system_mcp: SystemMcp::NixOs,
+                } => canonical_targets.get(&system_profile).map(PathBuf::as_path),
+                _ => Some(rule.executable.path()),
+            },
             lairs: rule
                 .resources
                 .iter()
@@ -475,17 +508,25 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
         });
     }
 
-    // ADR 0014: policy rules that match a connected agent, read-only here.
+    // The host-wide opt-in stays visible even between short MCP connections.
+    // Digest rules are listed only while matched, as in ADR 0014.
     for policy in &policies {
         let matched: Vec<_> = connected
             .iter()
             .filter(|connection| policy.matches_peer(&connection.peer))
             .map(|connection| connection.connection_id)
             .collect();
-        if matched.is_empty() {
-            continue;
-        }
         let rule = policy.rule;
+        let identity_kind = match rule.executable {
+            ExecutableMatcher::Exact { .. } if matched.is_empty() => continue,
+            ExecutableMatcher::Exact { .. } => AccessIdentityKind::PolicyDigest,
+            ExecutableMatcher::SystemMcp {
+                system_mcp: SystemMcp::System,
+            } => AccessIdentityKind::ProtectedInstall,
+            ExecutableMatcher::SystemMcp {
+                system_mcp: SystemMcp::NixOs,
+            } => AccessIdentityKind::NixProfile,
+        };
         let mut policy_scopes = rule.scopes.clone();
         policy_scopes.sort_unstable();
         policy_scopes.dedup();
@@ -498,8 +539,8 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
             revocable: false,
             grant_id: None,
             identity: AccessIdentity {
-                kind: AccessIdentityKind::PolicyDigest,
-                executable_path: path_text(&rule.executable.path),
+                kind: identity_kind,
+                executable_path: path_text(rule.executable.path()),
                 pid: None,
                 display_name: None,
             },
@@ -514,7 +555,8 @@ async fn snapshot(state: &DaemonState) -> Snapshot {
                 .iter()
                 .take(MAX_ACCESS_POLICY_ITEMS)
                 .map(|selector| match selector {
-                    ResourceSelector::Daemon => AccessPolicyResource::Daemon,
+                    ResourceSelector::Daemon {} => AccessPolicyResource::Daemon,
+                    ResourceSelector::AllWorkspaces {} => AccessPolicyResource::AllWorkspaces {},
                     ResourceSelector::Lair { lair_id } => {
                         AccessPolicyResource::Lair { lair_id: *lair_id }
                     }

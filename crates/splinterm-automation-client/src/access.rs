@@ -206,6 +206,7 @@ struct AccessSplintV2 {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum AccessPolicyResourceV2 {
     Daemon,
+    AllWorkspaces,
     Lair { lair_id: String },
     Dojo { dojo_id: String },
     Splint { splint_id: String },
@@ -371,6 +372,7 @@ fn entry(entry: &AccessEntry) -> Result<AccessEntryV2> {
             .iter()
             .map(|resource| match resource {
                 AccessPolicyResource::Daemon => AccessPolicyResourceV2::Daemon,
+                AccessPolicyResource::AllWorkspaces {} => AccessPolicyResourceV2::AllWorkspaces,
                 AccessPolicyResource::Lair { lair_id } => AccessPolicyResourceV2::Lair {
                     lair_id: lair_id.to_string(),
                 },
@@ -646,6 +648,43 @@ mod tests {
             lair_id: lair(LAIR),
         }];
         vec![remembered, once, pending, policy]
+    }
+
+    #[test]
+    fn host_policy_inventory_requires_the_protected_adapter_and_management_scopes() {
+        let mut rule = reviewed_entries().pop().unwrap();
+        rule.policy_resources = vec![AccessPolicyResource::AllWorkspaces {}];
+        assert!(rule.validate().is_err());
+        rule.identity.kind = AccessIdentityKind::ProtectedInstall;
+        rule.identity.executable_path = splinterm_protocol::SYSTEM_MCP_PATH.to_owned();
+        rule.policy_resources.push(AccessPolicyResource::Daemon);
+        rule.validate().unwrap();
+        let envelope = access_list_envelope(
+            12,
+            3,
+            &RememberedStoreStatus::Available,
+            1,
+            std::slice::from_ref(&rule),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            json(&envelope),
+            fixture(include_str!(
+                "../../../tests/automation/fixtures/valid/cli-access-system-mcp.json"
+            ))
+        );
+        rule.identity.kind = AccessIdentityKind::NixProfile;
+        assert!(rule.validate().is_err());
+        rule.identity.executable_path = splinterm_protocol::NIXOS_MCP_PATH.to_owned();
+        rule.validate().unwrap();
+        rule.policy_scopes.push(AutomationScope::AuditInspect);
+        assert!(rule.validate().is_err());
+        rule.policy_scopes.pop();
+        rule.policy_resources.push(AccessPolicyResource::Lair {
+            lair_id: lair(LAIR),
+        });
+        assert!(rule.validate().is_err());
     }
 
     #[test]
