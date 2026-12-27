@@ -205,6 +205,7 @@ impl RenameLairUi {
 pub(crate) struct RestoreLairUi {
     target: LairPromptTarget,
     decision: TerminationDecision,
+    page: usize,
 }
 
 impl RestoreLairUi {
@@ -212,7 +213,27 @@ impl RestoreLairUi {
         Self {
             target,
             decision: TerminationDecision::Cancel,
+            page: 0,
         }
+    }
+
+    pub(crate) fn page(&self, pages: usize) -> usize {
+        self.page.min(pages.saturating_sub(1))
+    }
+
+    pub(crate) fn turn_page(&mut self, forward: bool, pages: usize) -> bool {
+        let current = self.page(pages);
+        let next = if forward {
+            current.saturating_add(1).min(pages.saturating_sub(1))
+        } else {
+            current.saturating_sub(1)
+        };
+        if current == next {
+            return false;
+        }
+        self.page = next;
+        self.decision = TerminationDecision::Cancel;
+        true
     }
 
     pub(crate) const fn target(&self) -> &LairPromptTarget {
@@ -223,10 +244,9 @@ impl RestoreLairUi {
         self.decision
     }
 
-    /// Whether nothing would be restored, every Splint of the target still
-    /// running: the prompt then says so and offers only Close.
+    /// An empty or impossible request is explanatory only.
     pub(crate) const fn is_notice(&self) -> bool {
-        self.target.targets.is_empty()
+        self.target.targets.is_empty() || self.target.targets.len() > splinterd::MAX_LIVE_SPLINTS
     }
 
     pub(crate) fn move_selection(&mut self) -> bool {
@@ -249,18 +269,8 @@ impl RestoreLairUi {
     }
 
     pub(crate) fn command(&self) -> Option<WindowTopologyCommand> {
-        (self.decision == TerminationDecision::Terminate && !self.is_notice()).then_some(
-            self.target.dojo_id.map_or(
-                WindowTopologyCommand::RestoreLair {
-                    expected_topology_revision: self.target.topology_revision,
-                    lair_id: self.target.lair_id,
-                },
-                |dojo_id| WindowTopologyCommand::RestoreDojo {
-                    expected_topology_revision: self.target.topology_revision,
-                    dojo_id,
-                },
-            ),
-        )
+        (self.decision == TerminationDecision::Terminate && !self.is_notice())
+            .then(|| WindowTopologyCommand::RestoreLayout(Box::new(self.target.clone())))
     }
 }
 
@@ -368,6 +378,17 @@ impl DojoPromptUi {
             ),
             Self::RenameLair(_) => ("rename lair", String::new()),
             Self::PreviewLair(target) => ("saved lair preview", target.preview.clone()),
+            Self::RestoreLair(prompt)
+                if prompt.target().targets.len() > splinterd::MAX_LIVE_SPLINTS =>
+            {
+                (
+                    "restore saved lair",
+                    format!(
+                        "This layout needs {} terminals. Restore individual Dojos instead.",
+                        prompt.target().targets.len()
+                    ),
+                )
+            }
             Self::RestoreLair(prompt) if prompt.is_notice() => (
                 if prompt.target().dojo_id.is_some() {
                     "restore dojo"

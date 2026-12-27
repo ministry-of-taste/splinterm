@@ -63,9 +63,8 @@ use splinterd::{
     policy,
 };
 use splinterm_core::{
-    Dojo, DojoId, Lair, LairId, LairLifetime, LairRetention, LayoutNode, MAX_PERSISTENT_LAIRS,
-    Splint, SplintId, SplintLaunchMetadata, SplintState, Topology, TopologyDocument, TopologyError,
-    TopologyRevision,
+    Dojo, DojoId, Lair, LairId, LairLifetime, LayoutNode, PersistenceError, Splint, SplintId,
+    SplintLaunchMetadata, SplintState, Topology, TopologyDocument, TopologyError, TopologyRevision,
 };
 use splinterm_protocol::{
     AccessGrant, AccessScope, ActiveScreen as WireActiveScreen, CellAttributes, ClientFrame,
@@ -899,7 +898,32 @@ impl RuntimeRegistry {
     }
 
     fn live_count(&self) -> usize {
-        self.entries.len()
+        self.entries
+            .values()
+            .filter(|runtime| runtime.handle().exit_status().is_none())
+            .count()
+    }
+
+    /// Prefer keeping the final screen until space is needed. Only reclaim a
+    /// reaped, fully reconciled process whose screen nobody is viewing.
+    fn reclaimable_exit(
+        &self,
+        topology: &Topology,
+        attachments: &AttachmentRegistry,
+    ) -> Option<SplintId> {
+        self.entries
+            .values()
+            .map(LiveSplintRuntime::handle)
+            .filter(|handle| {
+                handle.exit_status().is_some()
+                    && !attachments.is_attached(handle.splint_id)
+                    && topology.find_splint(handle.splint_id).is_some_and(|pane| {
+                        matches!(pane.state, SplintState::Exited(_))
+                            && pane.last_incarnation == Some(handle.incarnation.value())
+                    })
+            })
+            .min_by_key(|handle| handle.incarnation.value())
+            .map(|handle| handle.splint_id)
     }
 
     fn handles(&self) -> HashMap<SplintId, LiveSplintHandle> {
@@ -1225,8 +1249,9 @@ struct DaemonState {
     /// Splint and incarnation; see `Request::CloseUnusedDojo`.
     plain_dojos: StdMutex<HashMap<DojoId, PlainDojo>>,
     /// Lairs created by this daemon under a generated name and not renamed
-    /// since; an unused close removes one with its last Dojo.
-    generated_lairs: StdMutex<HashSet<LairId>>,
+    /// since; an unused close removes one with its last Dojo. Only a Lair
+    /// that never gained another tab retains its original one-off Dojo ID.
+    generated_lairs: StdMutex<HashMap<LairId, Option<DojoId>>>,
     /// Plan 0067 M3: Dojos automation created, offered to the Windows
     /// showing their Lair as a background tab; see
     /// `Request::ClaimDojoPresentation`.
@@ -3250,7 +3275,7 @@ fn carry_unused_provenance(previous: &DaemonState, state: &DaemonState, topology
     plain_dojos.retain(|dojo_id, _| topology.find_dojo(*dojo_id).is_some());
     *state.plain_dojos.lock().unwrap() = plain_dojos;
     let mut generated_lairs = std::mem::take(&mut *previous.generated_lairs.lock().unwrap());
-    generated_lairs.retain(|lair_id| topology.find_lair(*lair_id).is_some());
+    generated_lairs.retain(|lair_id, _| topology.find_lair(*lair_id).is_some());
     *state.generated_lairs.lock().unwrap() = generated_lairs;
 }
 
@@ -4065,6 +4090,12 @@ async fn ordered_shutdown(state: &DaemonState, listeners: ServingListeners) -> R
     // prompts close.
     state.pending_access.close();
     let runtimes = state.runtimes.lock().await.drain();
+    let unused = runtimes
+        .iter()
+        .map(LiveSplintRuntime::handle)
+        .filter(|handle| !handle.has_received_input())
+        .map(|handle| (handle.splint_id, handle.incarnation.value()))
+        .collect();
     let shutdown_result = async {
         let mut tasks = tokio::task::JoinSet::new();
         for runtime in runtimes {
@@ -4088,8 +4119,7 @@ async fn ordered_shutdown(state: &DaemonState, listeners: ServingListeners) -> R
             .acquire()
             .await
             .context("topology transaction barrier closed during shutdown")?;
-        let final_topology = state.topology.read().await.clone();
-        persist_topology(state, &final_topology)
+        persist_shutdown_topology(state, &unused)
             .await
             .map_err(|_| anyhow::anyhow!("failed to persist final Topology metadata"))
     }
@@ -5611,6 +5641,25 @@ fn model_error(error: TopologyError) -> ProtocolError {
     }
 }
 
+fn persistence_error(error: &PersistenceError) -> ProtocolError {
+    match error {
+        PersistenceError::DocumentTooLarge => ProtocolError::new(
+            ErrorCode::ResourceLimit,
+            "saved layout metadata exceeds the storage budget; close unused saved layouts and try again",
+        ),
+        PersistenceError::CollectionTooLarge(_) | PersistenceError::LayoutTooDeep => {
+            ProtocolError::new(
+                ErrorCode::ResourceLimit,
+                "this layout is full; open another Dojo",
+            )
+        }
+        _ => {
+            error!(%error, "refusing invalid durable Topology candidate");
+            internal()
+        }
+    }
+}
+
 async fn persist_topology(state: &DaemonState, topology: &Topology) -> Result<(), ProtocolError> {
     #[cfg(test)]
     {
@@ -5628,10 +5677,8 @@ async fn persist_topology(state: &DaemonState, topology: &Topology) -> Result<()
         }
     }
     if let Some(metadata) = &state.metadata {
-        let document = TopologyDocument::from_topology(topology).map_err(|error| {
-            error!(%error, "refusing invalid durable Topology candidate");
-            internal()
-        })?;
+        let document =
+            TopologyDocument::from_topology(topology).map_err(|error| persistence_error(&error))?;
         let metadata = metadata.clone();
         tokio::task::spawn_blocking(move || metadata.save(&document))
             .await
@@ -5640,6 +5687,9 @@ async fn persist_topology(state: &DaemonState, topology: &Topology) -> Result<()
                 internal()
             })?
             .map_err(|error| {
+                if let Some(error) = error.downcast_ref::<PersistenceError>() {
+                    return persistence_error(error);
+                }
                 error!(%error, "durable Topology commit failed");
                 internal()
             })?;
@@ -5647,59 +5697,72 @@ async fn persist_topology(state: &DaemonState, topology: &Topology) -> Result<()
     Ok(())
 }
 
-fn layout_is_fully_exited(node: &LayoutNode) -> bool {
-    match node {
-        LayoutNode::Leaf(splint) => matches!(splint.state, SplintState::Exited(_)),
-        LayoutNode::Branch { first, second, .. } => {
-            layout_is_fully_exited(first) && layout_is_fully_exited(second)
-        }
+/// Callers hold the topology transaction through preflight, spawn and commit.
+/// Reject deterministic model and storage failures before executing any command.
+async fn prepare_launch_candidate<T>(
+    state: &DaemonState,
+    pending: impl IntoIterator<Item = SplintId>,
+    mutate: impl FnOnce(&mut Topology) -> Result<T, TopologyError>,
+) -> Result<(Topology, T), ProtocolError> {
+    let mut candidate = state.topology.read().await.clone();
+    let result = mutate(&mut candidate).map_err(model_error)?;
+    if state.metadata.is_some() {
+        TopologyDocument::check_launch_capacity(&candidate, pending)
+            .map_err(|error| persistence_error(&error))?;
     }
+    Ok((candidate, result))
 }
 
-fn latest_lair_incarnation(lair: &Lair) -> u64 {
-    fn latest_in_layout(node: &LayoutNode) -> u64 {
-        match node {
-            LayoutNode::Leaf(splint) => splint.last_incarnation.unwrap_or_default(),
-            LayoutNode::Branch { first, second, .. } => {
-                latest_in_layout(first).max(latest_in_layout(second))
+/// A preflighted launch becomes visible only once its real identity is
+/// durable. Keep the process guarded until both registries agree.
+async fn commit_launch(
+    state: &DaemonState,
+    mut candidate: Topology,
+    runtime: LiveSplintRuntime,
+    slot: LaunchSlot,
+) -> Result<LiveSplintHandle, ProtocolError> {
+    let runtime = RuntimeCreationGuard::new(runtime, state.retiring.clone());
+    let handle = runtime.handle();
+    let id = handle.splint_id;
+    let replacing = candidate
+        .find_splint(id)
+        .ok_or_else(not_found)?
+        .last_incarnation
+        .is_some();
+    if !candidate.set_splint_last_incarnation(id, handle.incarnation.value())
+        || !candidate.set_splint_state(id, SplintState::Running)
+    {
+        return Err(not_found());
+    }
+    persist_topology(state, &candidate).await?;
+    let rejected = {
+        let mut topology = state.topology.write().await;
+        let mut registry = state.runtimes.lock().await;
+        match registry.insert(runtime.take(), slot) {
+            Ok(()) => {
+                *topology = candidate;
+                return Ok(handle);
             }
+            Err(rejected) => rejected,
         }
+    };
+    let (runtime, _slot) = rejected;
+    drop(state.retiring.spawn(runtime));
+    let previous = state.topology.read().await.clone();
+    if persist_topology(state, &previous).await.is_err() {
+        error!("failed to roll back durable launch after registry rejection");
     }
-
-    lair.dojos
-        .iter()
-        .map(|dojo| latest_in_layout(&dojo.root))
-        .max()
-        .unwrap_or_default()
-}
-
-fn bounded_history_retirement(topology: &Topology) -> Result<Option<LairId>, ProtocolError> {
-    let persistent_count = topology
-        .lairs()
-        .filter(|lair| lair.lifetime.is_persistent())
-        .count();
-    if persistent_count < MAX_PERSISTENT_LAIRS {
-        return Ok(None);
-    }
-    topology
-        .lairs()
-        .filter(|lair| {
-            lair.lifetime.is_persistent()
-                && lair.retention == LairRetention::Disposable
-                && lair
-                    .dojos
-                    .iter()
-                    .all(|dojo| layout_is_fully_exited(&dojo.root))
-        })
-        .min_by_key(|lair| (latest_lair_incarnation(lair), lair.id))
-        .map(|lair| lair.id)
-        .map(Some)
-        .ok_or_else(|| {
-            ProtocolError::new(
-                ErrorCode::ResourceLimit,
-                "persistent Lair capacity is full and every Lair is active",
-            )
-        })
+    Err(if replacing {
+        ProtocolError::new(
+            ErrorCode::ControllerUnavailable,
+            "another restore won the Splint runtime race",
+        )
+    } else {
+        ProtocolError::new(
+            ErrorCode::ResourceLimit,
+            "live Splint registry rejected the process",
+        )
+    })
 }
 
 async fn durable_topology_candidate<T>(
@@ -5732,7 +5795,7 @@ async fn record_plain_dojo(
         .generated_lairs
         .lock()
         .unwrap()
-        .retain(|lair_id| topology.find_lair(*lair_id).is_some());
+        .retain(|lair_id, _| topology.find_lair(*lair_id).is_some());
     let mut plain_dojos = state.plain_dojos.lock().unwrap();
     plain_dojos.retain(|dojo_id, _| topology.find_dojo(*dojo_id).is_some());
     if !plain {
@@ -5754,7 +5817,23 @@ async fn record_plain_dojo(
 /// that happens to look generated is kept. Renaming it removes the mark.
 fn record_generated_lair(state: &DaemonState, lair: &Lair, generated_name: bool) {
     if generated_name {
-        state.generated_lairs.lock().unwrap().insert(lair.id);
+        let original = match lair.dojos.as_slice() {
+            [dojo] => Some(dojo.id),
+            _ => None,
+        };
+        state
+            .generated_lairs
+            .lock()
+            .unwrap()
+            .insert(lair.id, original);
+    }
+}
+
+/// Adding a tab excludes a lone surviving shell from shutdown cleanup.
+/// The Lair is still unnamed if the user closes every unused tab.
+fn record_added_tab(state: &DaemonState, lair_id: LairId) {
+    if let Some(original) = state.generated_lairs.lock().unwrap().get_mut(&lair_id) {
+        *original = None;
     }
 }
 
@@ -5764,6 +5843,67 @@ fn record_dojo_organized(state: &DaemonState, dojo_id: DojoId, action: DojoUse) 
     if let Some(plain) = state.plain_dojos.lock().unwrap().get_mut(&dojo_id) {
         plain.organized.get_or_insert(action);
     }
+}
+
+/// Only a clean shutdown, after all exits have been reconciled, can discard
+/// a one-off shell. Never infer ownership from the shape of a stored name:
+/// older catalogs have no provenance, so their entries stay intact.
+fn finished_one_offs(
+    state: &DaemonState,
+    topology: &Topology,
+    unused: &HashSet<(SplintId, u64)>,
+) -> Vec<LairId> {
+    let generated = state.generated_lairs.lock().unwrap();
+    let plain = state.plain_dojos.lock().unwrap();
+    generated
+        .keys()
+        .copied()
+        .filter(|id| {
+            let Some(lair) = topology.find_lair(*id) else {
+                return false;
+            };
+            if !lair.lifetime.is_persistent()
+                || lair.retention.is_protected()
+                || lair.provenance.is_some()
+            {
+                return false;
+            }
+            match lair.dojos.as_slice() {
+                [] => true, // Closing the last pane left an empty generated Lair.
+                [dojo] if generated[id] == Some(dojo.id) => {
+                    let LayoutNode::Leaf(pane) = &dojo.root else {
+                        return false;
+                    };
+                    matches!(pane.state, SplintState::Exited(_))
+                        && pane.command.is_empty()
+                        && plain.get(&dojo.id).is_some_and(|original| {
+                            original.organized.is_none()
+                                && original.splint_id == pane.id
+                                && Some(original.incarnation) == pane.last_incarnation
+                                && unused.contains(&(pane.id, original.incarnation))
+                        })
+                }
+                _ => false,
+            }
+        })
+        .collect()
+}
+
+async fn persist_shutdown_topology(
+    state: &DaemonState,
+    unused: &HashSet<(SplintId, u64)>,
+) -> Result<(), ProtocolError> {
+    let mut candidate = state.topology.read().await.clone();
+    let finished = finished_one_offs(state, &candidate, unused);
+    for id in &finished {
+        candidate.remove_lair(*id);
+    }
+    persist_topology(state, &candidate).await?;
+    install_topology(state, candidate).await;
+    for id in finished {
+        end_lair_grants(state, id, "one-off terminal ended").await;
+    }
+    Ok(())
 }
 
 /// Decides whether a Dojo is unused and claims its Splint if so.
@@ -5783,6 +5923,11 @@ async fn claim_unused_dojo(
     dojo_id: DojoId,
 ) -> Result<Result<UnusedClaim, DojoUse>, ProtocolError> {
     let dojo = topology.find_dojo(dojo_id).ok_or_else(not_found)?;
+    if topology.lairs().any(|lair| {
+        lair.retention.is_protected() && lair.dojos.iter().any(|candidate| candidate.id == dojo_id)
+    }) {
+        return Ok(Err(DojoUse::Launch));
+    }
     let LayoutNode::Leaf(splint) = &dojo.root else {
         return Ok(Err(DojoUse::Split));
     };
@@ -5978,7 +6123,57 @@ impl Drop for RuntimeCreationGuard {
 /// reservation admitted just before a handoff starts finishes its launch
 /// before the fence can take the permit.
 async fn reserve_launch_slot(state: &DaemonState) -> Result<LaunchSlot, ProtocolError> {
-    reserve_launch_slot_in(state, &mut *state.runtimes.lock().await)
+    reserve_or_reuse_launch_slot(state, None).await
+}
+
+/// Swap a cached exit for a reservation under the same lock. A refused
+/// launch (including a pending handoff) keeps the old runtime intact. The
+/// durable layout and last incarnation survive reclaiming the final screen.
+async fn reserve_or_reuse_launch_slot(
+    state: &DaemonState,
+    replacing: Option<SplintId>,
+) -> Result<LaunchSlot, ProtocolError> {
+    let (slot, exited) = {
+        let topology = state.topology.read().await;
+        let mut registry = state.runtimes.lock().await;
+        let mut exited = replacing.and_then(|id| registry.remove(id));
+        if exited.is_none()
+            && registry.at_capacity()
+            && let Some(id) = registry.reclaimable_exit(&topology, &state.attachments)
+        {
+            exited = registry.remove(id);
+        }
+        match reserve_launch_slot_in(state, &mut registry) {
+            Ok(slot) => (slot, exited),
+            Err(error) => {
+                if let Some(runtime) = exited {
+                    registry.entries.insert(runtime.handle().splint_id, runtime);
+                }
+                return Err(error);
+            }
+        }
+    };
+    if let Some(runtime) = exited {
+        let handle = runtime.handle();
+        let splint_id = handle.splint_id;
+        let incarnation = handle.incarnation.value();
+        state
+            .controller
+            .lock()
+            .await
+            .release_identity(splint_id, incarnation);
+        publish_control_status(state, splint_id, incarnation).await;
+        let revoked = state.grants.lock().await.revoke_identity(
+            splint_id,
+            incarnation,
+            "exited process released",
+        );
+        for grant_id in revoked {
+            let _ = state.revocations.send(Revocation { grant_id });
+        }
+        runtime.shutdown().await.map_err(|_| internal())?;
+    }
+    Ok(slot)
 }
 
 /// [`reserve_launch_slot`] under a registry lock the caller already holds.
@@ -6321,87 +6516,18 @@ async fn start_exited_splint(
     }
     let context =
         splint_launch_context(&*state.topology.read().await, splint_id).ok_or_else(not_found)?;
-    // Reserve the slot and remove the exited runtime under one registry lock:
-    // the removal frees the entry the reservation takes, so a full registry
-    // still admits a restore of its own exited runtime, and a refused
-    // reservation (a starting handoff, or a registry full of others) leaves
-    // the exited runtime in place.
-    let (slot, exited) = {
-        let mut registry = state.runtimes.lock().await;
-        let exited = registry.remove(splint_id);
-        match reserve_launch_slot_in(state, &mut registry) {
-            Ok(slot) => (slot, exited),
-            Err(error) => {
-                if let Some(runtime) = exited {
-                    registry.entries.insert(splint_id, runtime);
-                }
-                return Err(error);
-            }
-        }
-    };
-    if let Some(runtime) = exited {
-        let handle = runtime.handle();
-        let incarnation = handle.incarnation.value();
-        state
-            .controller
-            .lock()
-            .await
-            .release_identity(splint_id, incarnation);
-        publish_control_status(state, splint_id, incarnation).await;
-        let revoked =
-            state
-                .grants
-                .lock()
-                .await
-                .revoke_identity(splint_id, incarnation, "process restored");
-        for grant_id in revoked {
-            let _ = state.revocations.send(Revocation { grant_id });
-        }
-        runtime.shutdown().await.map_err(|_| internal())?;
-    }
-
-    let runtime = spawn_runtime(state, &slot, context, launch).await?;
-    let handle = runtime.handle();
-    let incarnation = handle.incarnation.value();
-    let previous_topology = state.topology.read().await.clone();
-    let prepared = durable_topology_candidate(state, |lair| {
+    let (candidate, topology_revision) = prepare_launch_candidate(state, [splint_id], |lair| {
         lair.commit_relaunch(splint_id, launch.cwd.clone(), launch.command.clone())?;
-        if !lair.set_splint_launch_metadata(splint_id, durable_launch(launch))
-            || !lair.set_splint_last_incarnation(splint_id, incarnation)
-        {
+        if !lair.set_splint_launch_metadata(splint_id, durable_launch(launch)) {
             return Err(TopologyError::SplintNotFound(splint_id));
         }
         Ok(lair.revision())
     })
-    .await;
-    let (candidate, topology_revision) = match prepared {
-        Ok(prepared) => prepared,
-        Err(error) => {
-            drop(state.retiring.spawn(runtime));
-            return Err(error);
-        }
-    };
-    let rejected = {
-        let mut lair = state.topology.write().await;
-        let mut runtimes = state.runtimes.lock().await;
-        match runtimes.insert(runtime, slot) {
-            Ok(()) => {
-                *lair = candidate;
-                None
-            }
-            Err(rejected) => Some(rejected),
-        }
-    };
-    if let Some((runtime, _slot)) = rejected {
-        if persist_topology(state, &previous_topology).await.is_err() {
-            error!("failed to roll back durable restore after registry rejection");
-        }
-        drop(state.retiring.spawn(runtime));
-        return Err(ProtocolError::new(
-            ErrorCode::ControllerUnavailable,
-            "another restore won the Splint runtime race",
-        ));
-    }
+    .await?;
+    let slot = reserve_or_reuse_launch_slot(state, Some(splint_id)).await?;
+    let runtime = spawn_runtime(state, &slot, context, launch).await?;
+    let handle = commit_launch(state, candidate, runtime, slot).await?;
+    let incarnation = handle.incarnation.value();
     observe_process_exit(state, handle);
     Ok((incarnation, topology_revision))
 }
@@ -6796,7 +6922,8 @@ async fn finalize_exit_if_current_under_transaction(
             ?splint_id,
             incarnation, "failed to persist process exit state"
         );
-        return false;
+        // A reaped process cannot be rolled back. Keep the live catalog
+        // truthful even if the last durable copy has a different exit code.
     }
     install_topology(state, candidate).await;
     publish_topology(state, revision, TopologyChangeKind::RuntimeChanged).await;
@@ -10580,10 +10707,6 @@ async fn handle_authorized_request(
             if name.len() > 128 {
                 return Err(invalid("dojo name exceeds protocol limits"));
             }
-            let retired_lair_id = {
-                let topology = state.topology.read().await;
-                bounded_history_retirement(&topology)?
-            };
             let mut dojo = Lair::new(name, launch.cwd.clone());
             let lair_id = dojo.id;
             let dojo_id = dojo.dojos[0].id;
@@ -10598,49 +10721,22 @@ async fn handle_authorized_request(
                 dojo: dojo_id,
                 splint: splint_id,
             };
+            let (candidate, topology_revision) =
+                prepare_launch_candidate(state, [splint_id], |topology| {
+                    topology.insert_lair_at(expected_topology_revision, dojo)
+                })
+                .await?;
             let slot = reserve_launch_slot(state).await?;
             let runtime = spawn_runtime(state, &slot, context, &launch).await?;
-            let handle = runtime.handle();
+            let handle = commit_launch(state, candidate, runtime, slot).await?;
             let incarnation = handle.incarnation.value();
-            splint.last_incarnation = Some(incarnation);
-            splint.state = SplintState::Running;
-            let admitted = state.runtimes.lock().await.insert(runtime, slot);
-            if let Err((runtime, _slot)) = admitted {
-                drop(state.retiring.spawn(runtime));
-                return Err(ProtocolError::new(
-                    ErrorCode::ResourceLimit,
-                    "live Splint registry rejected the process",
-                ));
-            }
-            let prepared = durable_topology_candidate(state, |topology| {
-                if let Some(retired_lair_id) = retired_lair_id {
-                    topology.replace_lair_at(
-                        expected_topology_revision,
-                        retired_lair_id,
-                        dojo.clone(),
-                    )
-                } else {
-                    topology.insert_lair_at(expected_topology_revision, dojo.clone())
-                }
-            })
-            .await;
-            let (candidate, topology_revision) = match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    let runtime = state
-                        .runtimes
-                        .lock()
-                        .await
-                        .remove(splint_id)
-                        .expect("unpublished persistent runtime remains admitted");
-                    drop(state.retiring.spawn(runtime));
-                    return Err(error);
-                }
-            };
-            install_topology(state, candidate).await;
-            if let Some(retired_lair_id) = retired_lair_id {
-                end_lair_grants(state, retired_lair_id, "inactive Lair history compacted").await;
-            }
+            let dojo = state
+                .topology
+                .read()
+                .await
+                .find_lair(lair_id)
+                .expect("committed Lair")
+                .clone();
             record_plain_dojo(
                 state,
                 dojo_id,
@@ -10682,8 +10778,6 @@ async fn handle_authorized_request(
                     return Err(not_found());
                 }
             }
-            let slot = reserve_launch_slot(state).await?;
-
             let mut splint = Splint::shell(launch.cwd.clone());
             splint.command.clone_from(&launch.command);
             *splint.launch = durable_launch(&launch);
@@ -10695,6 +10789,19 @@ async fn handle_authorized_request(
                 splint: splint_id,
                 ..parent_context
             };
+            let (candidate, topology_revision) =
+                prepare_launch_candidate(state, [splint_id], |lair| {
+                    lair.split_splint_at(
+                        expected_topology_revision,
+                        target_splint_id,
+                        splint,
+                        axis,
+                        side,
+                        ratio,
+                    )
+                })
+                .await?;
+            let slot = reserve_launch_slot(state).await?;
             let target_handle = state.runtimes.lock().await.handle(target_splint_id);
             let initial_size = if let Some(handle) = target_handle {
                 let snapshot = handle.snapshot().await.map_err(|_| internal())?;
@@ -10707,54 +10814,9 @@ async fn handle_authorized_request(
             };
             let runtime =
                 spawn_runtime_with_size(state, &slot, context, &launch, initial_size).await?;
-            let handle = runtime.handle();
+            let handle = commit_launch(state, candidate, runtime, slot).await?;
             let incarnation = handle.incarnation.value();
-
-            splint.last_incarnation = Some(incarnation);
-            splint.state = SplintState::Running;
-            let previous = state.topology.read().await.clone();
-            let prepared = durable_topology_candidate(state, |lair| {
-                lair.split_splint_at(
-                    expected_topology_revision,
-                    target_splint_id,
-                    splint,
-                    axis,
-                    side,
-                    ratio,
-                )
-            })
-            .await;
-            let (candidate, topology_revision) = match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    drop(state.retiring.spawn(runtime));
-                    return Err(error);
-                }
-            };
-            let rejected = {
-                let mut lair = state.topology.write().await;
-                let mut runtimes = state.runtimes.lock().await;
-                match runtimes.insert(runtime, slot) {
-                    Ok(()) => {
-                        *lair = candidate;
-                        None
-                    }
-                    Err(rejected) => Some(rejected),
-                }
-            };
-            if let Some((runtime, _slot)) = rejected {
-                if persist_topology(state, &previous).await.is_err() {
-                    error!("failed to roll back durable split after runtime registry rejection");
-                }
-                drop(state.retiring.spawn(runtime));
-                return Err(ProtocolError::new(
-                    ErrorCode::ResourceLimit,
-                    "live Splint registry rejected the process",
-                ));
-            }
-            if let Some(context) = splint_launch_context(&*state.topology.read().await, splint_id) {
-                record_dojo_organized(state, context.dojo, DojoUse::Split);
-            }
+            record_dojo_organized(state, parent_context.dojo, DojoUse::Split);
             observe_process_exit(state, handle);
             publish_topology(state, topology_revision, TopologyChangeKind::SplintSplit).await;
             Response::SplintStarted {
@@ -10959,50 +11021,20 @@ async fn handle_authorized_request(
                 dojo: dojo_id,
                 splint: splint_id,
             };
+            let (candidate, (topology_revision, promoted)) =
+                prepare_launch_candidate(state, [splint_id], |lair| {
+                    lair.new_dojo_with_promotion_at(
+                        expected_topology_revision,
+                        lair_id,
+                        dojo,
+                        promote_transient_lair,
+                    )
+                })
+                .await?;
             let slot = reserve_launch_slot(state).await?;
             let runtime = spawn_runtime(state, &slot, context, &launch).await?;
-            let handle = runtime.handle();
+            let handle = commit_launch(state, candidate, runtime, slot).await?;
             let incarnation = handle.incarnation.value();
-            splint.last_incarnation = Some(incarnation);
-            splint.state = SplintState::Running;
-            let previous = state.topology.read().await.clone();
-            let prepared = durable_topology_candidate(state, |lair| {
-                lair.new_dojo_with_promotion_at(
-                    expected_topology_revision,
-                    lair_id,
-                    dojo,
-                    promote_transient_lair,
-                )
-            })
-            .await;
-            let (candidate, (topology_revision, promoted)) = match prepared {
-                Ok(prepared) => prepared,
-                Err(error) => {
-                    drop(state.retiring.spawn(runtime));
-                    return Err(error);
-                }
-            };
-            let rejected = {
-                let mut lair = state.topology.write().await;
-                let mut runtimes = state.runtimes.lock().await;
-                match runtimes.insert(runtime, slot) {
-                    Ok(()) => {
-                        *lair = candidate;
-                        None
-                    }
-                    Err(rejected) => Some(rejected),
-                }
-            };
-            if let Some((runtime, _slot)) = rejected {
-                if persist_topology(state, &previous).await.is_err() {
-                    error!("failed to roll back durable Dojo creation after registry rejection");
-                }
-                drop(state.retiring.spawn(runtime));
-                return Err(ProtocolError::new(
-                    ErrorCode::ResourceLimit,
-                    "live Splint registry rejected the process",
-                ));
-            }
             if promoted {
                 state
                     .transient_leases
@@ -11011,6 +11043,7 @@ async fn handle_authorized_request(
                     .remove_lair(lair_id)
                     .expect("authorized transient promotion retains its lease");
             }
+            record_added_tab(state, lair_id);
             // Plan 0067 M3: an agent's Dojo, told apart by the connection's
             // role, is never plain, so closing a Window never ends it as
             // unused; and it is offered to the Windows showing its Lair.
@@ -11066,15 +11099,17 @@ async fn handle_authorized_request(
                 .iter()
                 .map(|dojo| dojo.id)
                 .collect::<Vec<_>>();
-            let renamed_lair = match &target {
+            let renamed = matches!(
+                &target,
                 PresetTarget::ExistingLair {
-                    lair_id,
                     rename: Some(_),
-                } => Some(*lair_id),
-                _ => None,
-            };
-            let (candidate, (lair_id, topology_revision)) =
-                durable_topology_candidate(state, |topology| match target {
+                    ..
+                }
+            );
+            let (candidate, (lair_id, topology_revision)) = prepare_launch_candidate(
+                state,
+                leaves.iter().map(|leaf| leaf.splint_id),
+                |topology| match target {
                     PresetTarget::NewLair { name } => topology.materialize_lair_with_provenance_at(
                         expected_topology_revision,
                         name,
@@ -11089,11 +11124,15 @@ async fn handle_authorized_request(
                             prepared_dojos,
                         )
                         .map(|revision| (lair_id, revision)),
-                })
-                .await?;
+                },
+            )
+            .await?;
+            persist_topology(state, &candidate).await?;
             install_topology(state, candidate).await;
-            if let Some(renamed_lair) = renamed_lair {
-                state.generated_lairs.lock().unwrap().remove(&renamed_lair);
+            if renamed {
+                state.generated_lairs.lock().unwrap().remove(&lair_id);
+            } else {
+                record_added_tab(state, lair_id);
             }
             publish_topology(
                 state,
@@ -11109,7 +11148,7 @@ async fn handle_authorized_request(
                     splint: leaf.splint_id,
                 };
                 // A leaf the registry has no room for fails without spawning.
-                let slot = state.runtimes.lock().await.reserve();
+                let slot = reserve_launch_slot(state).await.ok();
                 let spawned = match &slot {
                     Some(slot) => spawn_runtime(state, slot, context, &leaf.launch).await.ok(),
                     None => None,
@@ -11234,7 +11273,9 @@ async fn handle_authorized_request(
                         .lairs()
                         .find(|lair| lair.dojos.len() == 1 && lair.dojos[0].id == dojo_id)
                         .map(|lair| lair.id)
-                        .filter(|lair_id| state.generated_lairs.lock().unwrap().contains(lair_id));
+                        .filter(|lair_id| {
+                            state.generated_lairs.lock().unwrap().contains_key(lair_id)
+                        });
                     // An error or a cancelled request drops the claim, releasing it.
                     let (candidate, topology_revision) =
                         durable_topology_candidate(state, |topology| {
@@ -17932,6 +17973,7 @@ fn try_admit_connection(connections: &Arc<Semaphore>) -> Option<tokio::sync::Own
 #[cfg(test)]
 mod tests {
     use super::*;
+    use splinterm_core::LairRetention;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
@@ -18361,51 +18403,6 @@ mod tests {
         assert_eq!(connections.available_permits(), 0);
         assert!(try_admit_connection(&connections).is_none());
         drop(replacement);
-    }
-
-    #[test]
-    fn bounded_history_retires_only_a_fully_exited_persistent_lair() {
-        let mut topology = Topology::new();
-        let mut least_recent = None;
-        for index in 0..MAX_PERSISTENT_LAIRS {
-            let lair = topology
-                .create_lair(format!("history-{index}"), PathBuf::from("/tmp"))
-                .unwrap()
-                .clone();
-            let splint_id = lair.dojos[0].default_focus;
-            assert!(topology.set_splint_last_incarnation(splint_id, index as u64 + 1));
-            assert!(topology.set_splint_state(splint_id, SplintState::Exited(0)));
-            least_recent.get_or_insert(lair.id);
-        }
-        let retired = bounded_history_retirement(&topology).unwrap().unwrap();
-        assert_eq!(Some(retired), least_recent);
-        let expected = topology.revision();
-        topology
-            .replace_lair_at(expected, retired, Lair::new("fresh", PathBuf::from("/tmp")))
-            .unwrap();
-        assert_eq!(topology.lairs().count(), MAX_PERSISTENT_LAIRS);
-        assert!(topology.lairs().all(|lair| lair.id != retired));
-        TopologyDocument::from_topology(&topology).unwrap();
-
-        let protected_id = topology.lairs().next().unwrap().id;
-        topology
-            .set_lair_retention_at(topology.revision(), protected_id, LairRetention::Saved)
-            .unwrap();
-        assert_ne!(
-            bounded_history_retirement(&topology).unwrap(),
-            Some(protected_id)
-        );
-
-        let mut active = Topology::new();
-        for index in 0..MAX_PERSISTENT_LAIRS {
-            active
-                .create_lair(format!("active-{index}"), PathBuf::from("/tmp"))
-                .unwrap();
-        }
-        assert_eq!(
-            bounded_history_retirement(&active).unwrap_err().code,
-            ErrorCode::ResourceLimit
-        );
     }
 
     #[test]
@@ -19349,8 +19346,221 @@ mod tests {
         assert_eq!(*state.topology.read().await, before);
     }
 
+    #[tokio::test]
+    async fn shutdown_forgets_only_finished_one_offs_with_current_provenance() {
+        let base = temp_dir();
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = MetadataStore::from_base(&base);
+        let state =
+            test_state_with_backend_and_metadata(false, test_pty_backend(), Some(metadata.clone()));
+        let mut topology = Topology::new();
+        let mut keep = Vec::new();
+        let mut forget = Vec::new();
+        let mut unused = HashSet::new();
+        for kind in [
+            "had-tabs", "used", "plain", "empty", "history", "named", "saved", "pinned", "command",
+            "split", "renamed", "relaunch", "live", "multiple", "agent",
+        ] {
+            let mut lair = Lair::new(
+                format!("terminal-1700000000-{}", keep.len() + forget.len()),
+                "/tmp".into(),
+            );
+            let LayoutNode::Leaf(pane) = &mut lair.dojos[0].root else {
+                unreachable!()
+            };
+            pane.last_incarnation = Some(if kind == "relaunch" { 2 } else { 1 });
+            pane.state = if kind == "live" {
+                SplintState::Running
+            } else {
+                SplintState::Exited(0)
+            };
+            let splint_id = pane.id;
+            let dojo_id = lair.dojos[0].id;
+            let id = lair.id;
+            match kind {
+                "empty" => lair.dojos.clear(),
+                "saved" => lair.retention = LairRetention::Saved,
+                "pinned" => lair.retention = LairRetention::Pinned,
+                "multiple" => lair.dojos.push(Dojo::with_shell("other", "/tmp".into())),
+                _ => {}
+            }
+            record_generated_lair(&state, &lair, !matches!(kind, "named" | "history"));
+            topology.insert_lair_at(topology.revision(), lair).unwrap();
+            *state.topology.write().await = topology.clone();
+            if !matches!(kind, "history" | "empty" | "command" | "agent") {
+                record_plain_dojo(&state, dojo_id, splint_id, 1, true, kind == "renamed").await;
+            }
+            if kind != "used" {
+                unused.insert((splint_id, 1));
+            }
+            if kind == "had-tabs" {
+                record_added_tab(&state, id);
+            }
+            if kind == "split" {
+                record_dojo_organized(&state, dojo_id, DojoUse::Split);
+            }
+            if matches!(kind, "plain" | "empty") {
+                forget.push(id);
+            } else {
+                keep.push(id);
+            }
+        }
+        persist_topology(&state, &topology).await.unwrap();
+        state
+            .topology_save_failure_countdown
+            .store(0, Ordering::SeqCst);
+        assert!(persist_shutdown_topology(&state, &unused).await.is_err());
+        assert_eq!(*state.topology.read().await, topology);
+        persist_shutdown_topology(&state, &unused).await.unwrap();
+        let loaded = metadata.load().unwrap().unwrap().into_topology().unwrap();
+        assert_eq!(loaded.lairs().count(), keep.len());
+        for id in keep {
+            assert!(loaded.find_lair(id).is_some());
+        }
+        for id in forget {
+            assert!(loaded.find_lair(id).is_none());
+        }
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_catalog_never_executes_a_rejected_launch_or_masks_an_exit() {
+        let base = temp_dir();
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = MetadataStore::from_base(&base);
+        let state =
+            test_state_with_backend_and_metadata(false, test_pty_backend(), Some(metadata.clone()));
+        let mut lair = Lair::new("kept", "/".into());
+        let id = lair.dojos[0].default_focus;
+        let pane = lair.dojos[0].root.find_splint_mut(id).unwrap();
+        pane.last_incarnation = Some(5);
+        pane.state = SplintState::Running;
+        let build = |lair| {
+            let mut topology = Topology::new();
+            topology.insert_lair_at(topology.revision(), lair).unwrap();
+            topology
+        };
+        let size = TopologyDocument::from_topology(&build(lair.clone()))
+            .unwrap()
+            .encode()
+            .unwrap()
+            .len();
+        lair.dojos[0].root.find_splint_mut(id).unwrap().cwd = format!(
+            "/{}",
+            "a".repeat(splinterm_core::MAX_TOPOLOGY_DOCUMENT_BYTES - size)
+        )
+        .into();
+        let topology = build(lair);
+        persist_topology(&state, &topology).await.unwrap();
+        let before = metadata.load().unwrap().unwrap();
+        assert_eq!(
+            before.encode().unwrap().len(),
+            splinterm_core::MAX_TOPOLOGY_DOCUMENT_BYTES
+        );
+        let revision = topology.revision();
+        install_topology(&state, topology).await;
+        let error = trusted_request(
+            &state,
+            82,
+            Request::CreateLair {
+                expected_topology_revision: revision,
+                name: "no room".into(),
+                launch: test_launch(&["/bin/sh", "-c", "true"]),
+                generated_name: false,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        assert_eq!(state.spawn_attempts.load(Ordering::SeqCst), 0);
+        assert!(finalize_exit_if_current(&state, id, 5, 127).await);
+        assert_eq!(
+            state.topology.read().await.find_splint(id).unwrap().state,
+            SplintState::Exited(127)
+        );
+        assert_eq!(metadata.load().unwrap().unwrap(), before);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn full_dojo_rejects_a_split_before_spawning() {
+        use splinterm_core::{Axis, MAX_SPLINTS_PER_DOJO, SplitRatio, SplitSide};
+        let base = temp_dir();
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let state = test_state_with_backend_and_metadata(
+            false,
+            test_pty_backend(),
+            Some(MetadataStore::from_base(&base)),
+        );
+        let mut topology = Topology::new();
+        let id = topology.create_lair("full", "/tmp".into()).unwrap().dojos[0].default_focus;
+        let ratio = SplitRatio::new(500).unwrap();
+        let mut queue = std::collections::VecDeque::from([id]);
+        for _ in 1..MAX_SPLINTS_PER_DOJO {
+            let target = queue.pop_front().unwrap();
+            let pane = Splint::shell("/tmp".into());
+            queue.extend([target, pane.id]);
+            topology
+                .split_splint(target, pane, Axis::Horizontal, SplitSide::Second, ratio)
+                .unwrap();
+        }
+        persist_topology(&state, &topology).await.unwrap();
+        install_topology(&state, topology.clone()).await;
+        let error = trusted_request(
+            &state,
+            82,
+            Request::SplitSplint {
+                expected_topology_revision: topology.revision(),
+                target_splint_id: id,
+                axis: Axis::Horizontal,
+                side: SplitSide::Second,
+                ratio,
+                launch: test_launch(&["/bin/sh", "-c", "true"]),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::ResourceLimit);
+        assert_eq!(state.spawn_attempts.load(Ordering::SeqCst), 0);
+        assert_eq!(*state.topology.read().await, topology);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_catalog_cannot_replace_the_readable_copy() {
+        let base = temp_dir();
+        std::fs::create_dir(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let metadata = MetadataStore::from_base(&base);
+        let state =
+            test_state_with_backend_and_metadata(false, test_pty_backend(), Some(metadata.clone()));
+        let mut topology = Topology::new();
+        topology.create_lair("kept", "/tmp".into()).unwrap();
+        persist_topology(&state, &topology).await.unwrap();
+        let before = metadata.load().unwrap().unwrap();
+        topology
+            .create_lair(
+                "huge",
+                format!(
+                    "/{}",
+                    "a".repeat(splinterm_core::MAX_TOPOLOGY_DOCUMENT_BYTES)
+                )
+                .into(),
+            )
+            .unwrap();
+        assert_eq!(
+            persist_topology(&state, &topology).await.unwrap_err().code,
+            ErrorCode::ResourceLimit
+        );
+        assert_eq!(metadata.load().unwrap().unwrap(), before);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn persistent_create_compacts_full_inactive_history_atomically() {
+    async fn persistent_create_preserves_existing_history_past_the_old_limit() {
         let base = temp_dir();
         std::fs::create_dir(&base).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -19359,7 +19569,7 @@ mod tests {
             test_state_with_backend_and_metadata(false, test_pty_backend(), Some(metadata.clone()));
         {
             let mut topology = state.topology.write().await;
-            for index in 0..MAX_PERSISTENT_LAIRS {
+            for index in 0..300 {
                 let lair = topology
                     .create_lair(format!("history-{index}"), PathBuf::from("/tmp"))
                     .unwrap()
@@ -19371,7 +19581,6 @@ mod tests {
         }
         let before = state.topology.read().await.clone();
         persist_topology(&state, &before).await.unwrap();
-        let retired = bounded_history_retirement(&before).unwrap().unwrap();
         let expected = before.revision();
         state
             .topology_save_failure_countdown
@@ -19412,8 +19621,13 @@ mod tests {
             panic!("persistent create response was not returned");
         };
         let topology = state.topology.read().await;
-        assert_eq!(topology.lairs().count(), MAX_PERSISTENT_LAIRS);
-        assert!(topology.lairs().all(|current| current.id != retired));
+        assert_eq!(topology.lairs().count(), 301);
+        let reloaded = metadata.load().unwrap().unwrap().into_topology().unwrap();
+        assert_eq!(reloaded.lairs().count(), 301);
+        for original in before.lairs() {
+            assert_eq!(topology.find_lair(original.id), Some(original));
+            assert_eq!(reloaded.find_lair(original.id), Some(original));
+        }
         assert!(topology.lairs().any(|current| current.id == lair.id));
         let splint_id = lair.dojos[0].default_focus;
         drop(topology);
@@ -19504,6 +19718,47 @@ mod tests {
         drop(slot);
         assert!(!registry.at_capacity());
         assert!(registry.reserve().is_some());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn full_registry_reclaims_a_finished_screen_without_dropping_its_layout() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let id = exited_splint(&state, 13).await;
+        let before = state.topology.read().await.clone();
+        let _held: Vec<_> = (0..MAX_LIVE_SPLINTS - 1)
+            .map(|_| state.retiring.hold())
+            .collect();
+        assert!(state.runtimes.lock().await.at_capacity());
+        assert_eq!(state.runtimes.lock().await.live_count(), 0);
+        let Response::LairCreated { lair, .. } = trusted_request(
+            &state,
+            83,
+            Request::CreateLair {
+                expected_topology_revision: before.revision(),
+                name: "next".into(),
+                launch: test_launch(&["/bin/sh", "-c", "true"]),
+                generated_name: false,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("launch was not admitted")
+        };
+        assert!(state.runtimes.lock().await.handle(id).is_none());
+        assert_eq!(
+            state.topology.read().await.find_splint(id),
+            before.find_splint(id)
+        );
+        wait_for_splint_state(&state, lair.dojos[0].default_focus, SplintState::Exited(0)).await;
+        let (incarnation, _) =
+            start_exited_splint(&state, id, &test_launch(&["/bin/sh", "-c", "exit 13"]))
+                .await
+                .unwrap();
+        assert_ne!(
+            Some(incarnation),
+            before.find_splint(id).unwrap().last_incarnation
+        );
+        wait_for_splint_state(&state, id, SplintState::Exited(13)).await;
     }
 
     // Every creation path reserves registry capacity before spawning, so a
@@ -20883,7 +21138,7 @@ mod tests {
                     .is_none(),
                 removed
             );
-            assert!(!state.generated_lairs.lock().unwrap().contains(&lair.id));
+            assert!(!state.generated_lairs.lock().unwrap().contains_key(&lair.id));
         }
         reap_all(&state).await;
     }
@@ -23691,7 +23946,7 @@ mod tests {
         };
         let dojo_id = lair.dojos[0].id;
         assert!(state.plain_dojos.lock().unwrap().contains_key(&dojo_id));
-        assert!(state.generated_lairs.lock().unwrap().contains(&lair.id));
+        assert!(state.generated_lairs.lock().unwrap().contains_key(&lair.id));
         let handle = state
             .runtimes
             .lock()
@@ -23832,7 +24087,7 @@ mod tests {
                 .generated_lairs
                 .lock()
                 .unwrap()
-                .iter()
+                .keys()
                 .copied()
                 .collect::<Vec<_>>(),
             [plain_lair]

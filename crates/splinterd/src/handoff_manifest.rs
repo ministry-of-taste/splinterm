@@ -1738,9 +1738,8 @@ mod tests {
             Err(ManifestError::InvalidBounds)
         ));
 
-        // 64 persistent Lairs plus transient ones is a legal session, so only the
-        // Splint bound may limit Lairs and Dojos.
-        let mut many_lairs = with_splint_count(splinterm_core::MAX_PERSISTENT_LAIRS + 1);
+        // Workspaces have no separate count limit in a handoff.
+        let mut many_lairs = with_splint_count(65);
         for splint in &mut many_lairs.splints {
             splint.lair_id = LairId::new();
             splint.dojo_id = DojoId::new();

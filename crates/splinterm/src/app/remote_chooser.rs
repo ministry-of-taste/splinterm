@@ -42,6 +42,7 @@ fn remote_dojos_row_for(catalog: &Result<RemoteCatalog>) -> Option<SessionPicker
         working_directory: String::new(),
         pane_count: 0,
         running_pane_count: 0,
+        restore: false,
         agent: None,
     })
 }
@@ -258,7 +259,7 @@ impl LauncherSurface for WindowLauncher {
         };
         let profile = match decision {
             Some(SessionPickerDecision::Open(index)) => Some(chosen_profile(&names, index)?),
-            Some(SessionPickerDecision::New) | None => None,
+            Some(SessionPickerDecision::New | SessionPickerDecision::Restore { .. }) | None => None,
         };
         if profile.is_some() {
             self.last_profile.clone_from(&profile);
@@ -323,7 +324,7 @@ impl LauncherSurface for WindowLauncher {
             return Ok(Phase::Closed);
         };
         let choice = match decision {
-            None => DojoChoice::Back,
+            None | Some(SessionPickerDecision::Restore { .. }) => DojoChoice::Back,
             Some(SessionPickerDecision::New) => DojoChoice::New,
             Some(SessionPickerDecision::Open(index)) => DojoChoice::Open(index),
         };

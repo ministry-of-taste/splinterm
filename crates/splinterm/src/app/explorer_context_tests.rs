@@ -11,67 +11,78 @@ async fn routed(
     routed_with(|_| command, replies).await
 }
 
-async fn routed_with(
-    command: impl FnOnce(&TopologyManagerState) -> WindowTopologyCommand,
+async fn scripted_peer(
     replies: Vec<Response>,
-) -> (Vec<Request>, Vec<WindowTopologyUpdate>) {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        let (client, server) = tokio::io::duplex(65536);
-        let (finished, finish) = tokio::sync::oneshot::channel();
-        let peer = tokio::spawn(async move {
-            let (mut reader, mut writer) = tokio::io::split(server);
+) -> (
+    Connection,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<Vec<Request>>,
+) {
+    let (client, server) = tokio::io::duplex(65536);
+    let (finished, finish) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let (mut reader, mut writer) = tokio::io::split(server);
+        let size = reader.read_u32().await.unwrap() as usize;
+        let mut bytes = vec![0; size];
+        reader.read_exact(&mut bytes).await.unwrap();
+        assert!(matches!(
+            serde_json::from_slice::<ClientFrame>(&bytes).unwrap(),
+            ClientFrame::Hello { .. }
+        ));
+        writer
+            .write_all(
+                &splinterm_protocol::encode_frame(&ServerFrame::Hello {
+                    version: PROTOCOL_VERSION,
+                    limits: ServerLimits::default(),
+                    development_terminal_access: false,
+                    daemon_hostname: None,
+                    daemon_generation: 1,
+                })
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let mut requests = Vec::new();
+        for result in replies {
             let size = reader.read_u32().await.unwrap() as usize;
             let mut bytes = vec![0; size];
             reader.read_exact(&mut bytes).await.unwrap();
-            assert!(matches!(
-                serde_json::from_slice::<ClientFrame>(&bytes).unwrap(),
-                ClientFrame::Hello { .. }
-            ));
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = serde_json::from_slice(&bytes).unwrap()
+            else {
+                panic!("expected request")
+            };
+            requests.push(request);
             writer
                 .write_all(
-                    &splinterm_protocol::encode_frame(&ServerFrame::Hello {
-                        version: PROTOCOL_VERSION,
-                        limits: ServerLimits::default(),
-                        development_terminal_access: false,
-                        daemon_hostname: None,
-                        daemon_generation: 1,
+                    &splinterm_protocol::encode_frame(&ServerFrame::Response {
+                        request_id,
+                        result,
                     })
                     .unwrap(),
                 )
                 .await
                 .unwrap();
-            let mut requests = Vec::new();
-            for result in replies {
-                let size = reader.read_u32().await.unwrap() as usize;
-                let mut bytes = vec![0; size];
-                reader.read_exact(&mut bytes).await.unwrap();
-                let ClientFrame::Request {
-                    request_id,
-                    request,
-                    ..
-                } = serde_json::from_slice(&bytes).unwrap()
-                else {
-                    panic!("expected request")
-                };
-                requests.push(request);
-                writer
-                    .write_all(
-                        &splinterm_protocol::encode_frame(&ServerFrame::Response {
-                            request_id,
-                            result,
-                        })
-                        .unwrap(),
-                    )
-                    .await
-                    .unwrap();
-            }
-            let _ = finish.await;
-            requests
-        });
-        let (reader, writer) = tokio::io::split(client);
-        let mut connection = Connection::connect_remote_interactive_transport(reader, writer)
-            .await
-            .unwrap();
+        }
+        let _ = finish.await;
+        requests
+    });
+    let (reader, writer) = tokio::io::split(client);
+    let connection = Connection::connect_remote_interactive_transport(reader, writer)
+        .await
+        .unwrap();
+    (connection, finished, peer)
+}
+
+async fn routed_with(
+    command: impl FnOnce(&TopologyManagerState) -> WindowTopologyCommand,
+    replies: Vec<Response>,
+) -> (Vec<Request>, Vec<WindowTopologyUpdate>) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let (mut connection, finished, peer) = scripted_peer(replies).await;
         let (mut state, unrelated_dojo) = unrelated_state();
         let command = command(&state);
         let (updates, mut receiver) = mpsc::channel(16);
@@ -155,78 +166,214 @@ fn committed() -> Response {
     }
 }
 
-#[tokio::test]
-async fn successful_restore_notifies_explorer_without_attaching() {
-    let (lair, target) = saved();
-    for command in [
-        WindowTopologyCommand::RestoreLair {
+fn started(pane: SplintId, incarnation: u64) -> splinterm_protocol::RestoreLeafResult {
+    splinterm_protocol::RestoreLeafResult {
+        splint_id: pane,
+        incarnation: Some(incarnation),
+        error: None,
+    }
+}
+
+fn preview(lair: &Lair, guard: ExplorerContextTarget) -> LairPromptTarget {
+    explorer_prompt_from_catalog(
+        std::slice::from_ref(lair),
+        guard.topology_revision,
+        guard,
+        LairPromptKind::Restore,
+    )
+    .unwrap()
+}
+
+fn restore_request(pane_id: SplintId) -> Request {
+    Request::RestoreSplint {
+        expected_topology_revision: TopologyRevision::new(8),
+        expected_incarnation: Some(7),
+        splint_id: pane_id,
+    }
+}
+
+fn as_dojo(lair: &Lair, target: ExplorerContextTarget) -> ExplorerContextTarget {
+    ExplorerContextTarget {
+        node: NavigationNodeId::Dojo {
             lair_id: lair.id,
-            expected_topology_revision: target.topology_revision,
-        },
-        WindowTopologyCommand::RestoreDojo {
             dojo_id: lair.dojos[0].id,
-            expected_topology_revision: target.topology_revision,
         },
-    ] {
-        let mut target = target;
-        if let WindowTopologyCommand::RestoreDojo { dojo_id, .. } = &command {
-            target.node = NavigationNodeId::Dojo {
-                lair_id: lair.id,
-                dojo_id: *dojo_id,
-            };
-        }
-        let (_, updates) = routed(
-            target.command(command),
-            vec![
-                catalog(&lair, target),
-                Response::RestoreCompleted {
-                    topology_revision: target.topology_revision,
-                    results: Vec::new(),
-                },
-            ],
+        ..target
+    }
+}
+
+fn restored(pane_id: SplintId) -> Response {
+    Response::RestoreCompleted {
+        topology_revision: TopologyRevision::new(8),
+        results: vec![started(pane_id, 8)],
+    }
+}
+
+#[tokio::test]
+async fn restore_returns_the_actual_restarted_dojo_for_opening() {
+    let (mut lair, target) = saved();
+    let dojo_id = lair.dojos[0].id;
+    let pane_id = lair.dojos[0].default_focus;
+    let dojo_guard = as_dojo(&lair, target);
+    let mut other = splinterm_core::Dojo::with_shell("other", "/tmp".into());
+    let live = other.root.find_splint_mut(other.default_focus).unwrap();
+    live.state = SplintState::Running;
+    live.last_incarnation = Some(1);
+    lair.dojos.insert(0, other);
+    let mut running = lair.clone();
+    let pane = running.dojos[1].root.find_splint_mut(pane_id).unwrap();
+    pane.state = SplintState::Running;
+    pane.last_incarnation = Some(8);
+    for guard in [target, dojo_guard] {
+        let plan = preview(&lair, guard);
+        let (mut connection, finished, peer) =
+            scripted_peer(vec![restored(pane_id), catalog(&running, guard)]).await;
+        let selected = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            restore_and_select(&mut connection, &plan),
         )
+        .await
+        .unwrap()
+        .unwrap();
+        let _ = finished.send(());
+        assert_eq!(
+            peer.await.unwrap(),
+            vec![restore_request(pane_id), Request::ListLairs]
+        );
+        let selected = ManagedWindowOpen::persistent(selected);
+        assert_eq!(selected.identity.lair_id, lair.id);
+        assert_eq!(selected.identity.dojo_id, dojo_id);
+        assert_eq!(selected.dojo, running.dojos[1]);
+        assert!(selected.remember);
+    }
+}
+
+#[tokio::test]
+async fn restore_never_redirects_to_a_changed_or_exited_pane() {
+    let (lair, target) = saved();
+    let plan = preview(&lair, as_dojo(&lair, target));
+    let pane_id = lair.dojos[0].default_focus;
+    for (revision, incarnation, state) in [
+        (8, 8, SplintState::Exited(1)),
+        (9, 8, SplintState::Running),
+        (8, 9, SplintState::Running),
+    ] {
+        let mut current = lair.clone();
+        let pane = current.dojos[0].root.find_splint_mut(pane_id).unwrap();
+        pane.state = state;
+        pane.last_incarnation = Some(incarnation);
+        let (mut connection, finished, peer) = scripted_peer(vec![
+            restored(pane_id),
+            Response::Lairs {
+                topology_revision: TopologyRevision::new(revision),
+                lairs: vec![current],
+            },
+        ])
         .await;
-        assert!(matches!(
-            updates.as_slice(),
-            [WindowTopologyUpdate::LairExplorerInvalidated]
-        ));
-        assert!(
-            !updates
-                .iter()
-                .any(|update| matches!(update, WindowTopologyUpdate::TabFailed { .. }))
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            restore_and_select(&mut connection, &plan),
+        )
+        .await
+        .unwrap();
+        let _ = finished.send(());
+        assert!(result.is_err());
+        assert_eq!(
+            peer.await.unwrap(),
+            vec![restore_request(pane_id), Request::ListLairs]
         );
     }
 }
 
 #[tokio::test]
+async fn restore_does_not_start_an_additional_pane_that_exited_during_confirmation() {
+    let (mut lair, target) = saved();
+    let mut other = splinterm_core::Dojo::with_shell("other", "/tmp".into());
+    let live = other.root.find_splint_mut(other.default_focus).unwrap();
+    live.state = SplintState::Running;
+    live.last_incarnation = Some(6);
+    lair.dojos.push(other);
+    let plan = preview(&lair, target);
+    let id = lair.dojos[1].default_focus;
+    lair.dojos[1].root.find_splint_mut(id).unwrap().state = SplintState::Exited(0);
+    let (requests, updates) = routed(
+        target.command(WindowTopologyCommand::RestoreLayout(Box::new(plan))),
+        vec![catalog(&lair, target)],
+    )
+    .await;
+    assert_eq!(requests, vec![Request::ListLairs]);
+    assert!(matches!(
+        updates.as_slice(),
+        [WindowTopologyUpdate::TabFailed { .. }]
+    ));
+}
+
+#[tokio::test]
+async fn partial_restore_reports_the_failure_instead_of_claiming_success() {
+    let (mut lair, target) = saved();
+    let pane_id = lair.dojos[0].default_focus;
+    let (other, _) = saved();
+    let failed_id = other.dojos[0].default_focus;
+    lair.dojos.extend(other.dojos);
+    let (requests, updates) = routed(
+        target.command(WindowTopologyCommand::RestoreLayout(Box::new(preview(
+            &lair, target,
+        )))),
+        vec![
+            catalog(&lair, target),
+            restored(pane_id),
+            Response::RestoreCompleted {
+                topology_revision: target.topology_revision,
+                results: vec![splinterm_protocol::RestoreLeafResult {
+                    splint_id: failed_id,
+                    incarnation: None,
+                    error: Some(splinterm_protocol::ProtocolError::new(
+                        ErrorCode::ResourceLimit,
+                        "test error",
+                    )),
+                }],
+            },
+        ],
+    )
+    .await;
+    assert_eq!(
+        requests,
+        vec![
+            Request::ListLairs,
+            restore_request(pane_id),
+            restore_request(failed_id)
+        ]
+    );
+    assert!(
+        matches!(updates.as_slice(), [WindowTopologyUpdate::TabFailed { message, .. }]
+        if message.contains("1 failed"))
+    );
+}
+
+#[tokio::test]
 async fn restore_rejects_invalid_acknowledgement_without_success_notification() {
-    let (lair, target) = saved();
-    for command in [
-        WindowTopologyCommand::RestoreLair {
-            lair_id: lair.id,
-            expected_topology_revision: target.topology_revision,
-        },
-        WindowTopologyCommand::RestoreDojo {
-            dojo_id: lair.dojos[0].id,
-            expected_topology_revision: target.topology_revision,
-        },
-    ] {
-        let mut target = target;
-        if let WindowTopologyCommand::RestoreDojo { dojo_id, .. } = &command {
-            target.node = NavigationNodeId::Dojo {
-                lair_id: lair.id,
-                dojo_id: *dojo_id,
-            };
+    let (lair, guard) = saved();
+    for target in [guard, as_dojo(&lair, guard)] {
+        for ack in [
+            committed(),
+            restored(SplintId::new()),
+            Response::RestoreCompleted {
+                topology_revision: guard.topology_revision,
+                results: vec![],
+            },
+        ] {
+            let (_, updates) = routed(
+                target.command(WindowTopologyCommand::RestoreLayout(Box::new(preview(
+                    &lair, target,
+                )))),
+                vec![catalog(&lair, target), ack],
+            )
+            .await;
+            assert!(matches!(
+                updates.as_slice(),
+                [WindowTopologyUpdate::TabFailed { .. }]
+            ));
         }
-        let (_, updates) = routed(
-            target.command(command),
-            vec![catalog(&lair, target), committed()],
-        )
-        .await;
-        assert!(matches!(
-            updates.as_slice(),
-            [WindowTopologyUpdate::TabFailed { .. }]
-        ));
     }
 }
 
@@ -346,14 +493,8 @@ async fn detached_saved_lair_mutations_reach_protocol_without_attaching() {
             committed(),
         ),
         (
-            WindowTopologyCommand::RestoreLair {
-                lair_id: lair.id,
-                expected_topology_revision: target.topology_revision,
-            },
-            Request::RestoreLair {
-                expected_topology_revision: target.topology_revision,
-                lair_id: lair.id,
-            },
+            WindowTopologyCommand::RestoreLayout(Box::new(preview(&lair, target))),
+            restore_request(lair.dojos[0].default_focus),
             Response::RestoreCompleted {
                 topology_revision: TopologyRevision::new(9),
                 results: Vec::new(),
@@ -365,12 +506,13 @@ async fn detached_saved_lair_mutations_reach_protocol_without_attaching() {
             vec![catalog(&lair, target), response],
         )
         .await;
-        let restore = matches!(request, Request::RestoreLair { .. });
+        let restore = matches!(request, Request::RestoreSplint { .. });
         assert_eq!(requests, vec![Request::ListLairs, request]);
         if restore {
+            // An empty acknowledgement is not a successful restore.
             assert!(matches!(
                 updates.as_slice(),
-                [WindowTopologyUpdate::LairExplorerInvalidated]
+                [WindowTopologyUpdate::TabFailed { message, .. }] if message.contains("expected one restore result")
             ));
         } else {
             assert!(updates.is_empty());
@@ -454,17 +596,11 @@ async fn detached_dojo_rename_and_restore_reach_exact_authoritative_target() {
             },
         ),
         (
-            WindowTopologyCommand::RestoreDojo {
-                dojo_id,
-                expected_topology_revision: target.topology_revision,
-            },
-            Request::RestoreDojo {
-                expected_topology_revision: target.topology_revision,
-                dojo_id,
-            },
+            WindowTopologyCommand::RestoreLayout(Box::new(preview(&lair, target))),
+            restore_request(lair.dojos[0].default_focus),
         ),
     ] {
-        let restore = matches!(request, Request::RestoreDojo { .. });
+        let restore = matches!(request, Request::RestoreSplint { .. });
         let response = if restore {
             Response::RestoreCompleted {
                 topology_revision: target.topology_revision,
@@ -480,9 +616,10 @@ async fn detached_dojo_rename_and_restore_reach_exact_authoritative_target() {
         .await;
         assert_eq!(requests, vec![Request::ListLairs, request]);
         if restore {
+            // An empty acknowledgement is not a successful restore.
             assert!(matches!(
                 updates.as_slice(),
-                [WindowTopologyUpdate::LairExplorerInvalidated]
+                [WindowTopologyUpdate::TabFailed { message, .. }] if message.contains("expected one restore result")
             ));
         } else {
             assert!(updates.is_empty());

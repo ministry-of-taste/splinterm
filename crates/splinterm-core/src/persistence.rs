@@ -16,10 +16,11 @@ const LEGACY_LAIR_SCHEMA_VERSION: u32 = 2;
 const LEGACY_TOPOLOGY_SCHEMA_VERSION_V3: u32 = 3;
 const LEGACY_TOPOLOGY_SCHEMA_VERSION_V4: u32 = 4;
 pub const TOPOLOGY_SCHEMA_VERSION: u32 = 5;
+/// The catalog is bounded by serialized bytes, independent of how its
+/// workspaces, layouts and saved panes are distributed.
 pub const MAX_TOPOLOGY_DOCUMENT_BYTES: usize = 1024 * 1024;
-pub const MAX_PERSISTENT_LAIRS: usize = 64;
-pub const MAX_DOJOS_PER_LAIR: usize = 64;
-pub const MAX_SPLINTS: usize = 256;
+/// A single Dojo must fit in the live process budget when restored.
+pub const MAX_SPLINTS_PER_DOJO: usize = 256;
 pub const MAX_LAYOUT_DEPTH: usize = 32;
 const MAX_NAME_BYTES: usize = 128;
 const MAX_ARGUMENTS: usize = 64;
@@ -221,6 +222,32 @@ impl TopologyDocument {
         Ok(document)
     }
 
+    /// Checks the durable layout before any pending command can run, including
+    /// space for its eventual process identity and worst-case exit status.
+    /// Transient launches have no durable record.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the resulting metadata would be invalid or too large.
+    pub fn check_launch_capacity(
+        topology: &Topology,
+        pending: impl IntoIterator<Item = SplintId>,
+    ) -> Result<(), PersistenceError> {
+        let mut document = Self::from_topology(topology)?;
+        for id in pending {
+            if let Some(pane) = document
+                .lairs
+                .iter_mut()
+                .flat_map(|lair| &mut lair.dojos)
+                .find_map(|dojo| dojo.root.find_splint_mut(id))
+            {
+                pane.last_incarnation = Some(u64::MAX);
+                pane.state = SplintState::Exited(i32::MIN);
+            }
+        }
+        document.encode().map(|_| ())
+    }
+
     /// Decodes and validates current metadata or migrates supported legacy schemas.
     ///
     /// # Errors
@@ -272,7 +299,13 @@ impl TopologyDocument {
     /// Returns an error when validation or serialization fails.
     pub fn encode(&self) -> Result<Vec<u8>, PersistenceError> {
         self.validate()?;
-        serde_json::to_vec(self).map_err(|error| PersistenceError::Encode(error.to_string()))
+        let bytes = serde_json::to_vec(self)
+            .map_err(|error| PersistenceError::Encode(error.to_string()))?;
+        // Never replace the last readable catalog with one decode would reject.
+        if bytes.len() > MAX_TOPOLOGY_DOCUMENT_BYTES {
+            return Err(PersistenceError::DocumentTooLarge);
+        }
+        Ok(bytes)
     }
 
     /// Converts validated metadata into an in-memory Topology.
@@ -300,15 +333,10 @@ impl TopologyDocument {
         if self.schema_version != TOPOLOGY_SCHEMA_VERSION {
             return Err(PersistenceError::UnsupportedVersion(self.schema_version));
         }
-        if self.lairs.len() > MAX_PERSISTENT_LAIRS {
-            return Err(PersistenceError::CollectionTooLarge("Lairs"));
-        }
-
         let mut lair_ids = HashSet::new();
         let mut lair_names = HashSet::new();
         let mut dojo_ids = HashSet::new();
         let mut splint_ids = HashSet::new();
-        let mut splint_count = 0;
         for lair in &self.lairs {
             validate_name(&lair.name, "Lair name")?;
             if let Some(provenance) = &lair.provenance {
@@ -325,9 +353,6 @@ impl TopologyDocument {
             if !lair_names.insert(lair.name.as_str()) {
                 return Err(PersistenceError::DuplicateLairName);
             }
-            if lair.dojos.len() > MAX_DOJOS_PER_LAIR {
-                return Err(PersistenceError::CollectionTooLarge("Dojos"));
-            }
             for dojo in &lair.dojos {
                 validate_name(&dojo.name, "Dojo name")?;
                 if !dojo_ids.insert(dojo.id) {
@@ -336,6 +361,7 @@ impl TopologyDocument {
                 if dojo.root.find_splint(dojo.default_focus).is_none() {
                     return Err(PersistenceError::InvalidDojoDefaultFocus);
                 }
+                let mut splint_count = 0;
                 validate_tree(&dojo.root, 1, &mut splint_count, &mut splint_ids)?;
             }
         }
@@ -369,7 +395,7 @@ fn validate_tree(
     match node {
         LayoutNode::Leaf(splint) => {
             *count += 1;
-            if *count > MAX_SPLINTS {
+            if *count > MAX_SPLINTS_PER_DOJO {
                 return Err(PersistenceError::CollectionTooLarge("Splints"));
             }
             if !ids.insert(splint.id) {
@@ -874,7 +900,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_ids_invalid_ratios_and_oversized_collections() {
+    fn rejects_duplicate_ids_and_invalid_ratios() {
         let mut value = valid_v3_document();
         let duplicate = value["lairs"][0].clone();
         value["lairs"].as_array_mut().unwrap().push(duplicate);
@@ -886,14 +912,62 @@ mod tests {
             "Branch": {"axis": "Horizontal", "ratio": 0, "first": leaf.clone(), "second": leaf}
         });
         assert!(matches!(decode(&value), Err(PersistenceError::Decode(_))));
+    }
 
-        let mut value = valid_v3_document();
-        let lair = value["lairs"][0].clone();
-        value["lairs"] = Value::Array(vec![lair; MAX_PERSISTENT_LAIRS + 1]);
+    #[test]
+    fn saved_layouts_share_a_byte_budget_not_a_workspace_or_process_count() {
+        let mut topology = Topology::new();
+        for index in 0..300 {
+            topology
+                .create_lair(format!("work-{index}"), "/tmp".into())
+                .unwrap();
+        }
+        let first = topology.lairs().next().unwrap().id;
+        for index in 2..=70 {
+            topology
+                .new_dojo_at(
+                    topology.revision(),
+                    first,
+                    Dojo::with_shell(format!("Dojo {index}"), "/tmp".into()),
+                )
+                .unwrap();
+        }
+        let document = TopologyDocument::from_topology(&topology).unwrap();
+        let bytes = document.encode().unwrap();
+        let loaded = TopologyDocument::decode(&bytes).unwrap();
+        assert_eq!(loaded, document);
+        assert_eq!(loaded.lairs.len(), 300);
         assert_eq!(
-            decode(&value),
-            Err(PersistenceError::CollectionTooLarge("Lairs"))
+            loaded
+                .into_topology()
+                .unwrap()
+                .find_lair(first)
+                .unwrap()
+                .dojos
+                .len(),
+            70
         );
+    }
+
+    #[test]
+    fn encoding_obeys_the_same_byte_limit_as_decoding() {
+        let mut topology = Topology::new();
+        topology.create_lair("room", "/tmp".into()).unwrap();
+        let mut document = TopologyDocument::from_topology(&topology).unwrap();
+        let padding = MAX_TOPOLOGY_DOCUMENT_BYTES - document.encode().unwrap().len();
+        let cwd = format!("/tmp{}", "a".repeat(padding));
+        let set_cwd = |document: &mut TopologyDocument, path: String| {
+            let LayoutNode::Leaf(splint) = &mut document.lairs[0].dojos[0].root else {
+                unreachable!()
+            };
+            splint.cwd = path.into();
+        };
+        set_cwd(&mut document, cwd.clone());
+        let bytes = document.encode().unwrap();
+        assert_eq!(bytes.len(), MAX_TOPOLOGY_DOCUMENT_BYTES);
+        assert_eq!(TopologyDocument::decode(&bytes).unwrap(), document);
+        set_cwd(&mut document, cwd + "b");
+        assert_eq!(document.encode(), Err(PersistenceError::DocumentTooLarge));
     }
 
     #[test]

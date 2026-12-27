@@ -1939,17 +1939,6 @@ pub(in crate::app) const fn terminal_grid_limits(
     }
 }
 
-pub(in crate::app) async fn prepare_live_pane(
-    factory: &ConnectionFactory,
-    config: &AppConfig,
-    splint_id: SplintId,
-    image_cache: SharedImageContentCache,
-    claim_control: bool,
-) -> Result<PreparedPane> {
-    prepare_live_pane_at_incarnation(factory, config, splint_id, None, image_cache, claim_control)
-        .await
-}
-
 pub(in crate::app) async fn prepare_live_pane_at_incarnation(
     factory: &ConnectionFactory,
     config: &AppConfig,

@@ -71,7 +71,7 @@ splinterm-xdg-terminal-exec
 Start something recognizable (like `htop` or a dev server), then close the window. Your shell keeps running in `splinterd`. Bring it back anytime with the native picker:
 
 ```bash
-splinterm dojos   # pick a running Dojo or start a new terminal
+splinterm dojos   # open a live Dojo, review a saved layout, or start fresh
 splinterm reopen  # jump straight back to the last running Dojo
 ```
 

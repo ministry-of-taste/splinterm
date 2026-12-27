@@ -42,9 +42,12 @@ splinterm window --lair-id L --dojo-id D
 ```
 
 `dojos`, `reopen`, `window`, and `launch` are graphical human workflows.
-`sessions` remains a compatibility alias for `dojos`. A
-Window is disposable and may hold multiple client-local Dojo tabs; these commands
-do not make compositor operations part of the machine API.
+`sessions` remains a compatibility alias for `dojos`. In `dojos`, select a
+running Dojo to attach or a **restore** row to review its stopped panes and
+explicitly restart them. The restored layout opens when ready. `reopen`
+remains a shortcut for running work only. A Window is disposable and may
+hold multiple client-local Dojo tabs. Compositor operations remain outside
+the machine API.
 
 ## Topology inspection
 

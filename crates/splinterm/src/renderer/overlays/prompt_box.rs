@@ -60,6 +60,8 @@ pub(crate) struct DojoPromptLayout {
     pub(crate) body: Rect,
     /// How many body lines `body` holds.
     pub(crate) lines: usize,
+    /// Restore previews paginate against the actual Window height.
+    pub(crate) pages: usize,
     /// A rename's field.
     pub(crate) input: Option<Rect>,
     /// Cancel, or a preview's or notice's lone Close.
@@ -179,7 +181,11 @@ pub(crate) fn dojo_prompt_metrics(
         );
         let maximum = usize::try_from(body.width / cell_width).unwrap_or(usize::MAX);
         let (_, source) = state.title_and_body();
-        body_lines(&source, maximum, usize::MAX).len()
+        if matches!(state, DojoPromptUi::RestoreLair(_)) {
+            restore_lines(&source, maximum).len()
+        } else {
+            body_lines(&source, maximum, usize::MAX).len()
+        }
     };
     Ok(DojoPromptMetrics {
         button_width,
@@ -252,6 +258,11 @@ pub(crate) fn dojo_prompt_layout(
         panel,
         body,
         lines,
+        pages: if matches!(state, DojoPromptUi::RestoreLair(_)) {
+            metrics.body_lines.div_ceil(lines.max(1)).max(1)
+        } else {
+            1
+        },
         input: None,
         cancel: None,
         terminate: None,
@@ -509,6 +520,46 @@ fn body_lines(body: &str, maximum: usize, budget: usize) -> Vec<BodyLine> {
     lines
 }
 
+/// A confirmation must expose every recipe. Keep short rows aligned, but
+/// give long entries the full width and wrap even a single long argument.
+/// Measurement and painting use the same lines, including on narrow screens.
+fn restore_lines(source: &str, maximum: usize) -> Vec<BodyLine> {
+    fn append(lines: &mut Vec<BodyLine>, value: &str, maximum: usize, primary: bool) {
+        let mut text = String::new();
+        let mut used = 0_usize;
+        for ch in value.chars() {
+            let width = ch.width().unwrap_or(0).min(2);
+            if used > 0 && used.saturating_add(width) > maximum {
+                lines.push(BodyLine::Text {
+                    text: std::mem::take(&mut text),
+                    primary,
+                });
+                used = 0;
+            }
+            text.push(ch);
+            used = used.saturating_add(width);
+        }
+        lines.push(BodyLine::Text { text, primary });
+    }
+    let rows = body_lines(source, maximum, usize::MAX);
+    let widths = column_cells(&rows, maximum);
+    let mut lines = Vec::new();
+    for row in rows {
+        if let BodyLine::Row([dojo, command, directory]) = &row
+            && [dojo, command, directory]
+                .iter()
+                .zip(widths)
+                .any(|(value, width)| cells(value) > width)
+        {
+            append(&mut lines, &format!("{dojo} · {directory}"), maximum, false);
+            append(&mut lines, command, maximum, true);
+        } else {
+            lines.push(row);
+        }
+    }
+    lines
+}
+
 /// Each table column's width in cells within `maximum`: the Dojo and the
 /// Splint as wide as their widest entry, at most a quarter and a third of
 /// the line; the directory takes the rest.
@@ -559,12 +610,21 @@ fn paint_body(
     body: Rect,
     source: &str,
     budget: usize,
+    restore_page: Option<usize>,
 ) -> Result<()> {
     let (cell_width, _) = painter.cell(ChromeTextStyle::Regular)?;
     let cell_width = cell_width.max(1);
     let maximum = usize::try_from(body.width / cell_width).unwrap_or(usize::MAX);
     let line_height = painter.scaled(PROMPT_LINE_HEIGHT);
-    let lines = body_lines(source, maximum, budget);
+    let lines = if let Some(page) = restore_page {
+        restore_lines(source, maximum)
+            .into_iter()
+            .skip(page.saturating_mul(budget))
+            .take(budget)
+            .collect()
+    } else {
+        body_lines(source, maximum, budget)
+    };
     let columns = column_cells(&lines, maximum);
     let to_px = |cells: usize| {
         u32::try_from(cells)
@@ -798,19 +858,42 @@ pub(crate) fn paint_dojo_prompt(
     let cell = painter.box_cell()?;
     let (title, body) = state.title_and_body();
     // A rename names what it renames in the frame, cut at its end.
-    let target = state.rename_target();
+    let restore_page = match state {
+        DojoPromptUi::RestoreLair(prompt) => Some(prompt.page(layout.pages)),
+        _ => None,
+    };
+    let target = restore_page
+        .filter(|_| layout.pages > 1)
+        .map(|page| format!("{}/{}", page + 1, layout.pages))
+        .or_else(|| state.rename_target());
     let right_label = target.as_deref().into_iter().collect::<Vec<_>>();
     let chrome = ChromeBox {
         title,
         right_label: &right_label,
         right_active: None,
-        legend: prompt_legend(state),
+        legend: if layout.pages > 1 {
+            &[
+                ("pg↑↓", "page"),
+                ("←→", "choose"),
+                ("↵", "select"),
+                ("esc", "cancel"),
+            ]
+        } else {
+            prompt_legend(state)
+        },
     }
     .layout(painter.buffer_rect(layout.panel), scale_120, cell);
     chrome.paint_surface(&mut painter, &palette);
     if layout.lines > 0 {
         let body_rect = painter.buffer_rect(layout.body);
-        paint_body(&mut painter, &palette, body_rect, &body, layout.lines)?;
+        paint_body(
+            &mut painter,
+            &palette,
+            body_rect,
+            &body,
+            layout.lines,
+            restore_page,
+        )?;
     }
     if let (Some(value), Some(input)) = (state.input(), layout.input) {
         let input = painter.buffer_rect(input);
@@ -951,6 +1034,67 @@ mod tests {
     /// to four and twelve; the buttons match, sit right-aligned 10 px apart
     /// with Cancel first, and are hit half-open. A Window too small for a
     /// prompt gets none.
+    #[test]
+    fn restore_pages_keep_every_recipe_and_reset_consent() {
+        let mut target = lair_target();
+        let argument = "真".repeat(90);
+        let command = format!("/opt/tools/build {argument} --last");
+        target.preview = format!("saved\nwork\t{command}\t/srv/checkout\nlast\tend\t/tmp");
+        let mut state = DojoPromptUi::restore_lair(target);
+        let (_, source) = state.title_and_body();
+        let lines = restore_lines(&source, 24);
+        let recipes = lines
+            .iter()
+            .filter_map(|line| match line {
+                BodyLine::Text {
+                    text,
+                    primary: true,
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<String>();
+        assert!(recipes.ends_with(&command));
+        assert!(matches!(lines.last(), Some(BodyLine::Row(row)) if row[1] == "end"));
+        let layout = dojo_prompt_layout(
+            CONTENT,
+            &state,
+            DojoPromptMetrics {
+                button_width: 75,
+                body_lines: lines.len(),
+            },
+        )
+        .unwrap();
+        assert!(layout.pages > 1);
+        assert_eq!(layout.pages, lines.len().div_ceil(layout.lines));
+        let DojoPromptUi::RestoreLair(prompt) = &mut state else {
+            unreachable!()
+        };
+        assert!(prompt.move_selection());
+        assert!(prompt.command().is_some());
+        assert!(prompt.turn_page(true, layout.pages));
+        assert!(prompt.command().is_none());
+        assert_eq!(prompt.page(layout.pages), 1);
+        assert_eq!(prompt.page(1), 0);
+        assert!(prompt.turn_page(false, layout.pages));
+        assert!(!prompt.turn_page(false, layout.pages));
+    }
+
+    #[test]
+    fn impossible_whole_lair_restores_are_close_only() {
+        let mut target = lair_target();
+        target
+            .targets
+            .resize(splinterd::MAX_LIVE_SPLINTS + 1, target.targets[0].clone());
+        let state = DojoPromptUi::restore_lair(target);
+        assert!(state.is_preview());
+        assert!(state.title_and_body().1.contains("individual Dojos"));
+        let DojoPromptUi::RestoreLair(mut prompt) = state else {
+            unreachable!()
+        };
+        assert!(!prompt.move_selection());
+        assert!(prompt.command().is_none());
+    }
+
     #[test]
     #[allow(clippy::too_many_lines, reason = "one geometry table and its edges")]
     fn prompts_are_centred_440_wide_with_right_aligned_buttons() {

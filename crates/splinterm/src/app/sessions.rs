@@ -8,13 +8,15 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use splinterm::{
-    SessionPickerDecision, SessionPickerItem, SessionPickerUi, WindowOptions, WindowSurface,
+    ExplorerContextTarget, LairPromptKind, SessionPickerCatalog, SessionPickerDecision,
+    SessionPickerItem, SessionPickerTarget, SessionPickerUi, WindowOptions, WindowSurface,
     config::{AppConfig, ResolvedTheme},
     endpoint::ConnectionFactory,
+    navigation_projection::{NavigationAction, NavigationNodeId},
     remote_launch::hand_off_to_remote_chooser,
     renderer::{self, RendererOptions},
     run_window,
-    session_picker::{SessionEntry, collect_sessions},
+    session_picker::{collect_sessions, dojo_has_fully_running_pane_layout},
 };
 use splinterm_core::{DojoId, LairId, SplintId};
 use splinterm_protocol::{Request, Response};
@@ -23,8 +25,9 @@ use super::{
     remote_chooser::remote_dojos_row,
     session_catalog::{
         GraphicalLairLifetime, graphical_create_request, launch_parameters, recent_dojo_ids,
-        remember_dojo, select_dojo_from, session_picker_item,
+        remember_dojo, select_dojo_from,
     },
+    topology_manager::{explorer_prompt_from_catalog, recent_catalog_from, restore_and_select},
     window::{
         WhileParked, parked_close, parked_deadline, resolved_window_app_id,
         run_live_multipane_window, run_live_multipane_window_with_app_id, run_live_window,
@@ -155,16 +158,41 @@ pub(in crate::app) fn configure_picker_renderer(
 /// Window of its own.
 fn choose_recent_session(
     config: &AppConfig,
-    entries: &[SessionEntry],
+    catalog: SessionPickerCatalog,
+    lairs: Vec<splinterm_core::Lair>,
     remote_row: Option<SessionPickerItem>,
     app_id: Option<String>,
     surface: Option<WindowSurface>,
 ) -> Result<(Option<SessionPickerDecision>, Option<WindowSurface>)> {
-    let mut items = entries.iter().map(session_picker_item).collect::<Vec<_>>();
+    let SessionPickerCatalog {
+        mut items, targets, ..
+    } = catalog;
     items.extend(remote_row);
     let (decision, receiver) = std_mpsc::channel();
     let mut picker = SessionPickerUi::new(items, decision);
-    if entries.is_empty() {
+    let empty = targets.is_empty();
+    picker.set_restore_preview(move |index| {
+        let target = targets.get(index)?;
+        if target.action != NavigationAction::PreviewRestoreDojo {
+            return None;
+        }
+        let guard = ExplorerContextTarget {
+            topology_revision: target.topology_revision,
+            node: NavigationNodeId::Dojo {
+                lair_id: target.lair_id,
+                dojo_id: target.dojo_id,
+            },
+            live_incarnation: None,
+        };
+        explorer_prompt_from_catalog(
+            &lairs,
+            target.topology_revision,
+            guard,
+            LairPromptKind::Restore,
+        )
+        .ok()
+    });
+    if empty {
         // A lone remote row must not displace New as the default choice.
         picker.select_new_row();
     }
@@ -242,15 +270,45 @@ async fn select_reopenable_dojo(
         bail!("splinterd did not return its session list");
     };
     let dojo = select_dojo_from(&lairs, (lair_id, dojo_id))?;
-    let reopenable = collect_sessions(&lairs, &[])
-        .into_iter()
-        .find(|entry| entry.dojo_id == dojo_id)
-        .is_some_and(|entry| entry.reopenable());
     anyhow::ensure!(
-        reopenable,
+        dojo_has_fully_running_pane_layout(&dojo),
         "selected Dojo no longer has a fully running pane layout"
     );
     Ok(dojo)
+}
+
+async fn resolve_recent_choice(
+    factory: &ConnectionFactory,
+    targets: &[SessionPickerTarget],
+    choice: SessionPickerDecision,
+) -> Result<splinterm_core::Dojo> {
+    match choice {
+        SessionPickerDecision::Open(index) => {
+            let target = targets
+                .get(index)
+                .context("invalid Dojo picker selection")?;
+            anyhow::ensure!(
+                target.action == NavigationAction::AttachDojo,
+                "this layout cannot be opened without a restore preview"
+            );
+            select_reopenable_dojo(factory, target.lair_id, target.dojo_id).await
+        }
+        SessionPickerDecision::Restore { target } => {
+            anyhow::ensure!(
+                targets.iter().any(|row| {
+                    row.lair_id == target.lair_id
+                        && Some(row.dojo_id) == target.dojo_id
+                        && row.topology_revision == target.topology_revision
+                        && row.action == NavigationAction::PreviewRestoreDojo
+                }),
+                "restore selection was not in this picker"
+            );
+            let mut connection = factory.connect().await?;
+            let (_, dojo) = restore_and_select(&mut connection, &target).await?;
+            Ok(dojo)
+        }
+        SessionPickerDecision::New => bail!("new terminals have no saved Dojo"),
+    }
 }
 
 pub(in crate::app) async fn run_dojos(config: AppConfig, factory: ConnectionFactory) -> Result<()> {
@@ -276,29 +334,30 @@ pub(in crate::app) async fn run_dojos_from(
             .connect()
             .await
             .context("splinterd is unavailable; start splinterd.service or run splinterd")?;
-        let Response::Lairs { lairs, .. } = connection.request(Request::ListLairs).await? else {
-            bail!("splinterd did not return its session list");
+        let Response::Topology { snapshot } = connection.request(Request::InspectTopology).await?
+        else {
+            bail!("splinterd did not return its topology");
         };
-        Ok(lairs)
+        Ok(snapshot)
     })
     .await?;
-    let WhileParked::Done(lairs) = listed else {
+    let WhileParked::Done(snapshot) = listed else {
         return Ok(());
     };
-    let entries = collect_sessions(&lairs, &recent_dojo_ids(&factory))
-        .into_iter()
-        .filter(SessionEntry::reopenable)
-        .collect::<Vec<_>>();
+    let catalog = recent_catalog_from::<()>(&factory, &snapshot, None)?;
+    let targets = catalog.targets.clone();
+    let lairs = snapshot.topology.lairs().cloned().collect();
+    drop(snapshot);
     // Remote profiles are local configuration, so only a local picker offers them.
     let remote_row = factory.is_local().then(remote_dojos_row).flatten();
-    let remote_row_index = remote_row.is_some().then_some(entries.len());
-    let picker_entries = entries.clone();
+    let remote_row_index = remote_row.is_some().then_some(targets.len());
     let picker_config = config.clone();
     let picker_app_id = app_id.clone();
     let (decision, surface) = tokio::task::spawn_blocking(move || {
         choose_recent_session(
             &picker_config,
-            &picker_entries,
+            catalog,
+            lairs,
             remote_row,
             picker_app_id,
             surface,
@@ -337,15 +396,12 @@ pub(in crate::app) async fn run_dojos_from(
             )
             .await
         }
-        Some(SessionPickerDecision::Open(index)) => {
+        Some(choice) => {
             begin_terminal_window(staged);
-            let selected = entries
-                .get(index)
-                .context("Dojo picker returned an invalid selection")?;
             let selected = while_parked(
                 parked_close(surface.as_ref()),
                 deadline,
-                select_reopenable_dojo(&factory, selected.lair_id, selected.dojo_id),
+                resolve_recent_choice(&factory, &targets, choice),
             )
             .await?;
             let WhileParked::Done(dojo) = selected else {

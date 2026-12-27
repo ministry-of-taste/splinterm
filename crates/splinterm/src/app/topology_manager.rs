@@ -536,8 +536,7 @@ async fn apply_topology_command(
         | WindowTopologyCommand::RenameLair { .. }
         | WindowTopologyCommand::TerminateLair { .. }
         | WindowTopologyCommand::SetLairRetention { .. }
-        | WindowTopologyCommand::RestoreLair { .. }
-        | WindowTopologyCommand::RestoreDojo { .. }
+        | WindowTopologyCommand::RestoreLayout(_)
         | WindowTopologyCommand::RenameDojo { .. }
         | WindowTopologyCommand::TerminateDojo { .. }
         | WindowTopologyCommand::ActivateTab { .. }
@@ -751,6 +750,7 @@ fn picker_catalog(view: NavigationPickerView) -> SessionPickerCatalog {
             working_directory: row.working_directory,
             pane_count: row.pane_count,
             running_pane_count: row.running_pane_count,
+            restore: row.target.action == NavigationAction::PreviewRestoreDojo,
             agent: row.agent,
         });
         targets.push(SessionPickerTarget {
@@ -778,10 +778,14 @@ fn navigation_projection<T>(
     snapshot: &splinterm_protocol::TopologySnapshot,
     current_lair_id: Option<LairId>,
     focused_splint: Option<SplintId>,
-    tabs: &WindowTabSet<T>,
+    tabs: Option<&WindowTabSet<T>>,
 ) -> Result<NavigationProjection> {
-    let attached_dojos = tabs.iter().map(|tab| tab.dojo_id).collect::<Vec<_>>();
-    let active_dojo = tabs.active().map(|tab| tab.dojo_id);
+    let attached_dojos = tabs
+        .into_iter()
+        .flat_map(WindowTabSet::iter)
+        .map(|tab| tab.dojo_id)
+        .collect::<Vec<_>>();
+    let active_dojo = tabs.and_then(WindowTabSet::active).map(|tab| tab.dojo_id);
     NavigationProjection::build(
         snapshot,
         NavigationProjectionContext {
@@ -793,7 +797,7 @@ fn navigation_projection<T>(
                 active_dojo,
                 focused_splint,
                 current_lair: current_lair_id,
-                has_tab_capacity: window_has_tab_capacity(tabs.len()),
+                has_tab_capacity: window_has_tab_capacity(attached_dojos.len()),
             },
             authority: NavigationAuthority {
                 attach: NavigationPermission::Allowed,
@@ -815,7 +819,15 @@ async fn recent_dojo_catalog<T>(
     else {
         bail!("splinterd did not return its topology");
     };
-    let projection = navigation_projection(factory, &snapshot, None, None, tabs)?;
+    recent_catalog_from(factory, &snapshot, Some(tabs))
+}
+
+pub(super) fn recent_catalog_from<T>(
+    factory: &ConnectionFactory,
+    snapshot: &splinterm_protocol::TopologySnapshot,
+    tabs: Option<&WindowTabSet<T>>,
+) -> Result<SessionPickerCatalog> {
+    let projection = navigation_projection(factory, snapshot, None, None, tabs)?;
     Ok(picker_catalog(projection.picker_view(
         NavigationPickerKind::RecentDojos,
         &recent_dojo_ids(factory),
@@ -835,7 +847,7 @@ async fn lair_explorer_view<T>(
     };
     let current_lair = tabs.active().map(|tab| tab.lair_id);
     Ok(
-        navigation_projection(factory, &snapshot, current_lair, focused_splint, tabs)?
+        navigation_projection(factory, &snapshot, current_lair, focused_splint, Some(tabs))?
             .explorer_view(),
     )
 }
@@ -851,7 +863,8 @@ async fn selector_catalog<T>(
     else {
         bail!("splinterd did not return its topology");
     };
-    let projection = navigation_projection(factory, &snapshot, Some(current_lair_id), None, tabs)?;
+    let projection =
+        navigation_projection(factory, &snapshot, Some(current_lair_id), None, Some(tabs))?;
     let representatives = projection
         .lairs
         .iter()
@@ -935,6 +948,123 @@ fn select_live_dojo_from(
         "selected session no longer has a fully running pane layout"
     );
     Ok(dojo)
+}
+
+/// Runtime identities can change without a topology revision. Use the
+/// incarnation guard for each stopped leaf in the preview. A batch restore
+/// would also start panes that exited while the prompt was open.
+async fn restore_previewed_panes(
+    connection: &mut Connection,
+    preview: &LairPromptTarget,
+) -> Result<HashMap<SplintId, u64>> {
+    anyhow::ensure!(
+        preview.targets.len() <= splinterd::MAX_LIVE_SPLINTS,
+        "this layout exceeds the live process budget; restore individual Dojos instead"
+    );
+    let mut seen = HashSet::new();
+    anyhow::ensure!(
+        !preview.targets.is_empty()
+            && preview
+                .targets
+                .iter()
+                .all(|pane| pane.lair_id == preview.lair_id
+                    && preview.dojo_id.is_none_or(|id| id == pane.dojo_id)
+                    && pane.incarnation != 0
+                    && seen.insert(pane.splint_id)),
+        "invalid restore preview"
+    );
+    let mut started = HashMap::new();
+    let mut failures = 0;
+    for pane in &preview.targets {
+        let response = connection
+            .request(Request::RestoreSplint {
+                expected_topology_revision: preview.topology_revision,
+                expected_incarnation: Some(pane.incarnation),
+                splint_id: pane.splint_id,
+            })
+            .await
+            .with_context(|| {
+                format!(
+                    "Started {} of {} panes. Reopen the preview before retrying",
+                    started.len(),
+                    preview.targets.len()
+                )
+            })?;
+        let Response::RestoreCompleted {
+            topology_revision,
+            results,
+        } = response
+        else {
+            bail!("splinterd did not acknowledge the layout restore");
+        };
+        let [result] = results.as_slice() else {
+            bail!("expected one restore result for the selected pane");
+        };
+        anyhow::ensure!(
+            topology_revision == preview.topology_revision && result.splint_id == pane.splint_id,
+            "restore acknowledgement did not match the selected pane"
+        );
+        match (result.incarnation, &result.error) {
+            (Some(incarnation), None) if incarnation != 0 && incarnation != pane.incarnation => {
+                started.insert(pane.splint_id, incarnation);
+            }
+            _ => failures += 1,
+        }
+    }
+    anyhow::ensure!(
+        failures == 0,
+        "Started {} panes. {failures} failed. Check the saved commands and directories, then retry the stopped panes.",
+        started.len()
+    );
+    Ok(started)
+}
+
+/// Open the first Dojo that actually restarted a pane. An already-live
+/// layout elsewhere in the workspace must not steal the selection.
+pub(super) async fn restore_and_select(
+    connection: &mut Connection,
+    preview: &LairPromptTarget,
+) -> Result<(WindowDojoIdentity, splinterm_core::Dojo)> {
+    let started = restore_previewed_panes(connection, preview).await?;
+    let Response::Lairs {
+        lairs,
+        topology_revision,
+    } = connection.request(Request::ListLairs).await?
+    else {
+        bail!("splinterd did not return the restored catalog")
+    };
+    anyhow::ensure!(
+        topology_revision == preview.topology_revision,
+        "layout changed after restore; reopen it from the picker"
+    );
+    let lair = lairs
+        .iter()
+        .find(|lair| lair.lifetime.is_persistent() && lair.id == preview.lair_id)
+        .context("restored workspace disappeared before it could open")?;
+    let dojo_id = preview.targets[0].dojo_id;
+    let dojo = lair
+        .dojos
+        .iter()
+        .find(|dojo| dojo.id == dojo_id)
+        .context("restored layout disappeared before it could open")?;
+    anyhow::ensure!(
+        dojo_has_fully_running_pane_layout(dojo)
+            && preview.targets.iter().all(|target| {
+                lair.dojos
+                    .iter()
+                    .find(|item| item.id == target.dojo_id)
+                    .and_then(|item| item.root.find_splint(target.splint_id))
+                    .is_some_and(|pane| {
+                        matches!(pane.state, SplintState::Running)
+                            && pane.last_incarnation == started.get(&pane.id).copied()
+                    })
+            }),
+        "a restored pane stopped or changed; reopen it from the picker"
+    );
+    Ok((
+        window_dojo_identity(topology_revision, lair, dojo),
+        dojo.clone(),
+    ))
 }
 
 async fn reopenable_dojo(
@@ -1273,25 +1403,34 @@ fn saved_layout_preview(
     restoring: Option<&[MutationTarget]>,
     home: Option<&std::path::Path>,
 ) -> String {
-    /// What a restore launches, from the trusted recipe rather than the
-    /// title the program set: the executable's file name and its arguments,
-    /// or the shell.
+    /// Keep executable paths, argument boundaries and control characters
+    /// visible without allowing a program to inject another row or cell.
     fn recipe(splint: &splinterm_core::Splint) -> String {
-        match splint.command.split_first() {
-            None => "shell".to_owned(),
-            Some((executable, _)) if executable.trim().is_empty() => NOT_RESTORABLE.to_owned(),
-            Some((executable, arguments)) => {
-                let name = std::path::Path::new(executable).file_name().map_or_else(
-                    || executable.clone(),
-                    |name| name.to_string_lossy().into_owned(),
-                );
-                single_line(
-                    &std::iter::once(name.as_str())
-                        .chain(arguments.iter().map(String::as_str))
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                )
+        fn argument(value: &str) -> String {
+            if value.is_empty()
+                || value
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '\\'))
+                || single_line(value) != value
+            {
+                format!("{value:?}")
+            } else {
+                value.to_owned()
             }
+        }
+        match splint.command.first() {
+            None => splint
+                .launch
+                .shell
+                .as_deref()
+                .map_or_else(|| "shell".to_owned(), argument),
+            Some(executable) if executable.trim().is_empty() => NOT_RESTORABLE.to_owned(),
+            Some(_) => splint
+                .command
+                .iter()
+                .map(|arg| argument(arg))
+                .collect::<Vec<_>>()
+                .join(" "),
         }
     }
     fn leaves(
@@ -1668,7 +1807,12 @@ async fn prepare_managed_dojo(
     for splint_id in ids {
         let expected_incarnation = requested_focus
             .filter(|(target, _)| *target == splint_id)
-            .and_then(|(_, incarnation)| incarnation);
+            .and_then(|(_, incarnation)| incarnation)
+            .or_else(|| {
+                dojo.root
+                    .find_splint(splint_id)
+                    .and_then(|pane| pane.last_incarnation)
+            });
         match prepare_live_pane_at_incarnation(
             factory,
             config,
@@ -2025,14 +2169,7 @@ fn validate_explorer_context(
         "Explorer context target is stale"
     );
     let command_revision = match command {
-        WindowTopologyCommand::RestoreLair {
-            expected_topology_revision,
-            ..
-        }
-        | WindowTopologyCommand::RestoreDojo {
-            expected_topology_revision,
-            ..
-        } => *expected_topology_revision,
+        WindowTopologyCommand::RestoreLayout(preview) => preview.topology_revision,
         WindowTopologyCommand::PickerNewDojo {
             topology_revision, ..
         } => *topology_revision,
@@ -2053,12 +2190,22 @@ fn validate_explorer_context(
         .find(|lair| lair.id == lair_id && lair.lifetime.is_persistent())
         .context("captured persistent Lair is absent")?;
     let matches = match (target.node, command) {
+        (node, WindowTopologyCommand::RestoreLayout(preview)) => {
+            let scope = match node {
+                NavigationNodeId::Lair(_) => None,
+                NavigationNodeId::Dojo { dojo_id, .. } => Some(dojo_id),
+                NavigationNodeId::Splint { .. } => bail!("restore requires a Lair or Dojo"),
+            };
+            preview.lair_id == lair_id
+                && preview.dojo_id == scope
+                && preview.targets
+                    == collect_scoped_lair_targets(lair, LairTargetState::Exited, scope)?
+        }
         (
             NavigationNodeId::Lair(id),
             WindowTopologyCommand::RequestLairPrompt { lair_id, .. }
             | WindowTopologyCommand::RenameLair { lair_id, .. }
             | WindowTopologyCommand::SetLairRetention { lair_id, .. }
-            | WindowTopologyCommand::RestoreLair { lair_id, .. }
             | WindowTopologyCommand::PickerNewDojo { lair_id, .. },
         ) => id == *lair_id,
         (NavigationNodeId::Lair(id), WindowTopologyCommand::TerminateLair { lair_id, targets }) => {
@@ -2069,7 +2216,6 @@ fn validate_explorer_context(
             WindowTopologyCommand::RequestDojoPrompt { dojo_id: id, .. }
             | WindowTopologyCommand::RenameDojo { dojo_id: id, .. }
             | WindowTopologyCommand::TerminateDojo { dojo_id: id, .. }
-            | WindowTopologyCommand::RestoreDojo { dojo_id: id, .. }
             | WindowTopologyCommand::CloseTab { dojo_id: id },
         ) => dojo_id == *id && lair.dojos.iter().any(|dojo| dojo.id == dojo_id),
         (
@@ -2176,7 +2322,7 @@ fn live_dojo_targets(lair_id: LairId, dojo: &splinterm_core::Dojo) -> Vec<Mutati
         .collect()
 }
 
-fn explorer_prompt_from_catalog(
+pub(super) fn explorer_prompt_from_catalog(
     lairs: &[splinterm_core::Lair],
     topology_revision: TopologyRevision,
     guard: ExplorerContextTarget,
@@ -2874,81 +3020,41 @@ async fn handle_session_manager_command(
             }
             TopologyManagerCommandOutcome::Continue
         }
-        WindowTopologyCommand::RestoreLair {
-            expected_topology_revision,
-            lair_id,
-        } => {
-            let result = async {
+        WindowTopologyCommand::RestoreLayout(preview) => {
+            let selected = async {
                 anyhow::ensure!(
-                    guard.is_some() || state.tabs.iter().any(|tab| tab.lair_id == lair_id),
+                    preview.dojo_id.is_some()
+                        || guard.is_some()
+                        || state.tabs.iter().any(|tab| tab.lair_id == preview.lair_id),
                     "restore targeted a detached Lair"
                 );
-                let response = connection
-                    .request(Request::RestoreLair {
-                        expected_topology_revision,
-                        lair_id,
-                    })
-                    .await?;
+                let first = preview
+                    .targets
+                    .first()
+                    .context("no stopped panes to restore")?;
                 anyhow::ensure!(
-                    matches!(response, Response::RestoreCompleted { .. }),
-                    "splinterd did not acknowledge Lair restore"
+                    state.tabs.get(first.dojo_id).is_some()
+                        || window_has_tab_capacity(state.tabs.len()),
+                    "close a tab before restoring another Dojo"
                 );
-                Ok::<(), anyhow::Error>(())
+                restore_and_select(connection, &preview).await
             }
             .await;
-            match result {
-                Ok(()) => {
-                    let _ = updates
-                        .send(WindowTopologyUpdate::LairExplorerInvalidated)
-                        .await;
-                }
-                Err(error) => {
-                    let _ = updates
-                        .send(WindowTopologyUpdate::TabFailed {
-                            explorer_target: None,
-                            dojo_id: None,
-                            message: format!("{error:#}"),
-                        })
-                        .await;
-                }
+            if selected.is_ok() {
+                let _ = updates
+                    .send(WindowTopologyUpdate::LairExplorerInvalidated)
+                    .await;
             }
-            TopologyManagerCommandOutcome::Continue
-        }
-        WindowTopologyCommand::RestoreDojo {
-            expected_topology_revision,
-            dojo_id,
-        } => {
-            let result = async {
-                let response = connection
-                    .request(Request::RestoreDojo {
-                        expected_topology_revision,
-                        dojo_id,
-                    })
-                    .await?;
-                anyhow::ensure!(
-                    matches!(response, Response::RestoreCompleted { .. }),
-                    "splinterd did not acknowledge Dojo restore"
-                );
-                Ok::<(), anyhow::Error>(())
-            }
-            .await;
-            match result {
-                Ok(()) => {
-                    let _ = updates
-                        .send(WindowTopologyUpdate::LairExplorerInvalidated)
-                        .await;
-                }
-                Err(error) => {
-                    let _ = updates
-                        .send(WindowTopologyUpdate::TabFailed {
-                            explorer_target: None,
-                            dojo_id: Some(dojo_id),
-                            message: format!("{error:#}"),
-                        })
-                        .await;
-                }
-            }
-            TopologyManagerCommandOutcome::Continue
+            finish_managed_window_open(
+                factory,
+                persistent_window_open(selected),
+                state,
+                config,
+                image_cache,
+                updates,
+                None,
+            )
+            .await
         }
         WindowTopologyCommand::SetLairRetention {
             lair_id,
@@ -4699,7 +4805,7 @@ mod tests {
         // line or cell, and what a restore leaves out.
         let lines = target.preview.lines().collect::<Vec<_>>();
         assert_eq!(lines[0], "saved · saved · 1 Dojo");
-        assert_eq!(lines[1], "Dojo 1 x\tnvim src/main .rs\t/tmp");
+        assert_eq!(lines[1], "Dojo 1 x\t/usr/bin/nvim \"src/main\\n.rs\"\t/tmp");
         assert_eq!(
             lines.last().copied(),
             Some(

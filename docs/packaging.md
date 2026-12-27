@@ -269,12 +269,12 @@ terminal-list snippet remains `/usr/share/doc/splinterm/xdg-terminals.list` for
 manual setups.
 
 The default launcher always creates a fresh terminal. Use the **Recent Dojos**
-desktop action or `splinterm-dojos` to choose an existing running Dojo, and
+desktop action or `splinterm-dojos` to open live work or review a saved layout, and
 **Reopen Last Dojo** or `splinterm-reopen` for the last locally remembered Dojo
 whose complete pane layout is still running. `splinterm-sessions` remains a
 compatibility alias. These aliases
 also start the user daemon on demand and pass the same daemon check as the
-default launcher. They never restore exited processes. The
+default launcher. Restarting exited panes requires explicit confirmation. The
 **Remote Dojos** action and the separate **Splinterm Remotes** app-menu entry
 both run `splinterm remotes`: one Window that lists the profiles in
 `remotes.toml`, connects, lists that host's Dojos, and becomes the remote
@@ -331,6 +331,11 @@ launcher exit as unauthorized before a Window maps.
    requests the automation role and may be denied without persistent policy.
    Launch the desktop entry only under the separately approved graphical
    sequence in §3.
+
+Before downgrading, back up the current topology. Older builds reject
+catalogs with more than 64 persistent Lairs, 64 Dojos in one Lair or 256
+saved panes overall. Keep an up-to-date copy and use a compatible build to
+open it. A pre-upgrade backup lacks any workspaces created since the upgrade.
 
 ## Desktop launcher and the running daemon
 

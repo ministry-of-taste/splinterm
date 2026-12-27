@@ -30,6 +30,8 @@ pub struct SessionPickerItem {
     pub working_directory: String,
     pub pane_count: usize,
     pub running_pane_count: usize,
+    /// Selecting this row previews a restart of its exited panes.
+    pub restore: bool,
     /// The most urgent reported agent state among the Dojo's Splints, and
     /// whether it is stale; display data only.
     pub agent: Option<(AgentState, bool)>,
@@ -65,11 +67,19 @@ impl SessionPickerItem {
             .join(" · ")
     }
 
-    /// The agent state when one reports, else the running panes; nothing
-    /// for a navigation row, which has no panes, or for a stopped Dojo,
-    /// which its `stopped` header already names.
+    /// Show restore intent even when search hides the group headings.
+    /// Otherwise show the agent state or running pane count.
     #[must_use]
     pub(crate) fn status(&self) -> Option<PickerStatus> {
+        if self.restore {
+            return Some(PickerStatus {
+                agent: None,
+                word: format!(
+                    "restore {}",
+                    self.pane_count.saturating_sub(self.running_pane_count)
+                ),
+            });
+        }
         if let Some((state, stale)) = self.agent {
             return Some(PickerStatus {
                 agent: Some((state, stale)),
@@ -96,17 +106,25 @@ impl SessionPickerItem {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SessionPickerDecision {
     New,
     Open(usize),
+    /// Only the explicit Restore button in the standalone preview returns this.
+    Restore {
+        target: Box<super::LairPromptTarget>,
+    },
 }
+
+type RestorePreview = Box<dyn Fn(usize) -> Option<super::LairPromptTarget> + Send>;
 
 enum SessionPickerHost {
     Standalone {
         revision: u64,
         synthetic_id: SplintId,
         decision: StdSender<SessionPickerDecision>,
+        preview: Option<RestorePreview>,
+        preview_error: bool,
     },
     Inline,
 }
@@ -214,12 +232,45 @@ impl SessionPickerUi {
                 revision: 0,
                 synthetic_id: SplintId::new(),
                 decision,
+                preview: None,
+                preview_error: false,
             },
             loading: None,
         };
         picker.apply_search();
         picker.selected = usize::from(!picker.filtered_indices.is_empty());
         picker
+    }
+
+    /// Build previews lazily from the same frozen catalog that produced the rows.
+    pub fn set_restore_preview(
+        &mut self,
+        build: impl Fn(usize) -> Option<super::LairPromptTarget> + Send + 'static,
+    ) {
+        if let SessionPickerHost::Standalone { preview, .. } = &mut self.host {
+            *preview = Some(Box::new(build));
+        }
+    }
+
+    pub(crate) fn needs_restore_preview(&self, index: usize) -> bool {
+        self.items.get(index).is_some_and(|item| item.restore)
+    }
+
+    /// A stopped row must never fall through to the live Open decision.
+    pub(crate) fn preview_unavailable(&mut self) {
+        if let SessionPickerHost::Standalone { preview_error, .. } = &mut self.host {
+            *preview_error = true;
+        }
+    }
+
+    pub(crate) fn restore_preview(&self, index: usize) -> Option<super::LairPromptTarget> {
+        match &self.host {
+            SessionPickerHost::Standalone {
+                preview: Some(build),
+                ..
+            } if self.items.get(index)?.restore => build(index),
+            _ => None,
+        }
     }
 
     /// Builds the standalone remote-profile chooser. It offers no creation row:
@@ -743,7 +794,17 @@ impl SessionPickerUi {
                 // The space after the query is the reversed cursor cell.
                 format!("› {} ", self.query)
             },
-            String::new(),
+            if matches!(
+                self.host,
+                SessionPickerHost::Standalone {
+                    preview_error: true,
+                    ..
+                }
+            ) {
+                "Restore preview unavailable. Reopen the picker to refresh.".to_owned()
+            } else {
+                String::new()
+            },
         ];
         let len = self.list_len();
         for index in (self.visible_start..len).take(SESSION_PICKER_PAGE_ITEMS) {
@@ -933,6 +994,7 @@ mod tests {
             working_directory: format!("/work/{title}"),
             pane_count: panes,
             running_pane_count: running,
+            restore: false,
             agent: None,
         }
     }
@@ -941,6 +1003,55 @@ mod tests {
         (0..count)
             .map(|index| item(&format!("session {index}"), "work", 1, 1))
             .collect()
+    }
+
+    #[test]
+    fn standalone_restore_keeps_the_original_row_after_search_and_requires_confirmation() {
+        use crate::frontend::{
+            DojoPromptUi, LairPromptTarget, TerminationDecision, WindowTopologyCommand,
+        };
+        let lair_id = splinterm_core::LairId::new();
+        let dojo_id = splinterm_core::DojoId::new();
+        let revision = splinterm_core::TopologyRevision::new(9);
+        let target = LairPromptTarget {
+            topology_revision: revision,
+            lair_id,
+            dojo_id: Some(dojo_id),
+            name: "Ridgeline".to_owned(),
+            retention: splinterm_core::LairRetention::Saved,
+            preview: "Ridgeline".to_owned(),
+            targets: vec![splinterm_protocol::MutationTarget {
+                lair_id,
+                dojo_id,
+                splint_id: SplintId::new(),
+                incarnation: 7,
+            }],
+        };
+        let (decision, receiver) = std_mpsc::channel();
+        let mut stopped = item("Ridgeline", "Studio / Ridgeline", 1, 2);
+        stopped.restore = true;
+        assert_eq!(stopped.status().unwrap().word, "restore 1");
+        let mut picker = SessionPickerUi::new(vec![item("live", "work", 1, 1), stopped], decision);
+        picker.set_restore_preview(move |index| (index == 1).then(|| target.clone()));
+        assert!(picker.restore_preview(0).is_none());
+        assert!(picker.append_text("ridge"));
+        assert_eq!(
+            picker.selected_decision(),
+            Some(SessionPickerDecision::Open(1))
+        );
+        let DojoPromptUi::RestoreLair(mut prompt) =
+            DojoPromptUi::restore_lair(picker.restore_preview(1).unwrap())
+        else {
+            unreachable!()
+        };
+        assert_eq!(prompt.command(), None);
+        assert!(receiver.try_recv().is_err());
+        assert!(prompt.select(TerminationDecision::Terminate));
+        assert!(
+            matches!(prompt.command(), Some(WindowTopologyCommand::RestoreLayout(target))
+                if target.topology_revision == revision && target.dojo_id == Some(dojo_id)
+                    && target.targets.len() == 1)
+        );
     }
 
     #[test]
@@ -1084,7 +1195,7 @@ mod tests {
 
     #[test]
     fn session_picker_adapts_visibility_for_empty_and_large_catalogs() {
-        for count in [0, 1, 7, 8, 64, 256] {
+        for count in [0, 1, 7, 8, 64, 256, 1001] {
             let (decision, _receiver) = std_mpsc::channel();
             let mut picker = SessionPickerUi::new(sessions(count), decision);
             picker.select_first();
@@ -1094,7 +1205,7 @@ mod tests {
             } else {
                 SessionPickerDecision::Open(count - 1)
             };
-            assert_eq!(picker.selected_decision(), Some(expected));
+            assert_eq!(picker.selected_decision().as_ref(), Some(&expected));
             picker.ensure_selected_visible(3);
             let len = picker.list_len();
             assert!(picker.visible_start <= len.saturating_sub(3));
@@ -1265,6 +1376,7 @@ mod tests {
             working_directory: String::new(),
             pane_count: 0,
             running_pane_count: 0,
+            restore: false,
             agent: None,
         }
     }
@@ -1288,6 +1400,7 @@ mod tests {
                 working_directory: "/home/user/Projects/splinterm".to_owned(),
                 pane_count: 1,
                 running_pane_count: 1,
+                restore: false,
                 agent: None,
             }],
             decision,

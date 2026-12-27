@@ -8242,6 +8242,7 @@ impl App {
         self.modal.command_palette_reconcile_pending = false;
         self.surface.window.set_title(title);
         self.presentation.full_redraw = true;
+        self.scheduling.redraw_pending = true;
     }
 
     fn close_dojo_prompt(&mut self) -> bool {
@@ -8253,7 +8254,14 @@ impl App {
         self.modal.dojo_prompt_layout = None;
         self.modal.dojo_prompt_pressed = None;
         self.modal.dojo_prompt_text_cache.clear();
-        if self.modal.command_palette.is_some() {
+        if let Some(picker) = self
+            .modal
+            .session_picker
+            .as_ref()
+            .filter(|picker| !picker.is_inline())
+        {
+            self.surface.window.set_title(picker.standalone_title());
+        } else if self.modal.command_palette.is_some() {
             // A revoke prompt opened above the palette returns to it.
             if self.modal.agent_access.is_some() || self.modal.binding_help.is_some() {
                 self.update_window_title();
@@ -8264,6 +8272,7 @@ impl App {
             self.modal.command_palette_reconcile_pending = true;
         }
         self.presentation.full_redraw = true;
+        self.scheduling.redraw_pending = true;
         true
     }
 
@@ -8294,6 +8303,7 @@ impl App {
         {
             return;
         }
+        let restoring = matches!(command, Some(WindowTopologyCommand::RestoreLayout(_)));
         let command = command.map(|command| match self.modal.dojo_prompt_explorer_target {
             Some(target) => target.command(command),
             None => command,
@@ -8312,10 +8322,44 @@ impl App {
         }
         self.modal.dojo_prompt_explorer_target = None;
         self.close_dojo_prompt();
-        if let Some(command) = command
-            && self.send_topology_command(command).is_err()
+        if let Some(WindowTopologyCommand::RestoreLayout(target)) = &command
+            && target.dojo_id.is_some()
+            && self
+                .modal
+                .session_picker
+                .as_ref()
+                .is_some_and(|picker| !picker.is_inline())
         {
-            eprintln!("splinterm Dojo prompt action failed");
+            self.finish_standalone_picker(SessionPickerDecision::Restore {
+                target: target.clone(),
+            });
+            return;
+        }
+        if let Some(command) = command {
+            // Showing the confirmation ended the picker request. Track
+            // the actual restore separately, including a retry on failure.
+            if restoring {
+                self.tab_state.session_switch_pending = true;
+                if !self.explorer.visible() {
+                    self.modal
+                        .session_picker_retry_command
+                        .get_or_insert(WindowTopologyCommand::RequestSessionPicker);
+                }
+            }
+            if self.send_topology_command(command).is_err() {
+                if restoring {
+                    self.tab_state.session_switch_pending = false;
+                    if self.explorer.visible() {
+                        self.explorer
+                            .set_notice("Could not start restore. Try again.");
+                    } else if let Err(error) =
+                        self.show_session_picker_failure("Could not start restore", None)
+                    {
+                        self.scheduling.fail(error);
+                    }
+                }
+                eprintln!("splinterm Dojo prompt action failed");
+            }
         }
     }
 
@@ -10123,6 +10167,7 @@ impl App {
         if self.modal.inline_picker_open() {
             let selector_kind = self.modal.selector_kind;
             let command = match decision {
+                SessionPickerDecision::Restore { .. } => return,
                 SessionPickerDecision::New => {
                     let source_splint_id = match self.focused_cwd_source() {
                         Ok(source_splint_id) => source_splint_id,
@@ -10177,6 +10222,25 @@ impl App {
             }
             return;
         }
+        if let SessionPickerDecision::Open(index) = decision
+            && let Some(picker) = self.modal.session_picker.as_mut()
+            && picker.needs_restore_preview(index)
+        {
+            if let Some(target) = picker.restore_preview(index) {
+                self.show_dojo_prompt(DojoPromptUi::restore_lair(target));
+            } else {
+                picker.preview_unavailable();
+                if let Err(error) = self.refresh_session_picker() {
+                    self.scheduling.fail(error);
+                }
+                self.scheduling.redraw_pending = true;
+            }
+            return;
+        }
+        self.finish_standalone_picker(decision);
+    }
+
+    fn finish_standalone_picker(&mut self, decision: SessionPickerDecision) {
         if let Some(sender) = self
             .modal
             .session_picker
@@ -10533,6 +10597,12 @@ impl App {
                         _ => {}
                     },
                     DojoPromptUi::RestoreLair(confirmation) => match event.keysym {
+                        Keysym::Page_Up | Keysym::Page_Down => {
+                            if let Some(layout) = self.modal.dojo_prompt_layout.as_ref() {
+                                changed = confirmation
+                                    .turn_page(event.keysym == Keysym::Page_Down, layout.pages);
+                            }
+                        }
                         Keysym::Left | Keysym::Right | Keysym::Up | Keysym::Down | Keysym::Tab => {
                             changed = confirmation.move_selection();
                         }
