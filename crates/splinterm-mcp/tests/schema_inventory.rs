@@ -60,7 +60,7 @@ const ERROR_CODES: &[&str] = &[
 ];
 
 const REVIEWED_SCHEMA_FNV64: &[(&str, u64)] = &[
-    ("common.schema.json", 0x48fa_8a13_da28_baa8),
+    ("common.schema.json", 0x19f8_74d8_0da8_33be),
     ("error.schema.json", 0x9dd2_e2af_f101_25fe),
     ("resources/control.schema.json", 0xd4f3_1fbc_06b2_5c2b),
     ("resources/terminal.schema.json", 0x20c0_6b33_9e25_c903),
@@ -136,7 +136,7 @@ const REVIEWED_SCHEMA_FNV64: &[(&str, u64)] = &[
         0xe316_2dda_acca_4f2f,
     ),
     ("tools/list_lairs.input.schema.json", 0xb83a_6e8c_b692_a7b6),
-    ("tools/list_lairs.output.schema.json", 0xa683_c49b_7cbb_f6e1),
+    ("tools/list_lairs.output.schema.json", 0xc032_b350_cb8c_a4fc),
     ("tools/new_dojo.input.schema.json", 0x76c4_e647_bbd6_8ed9),
     ("tools/new_dojo.output.schema.json", 0xfaa0_8cab_df12_f342),
     ("tools/ping.input.schema.json", 0x330d_9f93_c9bc_3dea),
