@@ -6609,7 +6609,11 @@ mod tests {
             kind,
             grant_id,
             identity: AccessIdentity {
-                kind: AccessIdentityKind::ProtectedInstall,
+                kind: if policy {
+                    AccessIdentityKind::PolicyDigest
+                } else {
+                    AccessIdentityKind::ProtectedInstall
+                },
                 executable_path: "/usr/bin/splinterm-mcp".to_owned(),
                 pid: None,
                 display_name: Some("claude-code".to_owned()),

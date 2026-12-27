@@ -1515,7 +1515,7 @@ mod tests {
         let shown = texts(&body_lines(&body, 42, SUMMARY_LINES)).join(" ");
         assert!(
             shown.contains("Access continues under policy rule")
-                && shown.ends_with("to remove it."),
+                && shown.ends_with("Remove it from policy.json and reload the policy."),
             "{shown}"
         );
 

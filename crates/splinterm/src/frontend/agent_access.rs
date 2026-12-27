@@ -1518,7 +1518,11 @@ pub(crate) mod tests {
                     | AccessEntryKind::Remembered
             ),
             identity: AccessIdentity {
-                kind: AccessIdentityKind::ProtectedInstall,
+                kind: if policy {
+                    AccessIdentityKind::PolicyDigest
+                } else {
+                    AccessIdentityKind::ProtectedInstall
+                },
                 executable_path: "/usr/bin/splinterm-mcp".into(),
                 pid: None,
                 display_name: Some("claude".into()),
@@ -2011,6 +2015,29 @@ pub(crate) mod tests {
         );
         assert_eq!(mark_text(AccessReach::None, AccessReach::None, 0), None);
         assert!(AccessMarks::default().is_empty());
+    }
+
+    #[test]
+    fn disconnected_system_policy_marks_future_workspaces_and_names_temporary_access() {
+        let mut rule = entry(
+            AccessEntryKey::Policy {
+                rule_id: "system-mcp".into(),
+            },
+            AccessEntryKind::PersistentPolicy,
+            LairId::new(),
+        );
+        rule.identity.kind = AccessIdentityKind::ProtectedInstall;
+        rule.policy_resources = vec![AccessPolicyResource::AllWorkspaces {}];
+        rule.validate().unwrap();
+        let snapshot = snapshot(4, vec![rule]);
+        let marks = AccessMarks::from_snapshot(&snapshot);
+        assert_eq!(marks.lair(LairId::new()), AccessReach::Reachable);
+        let ui = AgentAccessUi::new(Some(&snapshot), None);
+        assert!(
+            ui.rows()[0]
+                .title
+                .contains("all current and future workspaces, including temporary ones")
+        );
     }
 
     #[test]
