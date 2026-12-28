@@ -1,11 +1,12 @@
 # Maintainer: OldJobobo
 pkgbase=splinterm
 pkgname=('splinterm' 'splinterm-mcp')
-pkgver=0.2.0
-_build_version=0.2.0
+pkgver=0.3.0
+_build_version=0.3.0
 pkgrel=1
 arch=('x86_64')
-options=('!strip')
+# Rust's linker needs native QuickJS objects. Disable makepkg's GCC LTO.
+options=('!strip' '!lto')
 url='https://github.com/ministry-of-taste/splinterm'
 license=('MIT' 'Apache-2.0')
 makedepends=('cargo' 'pkgconf' 'rust')

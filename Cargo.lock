@@ -1510,7 +1510,7 @@ dependencies = [
 
 [[package]]
 name = "splinterd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1544,7 +1544,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "accesskit",
  "anyhow",
@@ -1584,7 +1584,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-automation-client"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rustix",
@@ -1600,7 +1600,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1610,7 +1610,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-filemap"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "memmap2",
  "rustix",
@@ -1618,7 +1618,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-freetype"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "freetype-rs",
  "splinterm-filemap",
@@ -1629,7 +1629,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-graphical-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "tokio",
@@ -1638,7 +1638,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-inherited-fd"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "rustix",
@@ -1647,7 +1647,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-mcp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-pixman"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libc",
  "pixman-sys",
@@ -1676,7 +1676,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "rustix",
@@ -1689,7 +1689,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-protocol"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "rustix",
@@ -1702,7 +1702,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-pty"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "nix",
  "rustix",
@@ -1713,7 +1713,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-relay"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "nix",
@@ -1725,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "splinterm-terminal"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "flate2",

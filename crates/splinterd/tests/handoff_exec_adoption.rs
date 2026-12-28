@@ -797,7 +797,7 @@ fn old_generation_stage(options: &StageOptions) -> ! {
     // Launches in the prefix use its PTY helper, as a packaged daemon's do.
     install(
         &prefix.join("splinterm-pty-child"),
-        &fs::read(pty_helper()).unwrap(),
+        &fs::read(splinterd::test_support::pty_helper()).unwrap(),
     );
     let rollback = RetainedRollbackExecutables::capture_declared_for_test(&pair, policy).unwrap();
 
@@ -1140,22 +1140,8 @@ fn daemon_runtime() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// The `splinterm-pty-child` this test was built with (build it first with
-/// `cargo build -p splinterm-pty --bin splinterm-pty-child`).
-fn pty_helper() -> PathBuf {
-    let test_binary = env::current_exe().unwrap();
-    let helper = test_binary
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("splinterm-pty-child");
-    assert!(helper.is_file(), "missing PTY helper: {}", helper.display());
-    helper
-}
-
 fn backend() -> LinuxPtyBackend {
-    LinuxPtyBackend::new(pty_helper())
+    LinuxPtyBackend::new(splinterd::test_support::pty_helper())
 }
 
 fn config() -> LiveSplintConfig {
@@ -3669,7 +3655,7 @@ fn old_side_signal_carry_case() {
     install(&prefix.join("splinterm"), &forward_client());
     install(
         &prefix.join("splinterm-pty-child"),
-        &fs::read(pty_helper()).unwrap(),
+        &fs::read(splinterd::test_support::pty_helper()).unwrap(),
     );
     let mut stage = Stage::launch_program(
         &directory,
@@ -3784,7 +3770,7 @@ fn replaced_client_keeps_its_connection_case() {
     install(&client, &forward_client());
     install(
         &prefix.join("splinterm-pty-child"),
-        &fs::read(pty_helper()).unwrap(),
+        &fs::read(splinterd::test_support::pty_helper()).unwrap(),
     );
     let mut stage = Stage::launch_program(&directory, StageOptions::default(), &daemon, &[]);
     let socket = directory.socket();

@@ -7,7 +7,7 @@ This document defines the authority boundaries and state transitions for Splinte
 | Concern | Authority |
 | --- | --- |
 | Product version | `[workspace.package].version` in `Cargo.toml` |
-| Release authority branches | `main` for the active 0.2 line; `maint/0.1` for 0.1 maintenance |
+| Release authority branches | `main` for the active release line; `maint/0.1` for 0.1 maintenance |
 | Local Arch package layout | `packaging/PKGBUILD` |
 | Source-built AUR recipe | `packaging/aur/PKGBUILD` and generated `.SRCINFO` |
 | Prebuilt AUR recipe | `packaging/aur-bin/PKGBUILD` and generated `.SRCINFO` |

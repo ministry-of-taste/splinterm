@@ -19153,11 +19153,7 @@ mod tests {
     }
 
     fn test_pty_backend() -> LinuxPtyBackend {
-        let test_binary = std::env::current_exe().unwrap();
-        let debug_directory = test_binary.parent().unwrap().parent().unwrap();
-        let helper = debug_directory.join("splinterm-pty-child");
-        assert!(helper.is_file(), "missing PTY helper: {}", helper.display());
-        LinuxPtyBackend::new(helper)
+        LinuxPtyBackend::new(splinterd::test_support::pty_helper())
     }
 
     fn test_state_with_backend(

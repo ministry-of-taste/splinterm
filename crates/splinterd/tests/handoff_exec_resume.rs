@@ -201,15 +201,7 @@ fn daemon_runtime() -> tokio::runtime::Runtime {
 }
 
 fn backend() -> LinuxPtyBackend {
-    let test_binary = env::current_exe().unwrap();
-    let helper = test_binary
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .join("splinterm-pty-child");
-    assert!(helper.is_file(), "missing PTY helper: {}", helper.display());
-    LinuxPtyBackend::new(helper)
+    LinuxPtyBackend::new(splinterd::test_support::pty_helper())
 }
 
 fn budgets() -> ResumeBudgets {
