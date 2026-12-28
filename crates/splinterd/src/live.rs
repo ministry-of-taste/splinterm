@@ -10155,15 +10155,7 @@ mod tests {
     }
 
     fn backend() -> LinuxPtyBackend {
-        let test_binary = std::env::current_exe().unwrap();
-        let debug_directory = test_binary.parent().unwrap().parent().unwrap();
-        let helper = debug_directory.join("splinterm-pty-child");
-        assert!(
-            helper.is_file(),
-            "build the workspace helper before running splinterd tests: {}",
-            helper.display()
-        );
-        LinuxPtyBackend::new(helper)
+        LinuxPtyBackend::new(crate::test_support::pty_helper())
     }
 
     fn shell(script: &str) -> PtyCommand {

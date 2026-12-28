@@ -31,6 +31,9 @@ pub mod install_prefix;
 pub mod integration_test_seams;
 mod live;
 pub mod package_provenance;
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 pub use candidate_bootstrap::{
     CandidateBootstrap, CandidateEntryFailure, CandidatePreRuntimeStage, CandidateRuntimeStage,

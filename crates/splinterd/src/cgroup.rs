@@ -1950,14 +1950,7 @@ mod tests {
 
         use splinterm_pty::{LinuxPtyBackend, PtyCommand, PtyError, PtySize};
 
-        let test_binary = std::env::current_exe().unwrap();
-        let helper = test_binary
-            .parent()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .join("splinterm-pty-child");
-        assert!(helper.is_file(), "missing PTY helper: {}", helper.display());
+        let helper = crate::test_support::pty_helper();
         let manager = WorkloadUnitManager::connect(WorkloadMemoryPolicy::default(), None).unwrap();
         let prepared = manager.prepare(DojoId::new(), SplintId::new(), 1).unwrap();
         let names = prepared.names.clone();

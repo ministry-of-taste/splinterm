@@ -1334,11 +1334,7 @@ pub(crate) mod tests {
     pub(crate) const CAT: &str = "printf ready; exec cat";
 
     fn backend() -> LinuxPtyBackend {
-        let test_binary = std::env::current_exe().unwrap();
-        let debug_directory = test_binary.parent().unwrap().parent().unwrap();
-        let helper = debug_directory.join("splinterm-pty-child");
-        assert!(helper.is_file(), "missing PTY helper: {}", helper.display());
-        LinuxPtyBackend::new(helper)
+        LinuxPtyBackend::new(crate::test_support::pty_helper())
     }
 
     pub(crate) fn config() -> LiveSplintConfig {
