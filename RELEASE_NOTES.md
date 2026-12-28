@@ -32,7 +32,7 @@ client, daemon, optional MCP adapter and any remote endpoints together.
   can reject catalogs above their previous limits and policies using the
   new system MCP rule.
 
-See the [upgrade guide](https://github.com/ministry-of-taste/splinterm/blob/v0.3.0/docs/packaging.md)
+See the [upgrade guide](https://github.com/ministry-of-taste/splinterm/blob/v0.3.0/docs/packaging.md#upgrading-to-030)
 for the supported x86_64 Arch Linux and Omarchy packages.
 
 ## Pick up a layout after a restart

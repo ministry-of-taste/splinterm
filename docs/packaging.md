@@ -38,6 +38,30 @@ to the previous artifacts until candidate tooling replaces them. These staged
 recipes are not ready for AUR submission or installation. Never invent hashes
 for unpublished assets; use the reviewed candidate's generated drafts.
 
+## Upgrading to 0.3.0
+
+**Save your work before upgrading from 0.2.0 or 0.1.x.** The daemon must
+restart. That ends every running shell and every program in it. The private
+protocol changed from 48 in 0.2.0 to 51 in 0.3.0, so live upgrade cannot
+transfer these sessions.
+
+1. From a terminal outside Splinterm, back up your configuration and saved
+   layouts. The default layout file is `~/.local/state/splinterm/topology.json`.
+   Keep the backup private. It can contain commands and working directories.
+2. Update the client and daemon together. Update any remote endpoints and
+   the optional MCP adapter to the same version. The adapter defaults to
+   [Code Mode](mcp.md). Set `SPLINTERM_MCP_SURFACE=classic` in its environment
+   if your agent relies on the previous tool names or per-tool approvals.
+3. Installing the Arch packages with Pacman leaves the old daemon running.
+   When ready, accept the desktop launcher's restart prompt or run
+   `systemctl --user daemon-reload` followed by
+   `systemctl --user restart splinterd.service`. The guarded local upgrade
+   script handles the restart itself. Nix installations also need a restart.
+4. Reopen your Windows and reconnect MCP clients. Use **Ctrl+Shift+S** to
+   open Recent Dojos. Review the saved commands and directories before
+   choosing **Restore**. This starts fresh processes for the stopped panes.
+   It cannot recover unsaved work, scrollback or in-memory program state.
+
 ## Versioned AUR installation
 
 **AUR is prerelease-capable, not stable-only.** The same `splinterm` and
