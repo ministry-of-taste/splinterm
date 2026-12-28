@@ -2560,7 +2560,6 @@
       "properties": {
         "lairs": {
           "type": "array",
-          "maxItems": 256,
           "items": {
             "$ref": "#/$defs/lair_summary"
           }
@@ -2630,14 +2629,12 @@
       "properties": {
         "lairs": {
           "type": "array",
-          "maxItems": 256,
           "items": {
             "$ref": "#/$defs/lair_summary"
           }
         },
         "dojos": {
           "type": "array",
-          "maxItems": 1024,
           "items": {
             "type": "object",
             "additionalProperties": false,
@@ -2662,7 +2659,6 @@
         },
         "splints": {
           "type": "array",
-          "maxItems": 4096,
           "items": {
             "$ref": "#/$defs/splint_summary"
           }
@@ -4437,7 +4433,6 @@
       "properties": {
         "results": {
           "type": "array",
-          "maxItems": 4096,
           "items": {
             "$ref": "#/$defs/restore_leaf"
           }

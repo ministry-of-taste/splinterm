@@ -74,11 +74,20 @@ splinterm dojos
 splinterm reopen
 ```
 
-`dojos` opens the trusted Recent Dojos picker. Select a running Dojo or choose
-New Terminal. `sessions` remains a compatibility alias for `dojos`. `reopen`
-attaches the most recently remembered Dojo whose complete layout is still
-running. Neither command silently restores an exited
-process.
+`dojos` opens the trusted Recent Dojos picker. Live work comes first. Choose
+a running Dojo to reattach, **New Terminal** to start fresh, or a row marked
+**restore** to review its stopped panes. The same workflow is available from
+**Recent Dojos** inside a Window. `sessions` is an alias for `dojos`.
+`reopen` only attaches to a fully running, remembered Dojo.
+
+After a reboot, select your layout and review the commands and working
+directories. Use **Page Up** and **Page Down** to read a long preview.
+**Cancel** is selected initially and after each page change. Choose **Restore** to start
+the stopped panes and open that Dojo. Only the panes listed in the
+confirmation can restart. If another pane exits while you review the list,
+open a fresh preview to include it. Running panes keep their processes.
+If a pane fails, the successful launches stay running. Check the saved
+commands and directories before trying the stopped panes again.
 
 To inspect Lairs and Dojos without mapping a Window:
 
@@ -127,9 +136,9 @@ as `recent · this lair` in its frame: **Tab** switches between them and keeps
 what you typed. Each row is one line: the name, where it is (its Lair and
 working directory), and at the end the agent's state with its coloured dot
 (`needs input`, `working`, `done`) or how many of its panes run (`1/2`).
-Running Dojos list under `running`, stopped ones under `stopped` without a
-count. In a narrow Window the location gives way first, then the state's
-word; the dot stays.
+Running Dojos list under `running` and stopped ones under `stopped`.
+A row marked `restore 2` asks to relaunch two panes. In a narrow Window
+the location gives way first, then the state's word. The dot stays.
 
 Typing in any picker (`dojos`, `lairs`, `remotes`) filters at once; there is
 no `/` first, so `j` and `k` are letters, not moves. Arrows, Page Up and Page
@@ -331,9 +340,10 @@ Window can be running too. The current-row marker (an eye unless
 footer says *open here* for another Dojo attached to this Window as a tab,
 and it says nothing about attachment otherwise. Assistive technology reads
 **Current**, **Open here**, or **Not open here** for every Dojo. A stopped
-restorable Dojo opens a restore confirmation rather than reporting a permission
-failure. Detached starting or mixed-state Dojos still cannot be attached;
-Explorer explains this lifecycle restriction instead of calling it a denial.
+restorable Dojo opens a restore confirmation. If a detached Dojo has both
+running and stopped panes, you can restore it when every stopped pane has
+a restart recipe and a recorded process identity. The running panes stay
+live. A Dojo with a starting or unavailable pane cannot open yet.
 
 The header shows the `lairs` title and the `live · saved · all` filters on
 one line, with the chosen filter in bold, initially **Live**. Beside the tab
@@ -933,22 +943,28 @@ saved size authority; a restored Window projects them into its current cell grid
 and shows only the focused Splint while they cannot all keep their minimum size
 ([Panes and layouts](#panes-and-layouts)).
 
-Retention state has a narrow meaning:
+**Keep a layout you want to use again.** Choose **Save current Lair layout**
+from the command palette or **Save layout** from the Explorer. **Saved** and
+**Pinned** workspaces keep their pane layout when a shell exits. Unpinning
+leaves the layout saved. Neither action changes a running process.
 
-- **Disposable** is the default. A fully exited low-value Lair may be selected by
-  the daemon's bounded retirement policy when capacity is required.
-- **Saved** retains an explicit durable workspace recipe and is never selected
-  for automatic retirement.
-- **Pinned** is also protected from automatic retirement. Pinning does not start,
-  stop, resize, or detach processes.
-- **Live** and **Detached** describe running daemon-owned work with or without a
-  graphical attachment; neither is eligible for automatic retirement.
-- **Restorable** means validated launch/layout metadata remains after every
-  Splint has exited. It does not mean a process is running or will start
-  automatically.
+**Disposable** is the default. Closing a Window still detaches running work.
+On clean daemon shutdown, Splinterm drops an empty generated Lair or a
+generated one-off whose only pane is its original default shell, provided
+it exited without receiving input. Splinterm keeps existing history, named
+work, commands, agent-created terminals, splits, presets, workspaces you
+added tabs to, and saved or pinned layouts.
+Recent Dojos offers saved, pinned, named and split layouts for restoration.
+Use the Explorer's **All** filter to find other historical entries.
+
+Creating a workspace never evicts another one. The saved catalog shares a
+1 MiB metadata budget across all Lairs and Dojos. The daemon rejects a save
+that would exceed it and keeps the last readable file. A single Dojo can
+contain at most 256 panes. The daemon budgets 256 simultaneous processes
+across running, starting and retiring panes, independently of saved history.
 
 Preview is body-free. It lists each pane as a row: its Dojo, its launch recipe
-(the application's file name and arguments, `shell` for a shell, or
+(the executable and arguments, the configured shell or `shell`, or
 `not restorable` when it has none) and its working directory, with `~` for your
 home directory, and names the Lair and its Dojos as the Explorer does. Restore
 lists only the exited panes it would start, so its count matches its rows; when
@@ -959,6 +975,11 @@ Splinterm does not infer foreground applications from `/proc`, titles, prompts,
 or terminal output and does not save process memory, PTYs, editor state, shell
 state, environment values, secrets, terminal bodies, scrollback, clipboard, or
 image bodies.
+
+In a Window, confirming **Restore** opens the restored Dojo. Restoring a
+whole Lair selects the first Dojo that started a pane. If the saved Lair
+needs more than 256 launches, restore individual Dojos instead. The non-graphical
+`restore-dojo` and `restore-lair` commands still run without opening a Window.
 
 Restoring more than one process requires explicit confirmation and revalidates
 the captured identity, revision, argv, working directory, and topology bounds.

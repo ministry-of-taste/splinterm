@@ -371,6 +371,7 @@ mod tests {
             working_directory: format!("~/src/{title}"),
             pane_count: panes,
             running_pane_count: running,
+            restore: false,
             agent: None,
         }
     }

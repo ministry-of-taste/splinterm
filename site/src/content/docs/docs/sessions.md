@@ -18,14 +18,26 @@ If you prefer throwaway terminals for quick one-off commands, set `persistent-by
 
 Unpromoted transient Lairs never appear in Recent Dojos, aren't saved to disk, and aren't picked by `reopen`.
 
-To jump back into running work:
+To return to your work, open the picker or reattach directly.
 
 ```bash
 splinterm dojos   # open Recent Dojos or start a new terminal
 splinterm reopen  # attach directly to the last running Dojo
 ```
 
-(`splinterm sessions` is an alias for `splinterm dojos`.)
+`splinterm sessions` is an alias for `splinterm dojos`.
+
+To keep a layout, choose **Save current Lair layout** in the command palette.
+After a restart, open **Recent Dojos** and select its **restore** row.
+Use **Page Up** and **Page Down** to review long lists of commands and directories, then select **Restore**. Splinterm
+starts only the stopped panes and opens the Dojo. A running pane keeps
+its shell. **Cancel** leaves everything as it was.
+
+Running work appears first, followed by saved, pinned, named and split
+layouts. The Explorer's **All** filter includes the rest of your history.
+Creating a workspace never evicts another one. On clean shutdown the daemon
+can discard newly generated empty workspaces and one-off default shells
+that exited without receiving input, being organized or saved.
 
 One window can hold up to **32 distinct Dojos** as local tabs, including Dojos from different Lairs. Opening a Dojo that is already tabbed in the current window switches to that tab instead of duplicating it. Press **Ctrl+Shift+B** to hide or show the tab strip for that window.
 

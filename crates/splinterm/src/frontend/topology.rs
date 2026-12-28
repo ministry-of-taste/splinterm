@@ -201,14 +201,8 @@ pub enum WindowTopologyCommand {
         expected_retention: LairRetention,
         retention: LairRetention,
     },
-    RestoreLair {
-        expected_topology_revision: TopologyRevision,
-        lair_id: LairId,
-    },
-    RestoreDojo {
-        expected_topology_revision: TopologyRevision,
-        dojo_id: DojoId,
-    },
+    /// Only the stopped incarnations shown in the confirmed preview.
+    RestoreLayout(Box<LairPromptTarget>),
     RenameDojo {
         dojo_id: DojoId,
         name: String,
@@ -283,8 +277,7 @@ impl WindowTopologyCommand {
             | Self::RenameLair { .. }
             | Self::TerminateLair { .. }
             | Self::SetLairRetention { .. }
-            | Self::RestoreLair { .. }
-            | Self::RestoreDojo { .. }
+            | Self::RestoreLayout(_)
             | Self::RenameDojo { .. }
             | Self::TerminateDojo { .. }
             | Self::CloseTab { .. }

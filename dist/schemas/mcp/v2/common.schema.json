@@ -768,7 +768,6 @@
         },
         "dojos": {
           "type": "array",
-          "maxItems": 256,
           "items": {
             "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/topology_dojo"
           }
@@ -784,7 +783,6 @@
       "properties": {
         "lairs": {
           "type": "array",
-          "maxItems": 256,
           "items": {
             "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/topology_lair"
           }

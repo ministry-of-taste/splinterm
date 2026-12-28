@@ -38,9 +38,9 @@ use super::{
         classify_subscription_event, drive_controller, handoff_refused, layout_splint_ids,
         lease_snapshot_images, lease_update_images, load_authority_status,
         optional_pane_controller, pane_access_scopes, pane_claims_initial_control,
-        prepare_live_pane, refused_as_untrusted, resolve_image_contents, resolve_update_images,
-        resynchronize, terminal_grid_limits, unless_splint_gone, update_advances_from,
-        validate_attached_snapshot,
+        prepare_live_pane_at_incarnation, refused_as_untrusted, resolve_image_contents,
+        resolve_update_images, resynchronize, terminal_grid_limits, unless_splint_gone,
+        update_advances_from, validate_attached_snapshot,
     },
     remote_consent::spawn_remote_consent_responder,
     theme_watch::{ThemeOverrides, ThemeUpdateSink, load_startup_theme_for_watch, watch_theme},
@@ -739,10 +739,14 @@ async fn run_live_multipane_window_inner(
         let mut prepared = Vec::with_capacity(ids.len());
         for splint_id in ids {
             prepared.push(
-                prepare_live_pane(
+                prepare_live_pane_at_incarnation(
                     &factory,
                     &config,
                     splint_id,
+                    dojo_model
+                        .root
+                        .find_splint(splint_id)
+                        .and_then(|pane| pane.last_incarnation),
                     image_cache.clone(),
                     pane_claims_initial_control(splint_id, dojo_model.default_focus),
                 )

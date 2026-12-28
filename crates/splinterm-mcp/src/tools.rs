@@ -1190,6 +1190,38 @@ mod tests {
     }
 
     #[test]
+    fn catalog_outputs_accept_more_than_256_workspaces_and_dojos() {
+        let lair = json!({"lair_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77101", "name": "lair"});
+        let mut output = json!({
+            "schema": "splinterm.mcp.v2",
+            "tool": "splinterm.list_lairs",
+            "ok": true,
+            "resource": {"kind": "topology", "topology_revision": 1},
+            "data": {"lairs": vec![lair; 257]},
+            "truncated": false,
+            "content_trust": "untrusted_terminal_data"
+        });
+        assert_eq!(validate_output("splinterm.list_lairs", &output), Ok(()));
+
+        output["tool"] = json!("splinterm.inspect_topology");
+        let lairs = output["data"]["lairs"].as_array_mut().unwrap();
+        for lair in &mut *lairs {
+            lair["dojos"] = json!([]);
+        }
+        let dojo = json!({
+            "dojo_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77102",
+            "name": "dojo",
+            "default_focus_splint_id": null,
+            "splints": []
+        });
+        lairs[0]["dojos"] = json!(vec![dojo; 257]);
+        assert_eq!(
+            validate_output("splinterm.inspect_topology", &output),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn successful_topology_output_accepts_nullable_incarnation_metadata() {
         let envelope = |lairs: Value| {
             json!({

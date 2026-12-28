@@ -69,7 +69,7 @@ impl From<NewSplintSide> for SplitSide {
 
 #[derive(Debug, Subcommand)]
 pub(in crate::app) enum Command {
-    /// Choose a recent running Dojo or create a fresh terminal.
+    /// Open a running Dojo, preview a saved layout for restore, or create a terminal.
     #[command(alias = "sessions")]
     Dojos,
     /// Reopen the most recently opened logical Dojo that is still running.

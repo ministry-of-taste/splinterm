@@ -7,8 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use splinterm_core::{
-    Dojo, DojoId, Lair, LairId, LairRetention, LayoutNode, MAX_DOJOS_PER_LAIR, MAX_LAYOUT_DEPTH,
-    MAX_PERSISTENT_LAIRS, MAX_SPLINTS, SplintId, TopologyRevision,
+    Dojo, DojoId, Lair, LairId, LairRetention, LayoutNode, MAX_LAYOUT_DEPTH, MAX_SPLINTS_PER_DOJO,
+    SplintId, TopologyRevision,
 };
 use splinterm_protocol::{
     AgentState, AgentStatusSummary, ProcessExitStatus, SplintLifecycle, SplintRuntimeSummary,
@@ -306,6 +306,8 @@ pub struct NavigationDojo {
     pub working_directory: String,
     pub attachment: WindowAttachment,
     pub active_here: bool,
+    /// Include this stopped layout in quick pickers. Display policy only.
+    pub quick_restore: bool,
     pub splints: Vec<NavigationSplint>,
 }
 
@@ -719,7 +721,7 @@ impl NavigationProjection {
                 .map(|creation| creation.capability),
         };
         let mut rows = match kind {
-            NavigationPickerKind::RecentDojos => self.recent_picker_rows(recent_dojo_ids),
+            NavigationPickerKind::RecentDojos => self.recent_picker_rows(),
             NavigationPickerKind::ChooseDojo { lair_id } => self
                 .lairs
                 .iter()
@@ -748,6 +750,12 @@ impl NavigationProjection {
                                     && dojo.node.lifecycle == NavigationLifecycle::Running
                                     && enabled_picker_action(dojo).is_some()
                             })
+                        })
+                        .or_else(|| {
+                            lair.dojos.iter().find(|dojo| {
+                                enabled_picker_action(dojo)
+                                    == Some(NavigationAction::PreviewRestoreDojo)
+                            })
                         });
                     representative.and_then(|dojo| self.dojo_picker_row(lair, dojo, true))
                 })
@@ -767,10 +775,13 @@ impl NavigationProjection {
         };
         if matches!(kind, NavigationPickerKind::RecentDojos) {
             rows.sort_by_key(|row| {
-                recent_dojo_ids
-                    .iter()
-                    .position(|dojo_id| *dojo_id == row.target.dojo_id)
-                    .unwrap_or(usize::MAX)
+                (
+                    row.target.action == NavigationAction::PreviewRestoreDojo,
+                    recent_dojo_ids
+                        .iter()
+                        .position(|dojo_id| *dojo_id == row.target.dojo_id)
+                        .unwrap_or(usize::MAX),
+                )
             });
         }
         NavigationPickerView {
@@ -782,14 +793,12 @@ impl NavigationProjection {
         }
     }
 
-    fn recent_picker_rows(&self, recent_dojo_ids: &[DojoId]) -> Vec<NavigationPickerRow> {
+    fn recent_picker_rows(&self) -> Vec<NavigationPickerRow> {
         self.lairs
             .iter()
             .flat_map(|lair| {
                 lair.dojos
                     .iter()
-                    .filter(|dojo| recent_dojo_ids.contains(&dojo.dojo_id))
-                    .filter(|dojo| dojo.node.lifecycle == NavigationLifecycle::Running)
                     .filter_map(|dojo| self.dojo_picker_row(lair, dojo, false))
             })
             .collect()
@@ -883,7 +892,7 @@ impl NavigationProjection {
                 .zip(dojo_labels)
                 .map(|(dojo, label)| {
                     let mut projected =
-                        project_dojo(dojo, lair_id, lair_node_id, &attached, &runtimes, context);
+                        project_dojo(dojo, lair, lair_node_id, &attached, &runtimes, context);
                     projected.node.label = label;
                     projected
                 })
@@ -895,18 +904,13 @@ impl NavigationProjection {
                     parent: None,
                     label,
                     lifecycle,
-                    capabilities: (lair.dojos.len() < MAX_DOJOS_PER_LAIR)
-                        .then(|| {
-                            capability(
-                                NavigationAction::CreateDojo,
-                                context.freshness,
-                                context.authority.create_dojo.is_allowed(),
-                                true,
-                                context.window.has_tab_capacity,
-                            )
-                        })
-                        .into_iter()
-                        .collect(),
+                    capabilities: vec![capability(
+                        NavigationAction::CreateDojo,
+                        context.freshness,
+                        context.authority.create_dojo.is_allowed(),
+                        true,
+                        context.window.has_tab_capacity,
+                    )],
                 },
                 lair_id,
                 retention: lair.retention,
@@ -928,11 +932,12 @@ impl NavigationProjection {
 fn enabled_picker_action(dojo: &NavigationDojo) -> Option<NavigationAction> {
     dojo.node.capabilities.iter().find_map(|capability| {
         (capability.is_enabled()
-            && matches!(
+            && (matches!(
                 capability.action,
                 NavigationAction::ActivateDojo | NavigationAction::AttachDojo
-            ))
-        .then_some(capability.action)
+            ) || (capability.action == NavigationAction::PreviewRestoreDojo
+                && (dojo.quick_restore || dojo.node.lifecycle == NavigationLifecycle::Mixed))))
+            .then_some(capability.action)
     })
 }
 
@@ -1033,8 +1038,6 @@ fn valid_projection_structure(
     let mut lair_ids = HashSet::new();
     let mut dojo_ids = HashSet::new();
     let mut splint_ids = HashSet::new();
-    let mut persistent_lairs = 0_usize;
-    let mut persistent_splints = 0_usize;
     for lair in snapshot.topology.lairs() {
         if !lair_ids.insert(lair.id)
             || !snapshot
@@ -1044,23 +1047,13 @@ fn valid_projection_structure(
         {
             return false;
         }
-        if lair.lifetime.is_persistent() {
-            persistent_lairs += 1;
-            if persistent_lairs > MAX_PERSISTENT_LAIRS || lair.dojos.len() > MAX_DOJOS_PER_LAIR {
-                return false;
-            }
-        }
         for dojo in &lair.dojos {
             if !dojo_ids.insert(dojo.id) || dojo.root.find_splint(dojo.default_focus).is_none() {
                 return false;
             }
-            if !validate_layout(
-                &dojo.root,
-                1,
-                lair.lifetime.is_persistent(),
-                &mut persistent_splints,
-                &mut splint_ids,
-            ) {
+            if dojo.root.splint_count() > MAX_SPLINTS_PER_DOJO
+                || !validate_layout(&dojo.root, 1, &mut splint_ids)
+            {
                 return false;
             }
         }
@@ -1068,49 +1061,41 @@ fn valid_projection_structure(
     true
 }
 
-fn validate_layout(
-    layout: &LayoutNode,
-    depth: usize,
-    persistent: bool,
-    persistent_splints: &mut usize,
-    splint_ids: &mut HashSet<SplintId>,
-) -> bool {
+fn validate_layout(layout: &LayoutNode, depth: usize, splint_ids: &mut HashSet<SplintId>) -> bool {
     if depth > MAX_LAYOUT_DEPTH {
         return false;
     }
     match layout {
-        LayoutNode::Leaf(splint) => {
-            if !splint_ids.insert(splint.id) {
-                return false;
-            }
-            if persistent {
-                *persistent_splints += 1;
-                *persistent_splints <= MAX_SPLINTS
-            } else {
-                true
-            }
-        }
+        LayoutNode::Leaf(splint) => splint_ids.insert(splint.id),
         LayoutNode::Branch { first, second, .. } => {
-            validate_layout(first, depth + 1, persistent, persistent_splints, splint_ids)
-                && validate_layout(
-                    second,
-                    depth + 1,
-                    persistent,
-                    persistent_splints,
-                    splint_ids,
-                )
+            validate_layout(first, depth + 1, splint_ids)
+                && validate_layout(second, depth + 1, splint_ids)
         }
     }
 }
 
+/// A name, saved state, preset or split makes a layout useful after a restart.
+/// Generated-name recognition only affects this view, never deletion or access.
+fn quick_restore_layout(lair: &Lair, dojo: &Dojo) -> bool {
+    let numbered = dojo.name.strip_prefix("Dojo ").is_some_and(|suffix| {
+        !suffix.is_empty() && suffix.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    lair.retention.is_protected()
+        || lair.provenance.is_some()
+        || !is_generated_terminal_name(&lair.name)
+        || (!numbered && !is_generated_terminal_name(&dojo.name))
+        || !matches!(&dojo.root, LayoutNode::Leaf(pane) if pane.uses_default_title())
+}
+
 fn project_dojo(
     dojo: &Dojo,
-    lair_id: LairId,
+    lair: &Lair,
     lair_node_id: NavigationNodeId,
     attached: &HashSet<DojoId>,
     runtimes: &HashMap<SplintId, &SplintRuntimeSummary>,
     context: NavigationProjectionContext<'_>,
 ) -> NavigationDojo {
+    let lair_id = lair.id;
     let dojo_id = dojo.id;
     let dojo_node_id = NavigationNodeId::Dojo { lair_id, dojo_id };
     let attachment = if attached.contains(&dojo_id) {
@@ -1168,12 +1153,22 @@ fn project_dojo(
             context.window.has_tab_capacity,
         ));
     }
-    if lifecycle == NavigationLifecycle::Restorable {
+    // Aggregate lifecycle is a display summary. A restore must have an
+    // exact process identity for every stopped leaf and leave no gaps.
+    let can_restore = matches!(
+        lifecycle,
+        NavigationLifecycle::Restorable | NavigationLifecycle::Mixed
+    ) && splints.iter().all(|pane| match pane.node.lifecycle {
+        NavigationLifecycle::Running => true,
+        NavigationLifecycle::Restorable => pane.last_incarnation.is_some_and(|id| id != 0),
+        _ => false,
+    });
+    if can_restore {
         capabilities.push(capability(
             NavigationAction::PreviewRestoreDojo,
             context.freshness,
-            context.authority.restore.is_allowed(),
-            false,
+            context.authority.restore.is_allowed() && context.authority.attach.is_allowed(),
+            attachment == WindowAttachment::NotHere,
             context.window.has_tab_capacity,
         ));
     }
@@ -1198,6 +1193,7 @@ fn project_dojo(
         working_directory,
         attachment,
         active_here,
+        quick_restore: quick_restore_layout(lair, dojo),
         splints,
     }
 }
@@ -1700,15 +1696,14 @@ mod tests {
                 .iter()
                 .map(|row| row.target.dojo_id)
                 .collect::<Vec<_>>(),
-            vec![remote_dojo, second_in_first_id, active_dojo]
+            vec![
+                remote_dojo,
+                second_in_first_id,
+                active_dojo,
+                unrecorded_dojo_id
+            ]
         );
         assert_eq!(recent.initial_row, Some(0));
-        assert!(
-            !recent
-                .rows
-                .iter()
-                .any(|row| row.target.dojo_id == unrecorded_dojo_id)
-        );
         assert_eq!(
             recent.creation.unwrap().action,
             NavigationAction::CreateLair
@@ -1769,6 +1764,71 @@ mod tests {
                 .iter()
                 .all(|row| row.target.dojo_id != exited_dojo)
         );
+    }
+
+    #[test]
+    fn quick_pickers_keep_live_work_and_intentional_restores_without_one_off_history() {
+        let mut live = running_lair("terminal-1700000000-1");
+        live.dojos[0].name = "Dojo 1".into();
+        let live_id = live.dojos[0].id;
+        let stopped = |name: &str| {
+            let mut lair = running_lair(name);
+            lair.dojos[0].name = "Dojo 1".into();
+            let id = lair.dojos[0].default_focus;
+            lair.dojos[0].root.find_splint_mut(id).unwrap().state = SplintState::Exited(0);
+            lair
+        };
+        let history = stopped("terminal-1700000000-2");
+        let mut saved = stopped("terminal-1700000000-3");
+        saved.retention = LairRetention::Saved;
+        let mut pinned = stopped("terminal-1700000000-4");
+        pinned.retention = LairRetention::Pinned;
+        let mut named = stopped("Studio");
+        named.dojos[0].name = "Ridgeline".into();
+        let mut mixed = stopped("terminal-1700000000-5");
+        mixed.dojos[0].root = LayoutNode::Branch {
+            axis: Axis::Horizontal,
+            ratio: SplitRatio::new(500).unwrap(),
+            first: Box::new(mixed.dojos[0].root.clone()),
+            second: Box::new(running_leaf("/work")),
+        };
+        let eligible = [&saved, &pinned, &named, &mixed].map(|lair| lair.dojos[0].id);
+        let exited =
+            [&saved, &pinned, &named, &mixed, &history].map(|lair| lair.dojos[0].default_focus);
+        let named_id = named.id;
+        let history_id = history.id;
+        let snapshot = snapshot(vec![history, live, saved, pinned, named, mixed], &exited);
+        let projection = NavigationProjection::build(&snapshot, context(&[])).unwrap();
+        for kind in [
+            NavigationPickerKind::RecentDojos,
+            NavigationPickerKind::ChooseLair,
+        ] {
+            let rows = projection.picker_view(kind, &eligible, &[]).rows;
+            assert_eq!(rows.len(), 5);
+            assert!(!rows.iter().any(|row| row.target.lair_id == history_id));
+            for id in eligible {
+                let row = rows.iter().find(|row| row.target.dojo_id == id).unwrap();
+                assert_eq!(row.target.action, NavigationAction::PreviewRestoreDojo);
+                assert_eq!(row.target.topology_revision, snapshot.revision);
+            }
+            if kind == NavigationPickerKind::RecentDojos {
+                assert_eq!(rows[0].target.dojo_id, live_id);
+                assert_eq!(rows[0].target.action, NavigationAction::AttachDojo);
+            }
+        }
+        let named_rows = projection.picker_view(
+            NavigationPickerKind::ChooseDojo { lair_id: named_id },
+            &[],
+            &[],
+        );
+        assert_eq!(named_rows.rows[0].display_title, "Ridgeline");
+        assert_eq!(projection.explorer_view().lairs.len(), 6);
+        let mut denied = context(&[]);
+        denied.authority.restore = NavigationPermission::Denied;
+        let denied = NavigationProjection::build(&snapshot, denied).unwrap();
+        let recent = denied.picker_view(NavigationPickerKind::RecentDojos, &[], &[]);
+        assert_eq!(recent.rows.len(), 1);
+        assert_eq!(recent.rows[0].target.dojo_id, live_id);
     }
 
     #[test]
@@ -2210,6 +2270,50 @@ mod tests {
         );
         assert_eq!(dojos[&restorable_dojo].splints[0].live_incarnation, None);
         assert_eq!(dojos[&restorable_dojo].splints[0].last_incarnation, Some(2));
+    }
+
+    #[test]
+    fn picker_needs_a_complete_restart_plan_and_space_to_attach() {
+        let mut lair = running_lair("Workbench");
+        let id = lair.dojos[0].default_focus;
+        let pane = lair.dojos[0].root.find_splint_mut(id).unwrap();
+        pane.state = SplintState::Exited(0);
+        let no_rows = |snapshot: &TopologySnapshot, context| {
+            let projection = NavigationProjection::build(snapshot, context).unwrap();
+            assert!(
+                projection
+                    .picker_view(NavigationPickerKind::RecentDojos, &[], &[])
+                    .rows
+                    .is_empty()
+            );
+        };
+        let mut full = context(&[]);
+        full.window.has_tab_capacity = false;
+        no_rows(&snapshot(vec![lair.clone()], &[id]), full);
+        let mut denied = context(&[]);
+        denied.authority.attach = NavigationPermission::Denied;
+        no_rows(&snapshot(vec![lair.clone()], &[id]), denied);
+        lair.dojos[0]
+            .root
+            .find_splint_mut(id)
+            .unwrap()
+            .last_incarnation = None;
+        no_rows(&snapshot(vec![lair.clone()], &[id]), context(&[]));
+        lair.dojos[0]
+            .root
+            .find_splint_mut(id)
+            .unwrap()
+            .last_incarnation = Some(1);
+        let mut unavailable = splinterm_core::Splint::shell("/tmp".into());
+        unavailable.state = SplintState::Exited(1);
+        unavailable.last_incarnation = Some(2);
+        lair.dojos[0].root = LayoutNode::Branch {
+            axis: Axis::Horizontal,
+            ratio: SplitRatio::new(500).unwrap(),
+            first: Box::new(lair.dojos[0].root.clone()),
+            second: Box::new(LayoutNode::Leaf(unavailable)),
+        };
+        no_rows(&snapshot(vec![lair], &[id]), context(&[]));
     }
 
     #[test]
@@ -2706,19 +2810,6 @@ mod tests {
             Err(NavigationProjectionError::InvalidSnapshot)
         );
 
-        let mut too_many_dojos = running_lair("crowded");
-        for index in 1..=MAX_DOJOS_PER_LAIR {
-            too_many_dojos
-                .dojos
-                .push(running_dojo(&format!("Dojo {index}")));
-        }
-        let oversized = snapshot(vec![too_many_dojos], &[]);
-        oversized.validate().unwrap();
-        assert_eq!(
-            NavigationProjection::build(&oversized, context(&[])),
-            Err(NavigationProjectionError::InvalidSnapshot)
-        );
-
         let mut too_deep = running_lair("deep");
         too_deep.dojos[0].root = deep_running_layout(MAX_LAYOUT_DEPTH + 1);
         too_deep.dojos[0].default_focus = too_deep.dojos[0].root.first_splint_id();
@@ -2729,24 +2820,38 @@ mod tests {
             Err(NavigationProjectionError::InvalidSnapshot)
         );
 
-        let lairs = (0..=MAX_PERSISTENT_LAIRS)
-            .map(|index| running_lair(&format!("Lair {index}")))
-            .collect();
-        let too_many_lairs = snapshot(lairs, &[]);
-        too_many_lairs.validate().unwrap();
-        assert_eq!(
-            NavigationProjection::build(&too_many_lairs, context(&[])),
-            Err(NavigationProjectionError::InvalidSnapshot)
-        );
-
         let mut too_many_splints = running_lair("wide");
-        too_many_splints.dojos[0].root = running_layout_with_leaves(MAX_SPLINTS + 1);
+        too_many_splints.dojos[0].root = running_layout_with_leaves(MAX_SPLINTS_PER_DOJO + 1);
         too_many_splints.dojos[0].default_focus = too_many_splints.dojos[0].root.first_splint_id();
         let too_many_splints = snapshot(vec![too_many_splints], &[]);
         too_many_splints.validate().unwrap();
         assert_eq!(
             NavigationProjection::build(&too_many_splints, context(&[])),
             Err(NavigationProjectionError::InvalidSnapshot)
+        );
+    }
+
+    #[test]
+    fn large_catalogs_keep_every_workspace_and_allow_more_dojos() {
+        let mut lairs = (0..200)
+            .map(|index| running_lair(&format!("Lair {index}")))
+            .collect::<Vec<_>>();
+        let crowded = lairs[0].id;
+        for index in 2..=70 {
+            lairs[0].dojos.push(running_dojo(&format!("Dojo {index}")));
+        }
+        let snapshot = snapshot(lairs, &[]);
+        let projection = NavigationProjection::build(&snapshot, context(&[])).unwrap();
+        assert_eq!(projection.lairs.len(), 200);
+        let lair = projection
+            .lairs
+            .iter()
+            .find(|lair| lair.lair_id == crowded)
+            .unwrap();
+        assert_eq!(lair.dojos.len(), 70);
+        assert_eq!(
+            lair.node.capabilities,
+            [enabled(NavigationAction::CreateDojo)]
         );
     }
 

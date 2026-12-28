@@ -211,7 +211,7 @@ EXPECTED_MCP_SCHEMAS = {
     ),
 }
 EXPECTED_MCP_SCHEMA_SHA256 = {
-    'common.schema.json': '381f0dbd8422fd5b1acefb568982b33bd6cf8bae06f7ced1cdb0c4136a8b7413',
+    'common.schema.json': 'c3cf498c2f2fce6856452f1563a891349e5cc242e2486a1c96efb4871327ea77',
     'error.schema.json': 'db5e68a6494912da6a114d055e8b5ae0426051f3f39ab9a5721d9b482e0307fe',
     'resources/control.schema.json': 'bf27457edc5eb95e7635ae4204ca462d319f1bdb64056f667a3409cf11bdcc34',
     'resources/terminal.schema.json': '54015be8b7cfa3880fb98e6c10448a93aa4750935b9f4f70ba9588bf6da302f8',
@@ -239,7 +239,7 @@ EXPECTED_MCP_SCHEMA_SHA256 = {
     'tools/kill_splint.input.schema.json': '125bef6e18229f26bc88c49b3ecf3201187ebcdf49c748fb17c6feca892a247f',
     'tools/kill_splint.output.schema.json': 'bb5213e42d26129c1e887b0b0f84da9813b5aff7a13744217ec7dc294573249c',
     'tools/list_lairs.input.schema.json': '47a14072a82ee7f9365e50bc293c408d6ea1f19652b5ec7aa6324092b26f0a88',
-    'tools/list_lairs.output.schema.json': '5192bb0f845301d7e42b95af226b5a90be5c2851dd218132c9815ee919e13ba7',
+    'tools/list_lairs.output.schema.json': 'a87bdb0f9b985dd1ef54c06c261f32ac0d1c4f71ac5e229eb36af5774d7c729d',
     'tools/new_dojo.input.schema.json': '3680df87054940803a8346157a5f280c876515423057651b29c3e456be1241e9',
     'tools/new_dojo.output.schema.json': 'cb7ffc4f64cccbd790c720d3d44329217c660aec417a6e77e6e9ee35352e0b3b',
     'tools/ping.input.schema.json': '5a7b4c41ee38f501c742ae046bbf3ab28324153c405660014658ec793bb27f9c',

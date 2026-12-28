@@ -62,8 +62,8 @@ pub use splinterm_policy::{executable_identity, inspect_policy_file, policy};
 /// carry only registered live Splints, a subset, so they are bounded by it too.
 /// A retiring Splint has left the registry and is never captured as live.
 pub const MAX_LIVE_SPLINTS: usize = 256;
-// A full persisted topology must be able to run entirely live.
-const _: () = assert!(MAX_LIVE_SPLINTS >= splinterm_core::MAX_SPLINTS);
+// Keep any single saved Dojo restorable on an otherwise idle daemon.
+const _: () = assert!(MAX_LIVE_SPLINTS >= splinterm_core::MAX_SPLINTS_PER_DOJO);
 
 /// Client connections the daemon serves at once.
 ///
