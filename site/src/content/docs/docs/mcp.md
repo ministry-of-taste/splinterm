@@ -3,7 +3,7 @@ title: MCP adapter
 description: Connect Claude Code, Codex, or VS Code to Splinterm over MCP with one-command setup and explicit, revocable workspace access.
 ---
 
-`splinterm-mcp` is an optional local stdio MCP server (`2025-06-18` and `2025-11-25`) for your live `splinterd` sessions. The 0.2.0 release has 34 classic tools. Builds targeting 0.3.0 default to two tools for Code Mode. Both catalogs have the same resources.
+`splinterm-mcp` is an optional local stdio MCP server (`2025-06-18` and `2025-11-25`) for your live `splinterd` sessions. Splinterm 0.3.0 defaults to `splinterm.run` and `splinterm.docs`. Set `SPLINTERM_MCP_SURFACE=classic` to keep the 34 classic tools. Both catalogs have the same resources.
 
 Installing the adapter—or registering it with an agent host—grants **zero** access on its own. Every operation stays denied until you approve a workspace prompt in Splinterm or write an explicit policy rule.
 
@@ -77,7 +77,7 @@ To keep the individual tools and existing host permissions, set `SPLINTERM_MCP_S
 
 ## All workspaces on a trusted host
 
-Builds targeting 0.3.0 offer a per-host opt-in. **Any client running the packaged adapter as your user can read history, type commands, start and end processes and change layouts in every workspace without a prompt.** This includes temporary terminals and new workspaces. An agent can use `takeover: true` to take control from a Window. The rule excludes audit access and permission administration. Upgrade to a matching client and daemon before installing the rule.
+Version 0.3.0 offers a per-host opt-in. **Any client running the packaged adapter as your user can read history, type commands, start and end processes and change layouts in every workspace without a prompt.** This includes temporary terminals and new workspaces. An agent can use `takeover: true` to take control from a Window. The rule excludes audit access and permission administration. Upgrade to a matching client and daemon before installing the rule.
 
 Print the proposed rule with `splinterm policy mcp-template` for `/usr/bin/splinterm-mcp` or `splinterm policy mcp-template --nixos` for `/run/current-system/sw/bin/splinterm-mcp`. Neither command writes files. Review the rule and merge it into your policy, preserving unrelated entries. Follow the [installation and revocation instructions](https://github.com/ministry-of-taste/splinterm/blob/main/docs/mcp.md#all-workspaces-on-a-trusted-host).
 

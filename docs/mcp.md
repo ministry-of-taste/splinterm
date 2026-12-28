@@ -12,8 +12,8 @@ can cover all workspaces on a host you trust.
 
 ## Choose a catalog
 
-The released 0.2.0 adapter exposes 34 classic tools. **Builds targeting
-0.3.0 default to Code Mode.** An agent can find a pane, read it and return
+**Splinterm 0.3.0 defaults to Code Mode.** The 34 classic tools remain
+available through the classic surface. An agent can find a pane, read it and return
 just the lines it needs in one MCP call. Each adapter process lists one
 catalog. Both offer the same topology, terminal and control resources.
 

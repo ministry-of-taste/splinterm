@@ -3,26 +3,30 @@ title: Installation
 description: Install or upgrade Splinterm on Arch Linux and Omarchy.
 ---
 
-Splinterm **0.2.0** is built and validated for **x86_64 Omarchy and Arch Linux** running native Wayland under Hyprland. See [Current status](/docs/status/) for exact platform limits and NixOS notes.
+Splinterm **0.3.0** is built and validated for **x86_64 Omarchy and Arch Linux** running native Wayland under Hyprland. See [Current status](/docs/status/) for exact platform limits and NixOS notes.
+
+**Upgrading an existing installation?** [Save your work first](#upgrading-to-030). Restarting ends running shells.
 
 ## Install from AUR (recommended)
 
-The `splinterm-bin` package downloads verified prebuilt binaries and pulls in `xdg-terminal-exec` without compiling Rust locally. Use `yay` or `paru`:
+Both AUR recipes now specify 0.3.0-1, including the matching optional MCP packages. Check the version your helper offers before confirming.
+
+The `splinterm-bin` package downloads verified prebuilt binaries and pulls in `xdg-terminal-exec` without compiling Rust locally. For the terminal alone, run this command with `yay` or `paru`.
 
 ```bash
 yay -S splinterm-bin
 ```
 
-If you also want the optional MCP server for coding agents, install its matching split package:
+If you already use MCP or want to add it, use the following command instead. The adapter requires the exact version of the main package, so upgrade both together.
 
 ```bash
-yay -S splinterm-mcp-bin
+yay -S splinterm-bin splinterm-mcp-bin
 ```
 
 Prefer compiling locally? Source-built `splinterm` and `splinterm-mcp` packages are on AUR as well (switching between source and `-bin` packages prompts once to replace the conflicting package).
 
 :::note[Checking the AUR version]
-The AUR packages track both stable releases and release candidates—they aren't pinned to stable-only. Check the version your helper offers before confirming an install or upgrade. To pin strictly to stable `v0.2.0` if AUR has moved ahead, follow the exact-tag instructions in the [packaging guide](https://github.com/ministry-of-taste/splinterm/blob/main/docs/packaging.md).
+Both the AUR and the [release installer](#install-with-installsh) can supply prereleases. For exactly 0.3.0, use the [GitHub release packages](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0) or [build the release tag](https://github.com/ministry-of-taste/splinterm/blob/main/docs/packaging.md#build-without-installing).
 :::
 
 ## Recommended on Omarchy
@@ -40,11 +44,15 @@ That adds a small user-owned Hyprland rule for the `terminal` tag, sets Splinter
 
 Until the tag is in place, the first Splinterm window on Omarchy 4 shows one desktop notification as a reminder. To silence it without enabling the integration, add `omarchy-integration-hint=no` under `[main]` in `config.ini`.
 
-## Upgrading from 0.1.x
+## Upgrading to 0.3.0
 
-From **0.2.0 onward**, Splinterm supports live daemon upgrades so your running shells survive package updates.
+**The private protocol changed.** Moving from 0.2.0 or 0.1.x requires restarting `splinterd`. Save your work, back up your layouts and upgrade from a terminal outside Splinterm. Restarting ends every running shell.
 
-Upgrading from **0.1.x to 0.2.0** is a one-time exception: the internal protocol changed, so the upgrade restarts `splinterd` and ends any running shells. Save your work and run that upgrade from another terminal (such as Foot) rather than inside Splinterm.
+- `./install.sh` and `tools/package/upgrade-local-package.sh` stop the active user service after confirmation, before replacing the packages.
+- Installing directly with Pacman leaves the running daemon alone. Accept the next launcher's restart prompt when ready, or run `systemctl --user daemon-reload` followed by `systemctl --user restart splinterd.service`.
+- Update remote endpoints and any MCP adapter together. [Code Mode](/docs/mcp/) is now the default. If your agent depends on individual tool permissions, set `SPLINTERM_MCP_SURFACE=classic` in the adapter environment before upgrading. Review automatic approvals and restart the agent host after the update.
+
+Reopen your Splinterm windows and press `Ctrl+Shift+S` to [review and restore a saved layout](/docs/sessions/). This starts new processes. It cannot recover unsaved changes in an editor or an interrupted program's memory.
 
 ## Install with `./install.sh`
 
@@ -67,7 +75,7 @@ To build and package your current committed `HEAD` locally instead:
 ```
 
 :::caution[Source mode uses committed HEAD only]
-`./install.sh --source` intentionally ignores uncommitted changes in your working tree. Check out the exact `v0.2.0` tag if you want to compile the published stable release from source rather than the tip of `main`.
+`./install.sh --source` intentionally ignores uncommitted changes in your working tree. Check out the exact `v0.3.0` tag if you want to compile the published stable release from source rather than the tip of `main`.
 :::
 
 ## What installation leaves untouched

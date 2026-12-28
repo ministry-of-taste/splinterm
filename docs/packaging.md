@@ -3,21 +3,20 @@
 Release authority, candidate construction, approval boundaries, and the future
 n8n notification role are defined in [Release automation](release-automation.md).
 
-Splinterm **0.2.0 is the current stable release** for x86_64 Omarchy/Arch Linux
-with native Wayland under Hyprland. Newer release candidates are prereleases,
-not new stable releases. Stable notes and immutable assets:
-
-https://github.com/ministry-of-taste/splinterm/releases/tag/v0.2.0
+Splinterm **0.3.0 is the current stable release** for x86_64 Omarchy/Arch Linux
+with native Wayland under Hyprland. The [GitHub release](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0)
+contains the release notes, source archive, packages, checksums and manifest.
+Newer release candidates are prereleases.
 
 `packaging/PKGBUILD` produces split packages for reviewed local and CI builds.
 Its version comes from the checked-out commit; the current tip of `main` is
 development code and may differ from the immutable stable release. Stable
-releases are published from `main` or a maintenance branch; `v0.2.0` came from
-`main`. Use the exact `v0.2.0` tag for a stable 0.2.0 source build, as shown
+releases are published from `main` or a maintenance branch; `v0.3.0` came from
+`main`. Use the exact `v0.3.0` tag for a stable 0.3.0 source build, as shown
 below; do not relabel a development build as stable.
 The local source archive and `SKIP` checksum are valid only in that workflow.
 
-The closed `packaging/release-state.json` record identifies `v0.2.0` as the
+The closed `packaging/release-state.json` record identifies `v0.3.0` as the
 current public release and predecessor for future candidates. It is the machine-readable authority for that
 boundary; candidate construction and promotion both reject a
 different supplied tag even when it exists. `docs/status.md` carries the same
@@ -67,19 +66,23 @@ transfer these sessions.
 
 ## Versioned AUR installation
 
-**AUR is prerelease-capable, not stable-only.** The same `splinterm` and
-`splinterm-bin` package bases distribute stable releases and release candidates;
-a candidate can be offered as an upgrade over stable 0.2.0. Both bases publish
-`0.2.0-1`, including matching optional MCP packages (verified 2026-11-08). Check
-the offered version before confirming. If the channel has advanced, use the
-exact-tag build below or the verified release assets for stable 0.2.0 specifically.
+The same AUR bases can distribute stable releases and prereleases.
+Both AUR recipes now specify 0.3.0-1, including the matching optional MCP packages.
+Check the version offered by your helper before confirming.
+For exactly 0.3.0, use the tagged source build below or the verified
+[GitHub release packages](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0).
 
-Install the prebuilt main package and optional exact-version MCP adapter with
-an AUR helper:
+For the terminal alone, use `yay` or `paru` to install the prebuilt package.
 
 ```bash
 yay -S splinterm-bin
-yay -S splinterm-mcp-bin
+```
+
+If you use MCP or want to add it, run this command instead. The adapter
+requires the exact main package version, so upgrade both together.
+
+```bash
+yay -S splinterm-bin splinterm-mcp-bin
 ```
 
 The source-built alternatives are `splinterm` and `splinterm-mcp`. Migrating to
@@ -106,7 +109,7 @@ against the digest recorded by GitHub, then validates the reviewed candidate
 identity, repository, version, architecture, exact commit-bound package pair,
 and SHA-256 package digests before downloading either package. Historical
 `edge-*` releases cannot be selected. **Prereleases are eligible**: this is not
-a stable-only selector. To install stable 0.2.0 specifically, use the exact-tag
+a stable-only selector. To install stable 0.3.0 specifically, use the exact-tag
 source build below or the verified assets from its release page.
 
 An authenticated GitHub CLI session is used when one is already available;
@@ -147,18 +150,18 @@ implies `--source`) to run the complete `PKGBUILD` `check()` function.
 
 ## Build without installing
 
-The package source must be an exact committed snapshot. For stable 0.2.0, create
+The package source must be an exact committed snapshot. For stable 0.3.0, create
 a separate checkout of the published tag rather than building development
 `main` or changing its version metadata:
 
 ```bash
-git fetch origin tag v0.2.0
-git worktree add --detach .worktrees/stable-0.2.0 v0.2.0
-cd .worktrees/stable-0.2.0
+git fetch origin tag v0.3.0
+git worktree add --detach .worktrees/stable-0.3.0 v0.3.0
+cd .worktrees/stable-0.3.0
 ```
 
 Run the following build and install examples from that stable checkout.
-At that tag, `packaging/PKGBUILD` declares `pkgver=0.2.0` and `pkgrel=1`.
+At that tag, `packaging/PKGBUILD` declares `pkgver=0.3.0` and `pkgrel=1`.
 For other reviewed commits, use the version declared by that commit rather than these filenames.
 The guarded build and validation entry point is:
 
@@ -185,8 +188,8 @@ VM testbed (`tools/testbed/omarchy-vm.sh package-install --confirm-guest-install
 Its equivalent manual build from a clean checkout is:
 
 ```bash
-git archive --format=tar.gz --prefix=splinterm-0.2.0/ \
-  -o packaging/splinterm-0.2.0.tar.gz HEAD
+git archive --format=tar.gz --prefix=splinterm-0.3.0/ \
+  -o packaging/splinterm-0.3.0.tar.gz HEAD
 ```
 
 The archive honors `.gitattributes` `export-ignore` entries; website source and
@@ -205,8 +208,8 @@ creates the main package plus the explicitly optional `splinterm-mcp` split
 package without installing either. Inspect them with:
 
 ```bash
-pacman -Qlp packaging/splinterm-0.2.0-1-x86_64.pkg.tar.zst
-pacman -Qlp packaging/splinterm-mcp-0.2.0-1-x86_64.pkg.tar.zst
+pacman -Qlp packaging/splinterm-0.3.0-1-x86_64.pkg.tar.zst
+pacman -Qlp packaging/splinterm-mcp-0.3.0-1-x86_64.pkg.tar.zst
 namcap packaging/PKGBUILD packaging/*.pkg.tar.zst   # optional
 ```
 
@@ -433,17 +436,15 @@ starts a live upgrade itself. An explicit development socket
 
 ### Bootstrap boundary from 0.1.x
 
-A 0.1.x daemon predates live upgrade and cannot report its shells to a 0.2
-client or hand them over. Moving from 0.1.x to 0.2.0 therefore needs one final
-restart, which ends every running shell and the programs in them; save work
-first. The launcher treats a 0.1.x daemon as unreadable and asks before that
+A 0.1.x daemon predates live upgrade and cannot report its shells to the
+new client or hand them over. Save your work before moving to 0.3.0.
+The required restart ends every running shell and its programs.
+The launcher treats a 0.1.x daemon as unreadable and asks before that
 restart, even when the daemon may be idle, with a best-effort count of its
 running workload units. It asks only from the new `splinterm` beside the old
-daemon's (now replaced) executable. Later compatible 0.2.x upgrades can
-use `splinterm upgrade` where the running daemon reports live upgrade
-available. After any restart, reopen existing Splinterm Windows: a running
-client keeps the old binary, which no longer matches the installed trusted
-client.
+daemon's (now replaced) executable. After any restart, reopen existing
+Splinterm Windows. A running client keeps the old binary, which no longer
+matches the installed trusted client.
 
 ## Live installation and rollback
 
@@ -514,33 +515,40 @@ launches use the new install. Verify the new daemon/client sibling identity
 before launching graphical acceptance; graphical testing remains a separately
 approved, guarded operation.
 
-The manual restart lifecycle for the stable 0.2.0 packages built above is
-shown below. Run it from a terminal not owned by `splinterd`; stopping the daemon
-ends its child processes. Saved topology does not checkpoint running programs.
+To install the stable 0.3.0 packages [built above](#build-without-installing),
+save your work and run **one** of the following commands from a terminal
+outside Splinterm. Pacman leaves the running daemon and its shells alone.
+
+**Terminal only.** Use this command if you have no MCP adapter installed
+and want to keep it that way.
 
 ```bash
-systemctl --user stop splinterd.service
-sudo pacman -U packaging/splinterm-0.2.0-1-x86_64.pkg.tar.zst
-systemctl --user daemon-reload
-systemctl --user start splinterd.service
+sudo pacman -U packaging/splinterm-0.3.0-1-x86_64.pkg.tar.zst
 ```
 
-From 0.2.0 on, install a compatible new build with `pacman -U` without first
-stopping the daemon to preserve running terminals. `splinterm upgrade` reports
-whether it can hand them to the installed build without a restart, and
-`splinterm upgrade --now` performs the live upgrade when available. The one-time
-0.1.x to 0.2.0 upgrade requires the restart above and ends its shells; the
-private protocol versions cannot communicate. Nix installations also require
-a restart in 0.2.0. See [Daemon upgrade](cli.md#daemon-upgrade). Without the
-manual restart or live upgrade, the next desktop launch asks before restarting;
-see
-[Desktop launcher and the running daemon](#desktop-launcher-and-the-running-daemon).
-
-Install the adapter only when an MCP host will be configured:
+**Terminal with MCP.** If the adapter is installed or you want to add it,
+install both packages in the same transaction. The adapter requires the
+exact main package version and release.
 
 ```bash
-sudo pacman -U packaging/splinterm-mcp-0.2.0-1-x86_64.pkg.tar.zst
+sudo pacman -U \
+  packaging/splinterm-0.3.0-1-x86_64.pkg.tar.zst \
+  packaging/splinterm-mcp-0.3.0-1-x86_64.pkg.tar.zst
 ```
+
+Only after Pacman succeeds and you are ready to end all running shells,
+restart the user service. Reopen your Windows and reconnect any MCP clients.
+
+```bash
+systemctl --user daemon-reload && systemctl --user restart splinterd.service
+```
+
+A compatible, already installed Arch build may support live upgrade. Use
+`splinterm upgrade` to check before requesting a handoff. Upgrading from
+0.2.0 or 0.1.x to 0.3.0 requires the restart above. It ends every running
+shell. Nix installations also require a restart. See
+[Daemon upgrade](cli.md#daemon-upgrade) and the
+[desktop launcher](#desktop-launcher-and-the-running-daemon).
 
 The guarded upgrade script upgrades `splinterm-mcp` only when that optional
 package is already installed; it never opts a user in. Remove it independently

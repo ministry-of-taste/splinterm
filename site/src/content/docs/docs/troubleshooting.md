@@ -3,7 +3,7 @@ title: Troubleshooting
 description: Quick checks for installation paths, splinterd health, authorization errors, config failures, and missing Dojos.
 ---
 
-Start here when something local isn't behaving as expected. Keep in mind that Splinterm 0.2.0 is validated on x86_64 Omarchy and Arch Linux under Hyprland—issues outside that environment may not have a supported fix yet.
+Start here when something local isn't behaving as expected. Keep in mind that Splinterm 0.3.0 is validated on x86_64 Omarchy and Arch Linux under Hyprland—issues outside that environment may not have a supported fix yet.
 
 ## Check which binaries are on `PATH`
 
