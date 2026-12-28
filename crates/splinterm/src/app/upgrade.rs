@@ -271,7 +271,7 @@ pub(in crate::app) fn reason_line(
         HandoffBlockingReason::NotPackaged => "The running daemon is not an installed package build, so there is no installed build to hand off to and no rollback.".to_owned(),
         HandoffBlockingReason::RollbackUnavailable => "The running daemon has no rollback copy, so a failed upgrade could not roll back. Either it could not keep one, or it was itself started by a live upgrade or a rollback, which needs a restart before another live upgrade.".to_owned(),
         HandoffBlockingReason::Unsupported if provenance == HandoffBuildProvenance::NixStore => {
-            "Live upgrade is not supported for Nix installations in Splinterm 0.2.0.".to_owned()
+            "Live upgrade is not supported for Nix installations.".to_owned()
         }
         // Any other build that refuses: a daemon from before live upgrade
         // was enabled. (An unknown build provenance never reaches the
@@ -971,16 +971,14 @@ mod tests {
         let (exit, lines) = outcome_lines(
             &DaemonHandoffOutcome::Unavailable {
                 reasons: vec![HandoffBlockingReason::Unsupported],
-                message: "daemon handoff is unavailable: live handoff is not supported for Nix-store installations in Splinterm 0.2.0; restart the daemon to run the upgraded build".to_owned(),
+                message: "daemon handoff is unavailable: live handoff is not supported for Nix-store installations. Restart the daemon to run the upgraded build".to_owned(),
             },
             &nix,
         );
         assert_eq!(exit, UpgradeExit::Unavailable);
         let text = lines.join("\n");
         assert!(
-            text.contains(
-                "Live upgrade is not supported for Nix installations in Splinterm 0.2.0."
-            ),
+            text.contains("Live upgrade is not supported for Nix installations."),
             "{text}"
         );
         assert!(text.contains(RESTART_COMMANDS[0]), "{text}");

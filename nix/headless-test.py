@@ -168,7 +168,7 @@ with subtest("configured default shell gets a PTY and the requested working dire
 
 with subtest("a Nix-store daemon refuses live upgrade and keeps the restart path"):
     # Plan 0061 (operator decision 2026-10-18): live upgrade ships for Arch
-    # and AUR packages only in 0.2.0. A Nix-provenance daemon reports Nix as
+    # and AUR packages only. A Nix-provenance daemon reports Nix as
     # unsupported, refuses `upgrade --now` before anything changes (exit 4),
     # and upgrades by restarting.
     pid, cgroup = create_workload(automatic, "nix-upgrade-workload")
@@ -177,7 +177,7 @@ with subtest("a Nix-store daemon refuses live upgrade and keeps the restart path
         "Nix store build",
         "Rollback copy: kept",
         "Live upgrade: not available now.",
-        "Live upgrade is not supported for Nix installations in Splinterm 0.2.0.",
+        "Live upgrade is not supported for Nix installations.",
         "systemctl --user stop splinterd.service",
     ):
         assert expected in report, (expected, report)
@@ -187,9 +187,9 @@ with subtest("a Nix-store daemon refuses live upgrade and keeps the restart path
     assert status == 4, (status, output)
     for expected in (
         "Live upgrade is not available now.",
-        "Live upgrade is not supported for Nix installations in Splinterm 0.2.0.",
+        "Live upgrade is not supported for Nix installations.",
         "splinterd: daemon handoff is unavailable: live handoff is not supported "
-        "for Nix-store installations in Splinterm 0.2.0",
+        "for Nix-store installations. Restart the daemon to run the upgraded build",
         "Nothing changed; every terminal keeps running.",
         "systemctl --user start splinterd.service",
     ):

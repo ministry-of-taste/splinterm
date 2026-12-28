@@ -87,6 +87,14 @@ class InstallerSafetyTest(unittest.TestCase):
             self.assertEqual(source.count("options=("), 1)
             self.assertIn("'!strip'", source)
 
+    def test_quickjs_build_uses_native_objects_in_both_source_packages(self) -> None:
+        for directory in ("packaging", "packaging/aur"):
+            with self.subTest(directory=directory):
+                recipe = (ROOT / directory / "PKGBUILD").read_text(encoding="utf-8")
+                options = re.search(r"^options=\(([^)]*)\)$", recipe, re.MULTILINE)
+                self.assertIsNotNone(options)
+                self.assertIn("'!lto'", options.group(1).split())
+
     def test_package_build_version_matches_workspace_authority(self) -> None:
         cargo = (ROOT / "Cargo.toml").read_text(encoding="utf-8")
         package = (ROOT / "packaging/PKGBUILD").read_text(encoding="utf-8")
@@ -697,7 +705,8 @@ class InstallerSafetyTest(unittest.TestCase):
         upgrade = shell_function(hooks, "post_upgrade")
         for expected in (
             "never restarts user services",
-            "0.1.x",
+            "0.1.x or 0.2.0 to 0.3.0",
+            "Restarting ends every running shell",
             "splinterm upgrade",
             "reopen",
             "asks before",

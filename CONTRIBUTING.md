@@ -57,7 +57,7 @@ git branch -D feat/0039-binding-help-search
 ```
 
 Do not publish releases from task branches. Release candidates and promotion
-remain bound to reviewed commits on `main` for the active 0.2 line or
+remain bound to reviewed commits on `main` for the active release line or
 `maint/0.1` for the 0.1 maintenance line. Candidate construction and promotion
 must be dispatched from the same authority branch.
 

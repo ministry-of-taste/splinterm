@@ -135,8 +135,7 @@ const fn vm_acceptance_build() -> bool {
 /// in an `Execute` refusal's message and the daemon's log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LiveHandoffUnsupported {
-    /// A Nix-store build. Live handoff is refused for all of Splinterm
-    /// 0.2.0, and these daemons upgrade by restarting.
+    /// A Nix-store build. These daemons upgrade by restarting.
     NixStore,
     /// Window continuity is not ready: [`WINDOW_CONTINUITY_READY`] is false,
     /// as only in a build from before live handoff was enabled for 0.2.0.
@@ -153,7 +152,7 @@ impl LiveHandoffUnsupported {
     pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::NixStore => {
-                "live handoff is not supported for Nix-store installations in Splinterm 0.2.0; restart the daemon to run the upgraded build"
+                "live handoff is not supported for Nix-store installations. Restart the daemon to run the upgraded build"
             }
             Self::WindowContinuityPending => {
                 "live handoff is not available in this build because open Windows cannot survive it; restart the daemon to run the upgraded build"
@@ -707,7 +706,7 @@ mod tests {
         assert_eq!(refused.code, ErrorCode::HandoffUnavailable);
         assert_eq!(
             refused.message,
-            "daemon handoff is unavailable: live handoff is not supported for Nix-store installations in Splinterm 0.2.0; restart the daemon to run the upgraded build"
+            "daemon handoff is unavailable: live handoff is not supported for Nix-store installations. Restart the daemon to run the upgraded build"
         );
         assert_eq!(refused.handoff_blocking_reasons, report.blocking_reasons);
         // With nothing else blocking, Nix alone still refuses, as Unsupported.

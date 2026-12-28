@@ -12,6 +12,9 @@
   <description><p>A native Wayland terminal with a headless daemon that keeps shells, layouts, and scrollback alive for human clients and explicitly bounded automation.</p></description>
   <url type="homepage">https://github.com/ministry-of-taste/splinterm</url>
   <releases>
+    <release version="0.3.0" date="2026-12-28" type="stable">
+      <description><p>Restore stopped panes from Recent Dojos, use the Kitty keyboard protocol and automate multi-step tasks with MCP Code Mode.</p></description>
+    </release>
     <release version="0.1.0-alpha2" date="2026-08-11" type="development">
       <description><p>Restores command palette navigation, activation, dismissal, and plain Enter confirmation in rename prompts.</p></description>
     </release>
