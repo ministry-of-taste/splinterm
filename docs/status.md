@@ -1,6 +1,6 @@
 # Current product status
 
-- **Current public version tag:** `v0.2.0`
+- **Current public version tag:** `v0.3.0`
 
 This document is the repository authority for Splinterm's current maturity,
 validated product scope, availability, and release gates. Retained public
@@ -10,12 +10,14 @@ sequence, and this page owns what the product is today.
 
 ## Maturity
 
-**Splinterm 0.2.0 is the current stable release.**
-0.1.1 and 0.1.0 remain historical stable releases; 0.1.0 was the first.
+**Splinterm 0.3.0 is the current stable release.**
+0.2.0, 0.1.1 and 0.1.0 are historical stable releases. [Save your work
+before upgrading](packaging.md#upgrading-to-030). The required daemon
+restart ends running shells.
 
 Source, documentation, and immutable versioned GitHub packages are publicly
-available. Both AUR package bases publish 0.2.0-1, including matching optional
-MCP packages. Core terminal emulation, daemon-owned persistence, multiplexing,
+available. Both AUR recipes now specify 0.3.0-1, including the matching optional MCP packages.
+Core terminal emulation, daemon-owned persistence, multiplexing,
 native Wayland presentation, Arch packaging, and bounded automation workflows
 are implemented and validated in the scopes named below. Public availability is
 not a promise of broader platform compatibility or a support lifetime. The
@@ -38,7 +40,7 @@ The current product target is:
   tests as release authority; Foot 1.27.0 commit
   `3c5b584b0eafa772eb4376fb6eaf6643399e190e` remains an optional historical
   differential under [ADR 0013](adr/0013-splinterm-owned-renderer-acceptance.md);
-- stable `v0.2.0` release assets built from clean committed source; and
+- stable `v0.3.0` release assets built from clean committed source; and
 - guarded installed-package evidence for the Alpha3 command, scrollback,
   saved-Lair, Wayland file-drop, and Omarchy screensaver workflows; isolated
   exact-package acceptance for the Alpha3.1 transient-tab hotfixes; accepted
@@ -71,17 +73,61 @@ guarded live valid-font replacement and invalid-candidate rollback acceptance
 without replacing the Window, daemon, shell, or Splint incarnation. This behavior
 shipped in stable 0.1.0 after the release-candidate cycle.
 
-## Stable 0.2.0 publication
+## Stable 0.3.0 publication
+
+[Splinterm 0.3.0](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0) was published on 2026-12-28 at 20:00 UTC
+from `074a04d7d646bb937f90bb15576907bb8390368b` on `main`. Its predecessor is `v0.2.0`.
+
+- Recent Dojos previews the commands and directories for stopped panes.
+  Confirming **Restore** starts fresh processes and leaves running panes alone.
+  The catalog now uses a shared metadata budget in place of fixed workspace counts.
+- Applications can opt into the Kitty keyboard protocol, including distinct
+  keypad keys, modifiers, repeats and releases.
+- The optional MCP adapter defaults to [Code Mode](mcp.md#use-code-mode).
+  It preserves the 34 classic tools with `SPLINTERM_MCP_SURFACE=classic`.
+- If a pane loses its display stream, unrelated tabs stay open. The client
+  reports interrupted input and never replays it.
+- The private protocol changed from 48 to 51. **Upgrading from 0.2.0 or
+  0.1.x requires restarting the daemon and ends live shells.** See the
+  [upgrade guide](packaging.md#upgrading-to-030).
+
+### Publication evidence
+
+The [main push CI run](https://github.com/ministry-of-taste/splinterm/actions/runs/52354888263)
+attests to the published commit. The [candidate run](https://github.com/ministry-of-taste/splinterm/actions/runs/52358833659)
+built the packages once. [Protected promotion](https://github.com/ministry-of-taste/splinterm/actions/runs/52374057231)
+published those bytes. We verified the tag, release notes and all five assets
+against the candidate and the publication receipt.
+
+An Omarchy VM ran the exact candidate main package before promotion. The checks
+covered launch and typing, review and cancellation of a saved layout, restore
+of three stopped panes and distinct Tab and Ctrl+I input. The matching
+optional adapter completed a read-only Code Mode request from the extracted
+MCP package.
+
+- `SHA256SUMS`
+  SHA-256 `dfd9a315133bdc81c8fc7e81d843b79217d49ed90a7e389ac47609c1fea00281`
+- `candidate-manifest.json`
+  SHA-256 `a55247cb1be80bbdfbb41e193e6c19993d0e15979d6b5ff6a0c8918d4c1fc294`
+- `splinterm-0.3.0.tar.gz`
+  SHA-256 `43808013e83cd3ecb01431b4bdca549b21709a512c7e1f1cd0fd30085cec3bbe`
+- `splinterm-074a04d7d646bb937f90bb15576907bb8390368b-x86_64.pkg.tar.zst`
+  SHA-256 `eef90e4c04dd5bff6012a2d3e934fa6548526926892c517b7e05fdffc7285f6b`
+- `splinterm-mcp-074a04d7d646bb937f90bb15576907bb8390368b-x86_64.pkg.tar.zst`
+  SHA-256 `be8d389b3d6ecee43a245b2b73f9b10184771b3fd0d25cc96089b52904e399b0`
+
+On 2026-12-28, fresh anonymous clones matched all six files from the verified candidate. The AUR source commit is `ca67e17e31a1f2ab9c1468fc88a1c682daa77173` and the prebuilt commit is `cea7076c07434513599aefd1c95439de22046aae`.
+
+## Historical stable 0.2.0 publication
 
 `v0.2.0` was published on 2026-11-03 at 04:43 UTC (2026-11-02 in the
 maintainer's local time) from
 `1f129ff88c1cfdcd498ec44eed38b3328d9c94a1` on `main`, as **Splinterm 0.2.0**.
-It is GitHub Latest, not a prerelease.
+This was the previous stable release.
 
-Current stable release notes and assets:
-https://github.com/ministry-of-taste/splinterm/releases/tag/v0.2.0
+The [0.2.0 release](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.2.0) preserves its release notes and assets.
 
-The release adds live daemon upgrade from 0.2.0 on, easy agent access under
+This release introduced live upgrade for compatible packages, easy agent access under
 [ADR 0014](adr/0014-easy-agent-access.md), explicitly reported agent status,
 the startup Dojo picker, remote launch from inside the app, and Omarchy 4 theme
 integration. The one-time upgrade from 0.1.x to 0.2.0 restarts the daemon and
@@ -104,7 +150,7 @@ adapter together. See [Packaging](packaging.md) for the upgrade procedure.
   `61936ffb9df2917e25e69e65360c4813103da265dae4697d4043e78ff73c48ee`.
 - MCP package SHA-256:
   `9841678a36fb518db2bd9d6dd683bb7f2ec46f2541bb614d6c52f7b748fb9dda`.
-- Both AUR package bases publish `0.2.0-1`, including matching optional MCP
+- Both AUR package bases published `0.2.0-1`, including matching optional MCP
   packages (verified 2026-11-08 against AUR RPC and anonymous Git remote HEADs).
   Source base commit: `5474f70f19c43e26dc709838a17e02e32c3a4400`.
   Prebuilt base commit: `de99d4f3e88f2bb5f0123bcc1b6f0ba5f7f7f66c`.
@@ -157,7 +203,7 @@ No new graphical sequence or package installation was run for finalization.
 Recorded RC3 guest package/search/cwd acceptance used `55d7c7b9`; its product
 source matches published RC3, with only testbed cleanup changes afterward.
 This does not claim a fresh installed-final-package matrix or close every
-Explorer follow-up. Live daemon upgrade is supported from 0.2.0 on; the
+Explorer follow-up. Live upgrades require compatible installed packages; the
 one-time 0.1.x to 0.2.0 upgrade restarts the daemon and ends its shells. Save
 work and perform that upgrade from an independent terminal. See [Packaging](packaging.md) for exact-tag installation and recovery.
 
@@ -177,7 +223,7 @@ are historical prereleases now superseded by stable `v0.1.1`. Release listing:
 
 https://github.com/ministry-of-taste/splinterm/releases
 
-**Live daemon upgrade is supported from 0.2.0 on.** The one-time 0.1.x to
+**Live upgrades require compatible installed packages.** The one-time 0.1.x to
 0.2.0 upgrade restarts the daemon and ends its shells; saved topology does not
 checkpoint running applications. Save your work and perform that upgrade from
 a terminal not owned by `splinterd`, then reopen Splinterm Windows. See
@@ -394,16 +440,16 @@ post-alpha3, pre-1.0 roadmap milestone.
 | JSON/NDJSON automation | Implemented and validated | Versioned schema-major-2 one-shot and subscription contracts with stable exit categories and checked-in schemas. See [Automation](automation.md) and [CLI reference](cli.md). |
 | SSH relay | Implemented and validated | Policy-scoped stdio automation relay and private human graphical relay; no daemon network listener. See [Remote access](remote.md). |
 | Native remote graphical client | Implemented and validated | Profile-bound OpenSSH transport, native picker/window workflow, control, reconnect diagnostics, and client-local lifecycle; remote image transfer is not supported. See [Remote access](remote.md). |
-| MCP adapter | Implemented and validated | The optional adapter uses its own executable identity. The 0.2.0 release offers 34 classic tools. Builds targeting 0.3.0 default to [Code Mode](mcp.md#use-code-mode) and preserve classic via `SPLINTERM_MCP_SURFACE=classic`. |
+| MCP adapter | Implemented and validated | The optional adapter uses its own executable identity. Version 0.3.0 defaults to [Code Mode](mcp.md#use-code-mode) and keeps 34 classic tools via `SPLINTERM_MCP_SURFACE=classic`. |
 | Agent status reporting | Released in 0.2.0; accepted in the Omarchy VM | Agents explicitly report `working`, `needs_input`, `done`, `error`, or `idle` through `splinterm agent-status`, `--output json`, or the MCP tool `splinterm.report_agent_status`; `inspect` and `topology` outputs carry an optional `agent_status`. A process inside the Splint's session or ancestry self-reports without a grant; detached agents need `agent_status_report`. Nothing is inferred from terminal content. The graphical client shows a static built-in Tabler icon per Splint in the Explorer, a per-Dojo tab badge, stale and unavailable markers, state-word search, accessible state names and filtered announcements, and a **Clear agent status** palette command; `[explorer] agent-status=no` hides it. See [Automation](automation.md#agent-status), [Human usage](usage.md#agent-status-in-the-explorer-and-on-dojo-tabs), and [MCP](mcp.md). |
 | Easy agent access | Released in 0.2.0; accepted in the Omarchy VM | Per [ADR 0014](adr/0014-easy-agent-access.md): three access levels (Look, Look and type, Manage), three durations (just this once, while this workspace is open, always for this workspace), remembered grants for protected and Nix profile installs, a default-deny trusted prompt, and bounded, cancellable pending requests; a request a grant already covers is answered without a prompt. The access list with per-entry revoke and Revoke all access work through `splinterm access` (human and JSON), and `splinterm mcp setup` adds the MCP adapter to Claude Code, Codex, or VS Code in one step without granting anything (human and JSON). The **Agent access** list in the command palette revokes per entry, **Revoke all access** in the palette first shows exact counts, the Explorer marks which workspaces, Dojos, and Splints an agent can reach or is connected to, and a waiting indicator (an Explorer mark, the Window title, and the palette count) shows requests awaiting an answer. A click in the **Agent access** list only selects a row; Enter revokes. See [Automation](automation.md#easy-agent-access) and [MCP](mcp.md#easy-agent-access). |
 | Terminal images | Supported documented subset | Sixel, practical static Kitty, and inline iTerm2 PNG subsets are bounded; full Kitty graphics is not claimed. See [Images](images.md). |
 | Arch/Omarchy packaging | Stable release available | Immutable versioned GitHub and AUR split packages, service, desktop metadata, upgrade checks, trusted-client identity, and rollback guidance. See [Packaging](packaging.md). |
-| AUR packages | 0.2.0-1 available | Prerelease-capable channel, not stable-only. Prebuilt [`splinterm-bin`](https://aur.archlinux.org/packages/splinterm-bin) publishes `splinterm-bin` and optional `splinterm-mcp-bin` from checksummed immutable versioned-release assets without local compilation. Source-built [`splinterm`](https://aur.archlinux.org/packages/splinterm) and `splinterm-mcp` remain available. |
+| AUR packages | 0.3.0-1 recipes verified | Prerelease-capable channel, not stable-only. Prebuilt [`splinterm-bin`](https://aur.archlinux.org/packages/splinterm-bin) publishes `splinterm-bin` and optional `splinterm-mcp-bin` from checksummed immutable versioned-release assets without local compilation. Source-built [`splinterm`](https://aur.archlinux.org/packages/splinterm) and `splinterm-mcp` remain available. |
 | Public source and versioned releases | Available | The repository, documentation, versioned GitHub releases and prereleases, and AUR packages are public. The retired rolling edge channel is no longer produced or consumed. |
-| Live daemon upgrade | Implemented and validated | From 0.2.0 on a newly installed build takes over running terminals; 0.1.x to 0.2.0 restarts once. See [Packaging](packaging.md). |
-| Stable release scope | 0.2.0 released | The documented Omarchy/Arch Linux target only; broader compatibility and a support lifetime are not promised. |
-| Nix and broader distribution | Release-scoped Nix checks | Stable 0.2.0 includes a source flake and desktop/headless module; wider deployment acceptance and broader Linux support remain separate. |
+| Live daemon upgrade | Compatible Arch packages only | Moving from 0.2.0 or 0.1.x to 0.3.0 requires a restart that ends running shells. See [Packaging](packaging.md#upgrading-to-030). |
+| Stable release scope | 0.3.0 released | The documented Omarchy/Arch Linux target only; broader compatibility and a support lifetime are not promised. |
+| Nix and broader distribution | Release-scoped Nix checks | Stable 0.3.0 includes a source flake and desktop/headless module; wider deployment acceptance and broader Linux support remain separate. |
 
 **Classification meanings:** implemented means present in current code; validated
 means required recorded evidence exists for the named scope; supported means a
@@ -433,7 +479,7 @@ behavior; deferred means intentionally outside the present product.
   comparison gates. Earlier burst-output no-go evidence remains historical; new
   performance concerns require fresh attribution against the current baseline.
 
-## Boundaries beyond stable 0.2.0
+## Boundaries beyond stable 0.3.0
 
 The stable release does not imply broader guarantees. Expanding its scope
 requires explicit decisions and validation about:
@@ -447,7 +493,7 @@ requires explicit decisions and validation about:
 - public installation and recovery testing beyond the maintainer workflow; and
 - any promised Nix, sandboxed package, or broader Linux support.
 
-These boundaries do not change the published stable 0.2.0 designation and
+These boundaries do not change the published stable 0.3.0 designation and
 must not be inferred as additional compatibility or support promises.
 
 ## Documentation authority

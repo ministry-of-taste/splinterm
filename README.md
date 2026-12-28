@@ -16,7 +16,7 @@ You get built-in tabs, split panes, presets, and SSH-backed remote windows witho
 Splinterm is written in Rust, grounded in [Foot](https://codeberg.org/dnkl/foot)'s terminal emulation, and built first for **Omarchy and Arch Linux** (`x86_64`, native Wayland under Hyprland).
 
 > [!NOTE]
-> **Current release: 0.2.0** for x86_64 Omarchy and Arch Linux. Live daemon upgrades work from 0.2.0 onward (upgrading from 0.1.x to 0.2.0 is a one-time restart that ends existing shells). For exact platform limits, validation status, and NixOS notes, see [Current status](docs/status.md).
+> [**Splinterm 0.3.0**](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0) is available for x86_64 Omarchy and Arch Linux. **Save your work before upgrading from 0.2.0 or 0.1.x.** The required daemon restart ends running shells. Read the [upgrade instructions](docs/packaging.md#upgrading-to-030) and [platform limits](docs/status.md).
 
 ## Why Splinterm
 
@@ -27,15 +27,22 @@ Splinterm is written in Rust, grounded in [Foot](https://codeberg.org/dnkl/foot)
 
 ## Install
 
-On **x86_64 Omarchy / Arch Linux**, install the prebuilt AUR package with `yay` or `paru`:
+For exactly **0.3.0** on x86_64 Omarchy or Arch Linux, use the [verified GitHub packages](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0) or [build the release tag](docs/packaging.md#build-without-installing). Both AUR package bases now carry 0.3.0-1.
+
+For the terminal alone, use `yay` or `paru` to install the prebuilt package.
 
 ```bash
 yay -S splinterm-bin
-# Optional MCP adapter:
-yay -S splinterm-mcp-bin
 ```
 
-Source-built `splinterm` and `splinterm-mcp` packages are also on AUR. Because the AUR channel can also carry release candidates between stable releases, check the version your helper offers before confirming—or install an exact release tag with [docs/packaging.md](docs/packaging.md).
+If you use MCP or want to add it, run this command instead. The adapter
+requires the exact main package version, so upgrade both together.
+
+```bash
+yay -S splinterm-bin splinterm-mcp-bin
+```
+
+The AUR also offers source-built `splinterm` and `splinterm-mcp` packages. Both the AUR and the [release installer](#other-install-methods) can supply prereleases. Check the version before confirming.
 
 ### Recommended on Omarchy
 
@@ -130,7 +137,7 @@ Closing a window or tab detaches your view; terminating a running Splint or Dojo
 
 ## Automation, remote access, and configuration
 
-- **Automation & MCP:** Scripts and agents can inspect sessions, stream events, report live agent status, or send input via the versioned JSON/NDJSON CLI, SSH stdio relay, or optional MCP adapter. Machine clients never inherit human graphical trust; access is controlled through explicit workspace consent or policy rules. Builds targeting 0.3.0 add [MCP Code Mode](docs/mcp.md#use-code-mode) for multi-step tasks in one call. See [`docs/automation.md`](docs/automation.md), [`docs/mcp.md`](docs/mcp.md), [`docs/integrations.md`](docs/integrations.md), and [`dist/schemas/v2/`](dist/schemas/v2/).
+- **Automation & MCP:** Scripts and agents can inspect sessions, stream events, report live agent status, or send input via the versioned JSON/NDJSON CLI, SSH stdio relay, or optional MCP adapter. Machine clients never inherit human graphical trust; access is controlled through explicit workspace consent or policy rules. The optional 0.3.0 adapter defaults to [MCP Code Mode](docs/mcp.md#use-code-mode) for multi-step tasks in one call. See [`docs/automation.md`](docs/automation.md), [`docs/mcp.md`](docs/mcp.md), [`docs/integrations.md`](docs/integrations.md), and [`dist/schemas/v2/`](dist/schemas/v2/).
 - **Remote sessions:** Open native remote Wayland windows over your own OpenSSH setup without running a daemon network listener—no automation policy required for human SSH sessions. See [`docs/remote.md`](docs/remote.md).
 - **Configuration & Omarchy themes:** Configured in `${XDG_CONFIG_HOME:-~/.config}/splinterm/config.ini`. On Omarchy, Splinterm automatically tracks your active theme (`foot.ini`, `colors.toml`, `shell.toml`) and live monospace font changes without restarting windows or shells. See the [configuration guide](https://splinterm.com/docs/configure/configuration/).
 

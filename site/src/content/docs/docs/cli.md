@@ -54,7 +54,7 @@ New Lairs start with `Dojo 1`. Omitting `--name` on `new-dojo` picks one higher 
 | `relaunch SPLINT_ID [--cwd DIR] [-- ARGV...]` | Start a new incarnation of an exited Splint, optionally replacing its directory or argv. |
 | `close SPLINT_ID` | Remove an exited Splint and collapse its split. |
 | `close-dojo DOJO_ID` | Remove a Dojo once all of its Splints have exited. |
-| `upgrade [--now]` | Live-upgrade `splinterd` in place after a package update without ending running shells (from 0.2.0 onward). |
+| `upgrade [--now]` | Check or request live upgrade between compatible installed packages. [The move to 0.3.0](/docs/install/#upgrading-to-030) from 0.2.0 or 0.1.x requires a restart. |
 | `reset` | Back up and wipe all persistent topology, then restart `splinterd`. |
 
 Restoring is always explicit; Splinterm never re-runs saved commands automatically.

@@ -588,7 +588,7 @@ explicit collision-safe workflow. See [Presets](presets.md) for exact behavior.
 
 ## Keypad and modified keys in terminal applications
 
-Development builds support the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/).
+Splinterm 0.3.0 supports the [Kitty keyboard protocol](https://sw.kovidgoyal.net/kitty/keyboard-protocol/).
 Applications opt in per pane. There is no setting to enable. An application
 that requests disambiguation can distinguish the keypad from the number row,
 keypad Enter from Return, and Ctrl+I from Tab. Check Num Lock if a keypad
@@ -598,7 +598,7 @@ Ordinary shells keep their usual input. The main screen retains its settings
 when an application leaves the alternate screen. If a program leaves keyboard
 reporting enabled and the shell still accepts typing, run `reset` at the prompt.
 In report-all mode even letters and Return may be encoded. Open a new pane
-if the shell cannot accept a command. Use matching development builds of the
+if the shell cannot accept a command. Use matching versions of the
 Window and daemon, including on a remote host.
 
 ## Pointer, selection, clipboard, and URLs
@@ -1019,9 +1019,9 @@ policy, or recovery work.
 
 `splinterm upgrade` shows whether the daemon could hand its running terminals to
 a newly installed build without stopping them, and `splinterm upgrade --now`
-starts that live upgrade. It needs an installed package build; Nix installations
-are refused for all of Splinterm 0.2.0. Whenever it reports live upgrade as
-unavailable, restarting the daemon remains the upgrade path. See
+starts that live upgrade. It needs compatible installed packages. Nix users
+and anyone moving from 0.2.0 or 0.1.x to 0.3.0 must restart the daemon.
+[Save your work first](packaging.md#upgrading-to-030). See
 [Daemon upgrade](cli.md#daemon-upgrade).
 
 During a live upgrade every Window shows "Preparing upgrade…" and then

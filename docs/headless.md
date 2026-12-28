@@ -250,22 +250,19 @@ unknown files or weaken ownership checks to force startup.
 
 `splinterm upgrade` reports whether the running daemon could hand its terminals
 to the installed build without a restart, and `splinterm upgrade --now` starts
-that live upgrade. Nix installations are refused for all of Splinterm 0.2.0, and
-whenever the command reports live upgrade as unavailable, the restart procedure
-above remains the upgrade path. The command never restarts the daemon itself.
+that live upgrade. Nix installations require a restart. So does the move from
+0.2.0 or 0.1.x to 0.3.0. [Save your work before upgrading](packaging.md#upgrading-to-030).
+When live upgrade is unavailable, follow the restart procedure above.
+The command never restarts the daemon itself.
 See [Daemon upgrade](cli.md#daemon-upgrade) for its prompts, trust rule, and
 exit statuses.
 
-## Accepted 0.2 upgrade contract (launcher states implemented)
+## Daemon upgrade and launcher behavior
 
-The guarded in-place re-exec contract in
-[ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md) is enabled for `0.2.0`
-through `splinterm upgrade --now`; the preceding restart procedure remains
-authoritative wherever live upgrade is unavailable, such as for Nix
-installations. The desktop launcher now implements the matching, idle-restart,
-active-confirmation, and `0.1.x` bootstrap states below; see
-[Desktop launcher and the running daemon](packaging.md#desktop-launcher-and-the-running-daemon).
-The accepted `0.2.0` target distinguishes four paths:
+Compatible installed builds support the guarded in-place re-exec contract in
+[ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md) through
+`splinterm upgrade --now`. The [desktop launcher](packaging.md#desktop-launcher-and-the-running-daemon)
+distinguishes four paths.
 
 - **matching** — the installed and running build identities match;
 - **compatible** — explicit handoff and checkpoint ranges overlap, so a guarded
@@ -277,9 +274,8 @@ The accepted `0.2.0` target distinguishes four paths:
 - **active incompatible** — launch blocks until the user explicitly confirms a
   destructive restart showing the exact affected Splint count.
 
-The first upgrade from `0.1.x` to a handoff-capable `0.2.0` daemon is a separate
-one-time bootstrap path because the running old daemon cannot gain handoff
-support retroactively. It always requires confirmation, including when the old
+Upgrading from `0.1.x` is a separate bootstrap path because the old
+daemon lacks handoff support. It always requires confirmation, including when the old
 daemon may be idle; because a `0.1.x` daemon cannot report its live Splints, the
 count shown is a best-effort count of its running workload units. Package scriptlets only install
 files and report the boundary; they do not restart or hand off a user's service.
@@ -294,7 +290,7 @@ reconnect and reauthenticate without inheriting old-generation authority.
 
 This planned-upgrade continuity does not cover daemon crash, logout without
 lingering, reboot, or host loss. Under ADR 0012, body-bearing handoff checkpoints
-use only anonymous sealed memory-backed descriptors, and `0.2.0` durable recovery
+use only anonymous sealed memory-backed descriptors, and durable recovery
 remains recipe-only and stores no terminal grids, scrollback bodies, image
 bodies, parser state, replies, or input. See
 [ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md) and

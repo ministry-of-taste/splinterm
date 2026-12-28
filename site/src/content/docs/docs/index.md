@@ -71,7 +71,7 @@ hero:
   </a>
   <a href="/docs/roadmap/">
     <span class="route-index">09</span>
-    <span class="route-copy"><strong>See what’s next</strong><small>How Splinterm is moving from 0.2.0 toward a supported 1.0 release.</small></span>
+    <span class="route-copy"><strong>See what’s next</strong><small>How Splinterm is moving from 0.3.0 toward a supported 1.0 release.</small></span>
     <span class="route-meta">Roadmap</span>
     <span class="route-arrow" aria-hidden="true">↗</span>
   </a>
@@ -84,7 +84,7 @@ hero:
 </nav>
 
 <div class="docs-home-footer">
-  <p><span>Stable 0.2.0</span> Validated on x86_64 Omarchy and Arch Linux with Wayland under Hyprland.</p>
+  <p><span>Stable 0.3.0</span> Validated on x86_64 Omarchy and Arch Linux with Wayland under Hyprland.</p>
   <div>
     <a href="/docs/status/">Current status</a>
     <a href="/docs/roadmap/">Roadmap</a>

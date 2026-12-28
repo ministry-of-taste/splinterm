@@ -131,7 +131,7 @@ For unattended scripts or headless servers, use `~/.config/splinterm/policy.json
 - row, byte, result, subscription, spawn, and deadline limits; and
 - an optional expiration timestamp.
 
-An invalid file disables all persistent rules. On builds targeting 0.3.0, a separate [system MCP rule](/docs/mcp/#all-workspaces-on-a-trusted-host) can follow protected upgrades and cover all current and future workspaces. Enable it only on a host where you trust every client of the adapter.
+An invalid file disables all persistent rules. In 0.3.0, a separate [system MCP rule](/docs/mcp/#all-workspaces-on-a-trusted-host) can follow protected upgrades and cover all current and future workspaces. Enable it only on a host where you trust every client of the adapter.
 
 ## Controller ownership
 

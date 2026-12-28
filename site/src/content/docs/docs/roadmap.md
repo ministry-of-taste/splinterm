@@ -1,6 +1,6 @@
 ---
 title: Roadmap
-description: Where Splinterm is headed from stable 0.2.0 toward a supported 1.0 release.
+description: Where Splinterm is headed from stable 0.3.0 toward a supported 1.0 release.
 ---
 
 Splinterm's roadmap uses **Now / Next / Later / Explore** horizons instead of calendar dates. These describe the outcomes we're working toward—not delivery deadlines or compatibility guarantees.
@@ -46,7 +46,7 @@ Even here, Splinterm won't add a public daemon network listener, a cloud account
 
 Directions we're open to investigating—not commitments:
 
-- Broader NixOS and Home Manager deployment acceptance beyond the 0.2.0 source flake/module.
+- Broader NixOS and Home Manager deployment acceptance beyond the 0.3.0 source flake/module.
 - Additional Wayland compositors backed by real compatibility testing.
 - Additional distro packages with proper service and upgrade handling.
 - A carefully scoped extension model.
