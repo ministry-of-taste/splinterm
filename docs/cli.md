@@ -179,13 +179,13 @@ splinterm upgrade         # report only; changes nothing
 splinterm upgrade --now   # start a live upgrade
 ```
 
-A live upgrade hands every running terminal from the running `splinterd` to the
-installed build without stopping them. It needs an installed package build
-(Arch or AUR) on both sides: the running daemon and the newly installed one.
-Nix installations are refused for all of Splinterm 0.2.0, and so is a running
-daemon built before live upgrade was enabled: that daemon must restart once into
-a build that has it. A 0.1.x daemon cannot answer the command at all; see
-[Bootstrap boundary from 0.1.x](packaging.md#bootstrap-boundary-from-01x).
+A live upgrade transfers running terminals to a compatible installed daemon
+without stopping their processes. Both builds must be installed Arch or AUR
+packages and the running daemon must support live upgrade. Nix installations
+require a restart. A 0.1.x daemon cannot answer the command at all.
+[Upgrading to 0.3.0](packaging.md#upgrading-to-030) from 0.2.0 or 0.1.x
+also requires a restart because the private protocol changed. Save your work
+first. Restarting ends every running shell.
 
 Whenever `splinterm upgrade` reports live upgrade as unavailable, restarting the
 daemon is the upgrade path. Run these commands from a terminal Splinterm does

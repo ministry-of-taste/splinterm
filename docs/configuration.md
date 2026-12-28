@@ -815,9 +815,11 @@ reaching terminal history or mouse reporting.
 
 A suitable Omarchy convention is Super+Enter for the normal terminal command
 and Super+Shift+Enter for `splinterm-dojos`. Splinterm does not modify the
-user's Hyprland configuration automatically. The picker opens only Dojos whose
-complete pane layout is still running; restoring exited processes
-remains an explicit lifecycle command.
+user's Hyprland configuration automatically. The picker can also show saved
+Dojos with stopped panes. Select a **restore** row to preview the commands
+and working directories. **Cancel** is selected by default. Choose **Restore**
+to start fresh processes in the reviewed panes and open the layout. Running
+panes keep their processes. `splinterm reopen` opens running work only.
 
 ## Migrating from Foot
 

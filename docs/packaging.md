@@ -52,11 +52,14 @@ transfer these sessions.
    the optional MCP adapter to the same version. The adapter defaults to
    [Code Mode](mcp.md). Set `SPLINTERM_MCP_SURFACE=classic` in its environment
    if your agent relies on the previous tool names or per-tool approvals.
-3. Installing the Arch packages with Pacman leaves the old daemon running.
-   When ready, accept the desktop launcher's restart prompt or run
+3. Choose when to end your sessions. After confirmation, both `install.sh`
+   and `tools/package/upgrade-local-package.sh` stop an active user service
+   **before** installing packages. They start it again after installation.
+   Direct Pacman installation leaves the old daemon running. When ready,
+   accept the desktop launcher's restart prompt or run
    `systemctl --user daemon-reload` followed by
-   `systemctl --user restart splinterd.service`. The guarded local upgrade
-   script handles the restart itself. Nix installations also need a restart.
+   `systemctl --user restart splinterd.service`. Nix installations also
+   need a restart.
 4. Reopen your Windows and reconnect MCP clients. Use **Ctrl+Shift+S** to
    open Recent Dojos. Review the saved commands and directories before
    choosing **Restore**. This starts fresh processes for the stopped panes.

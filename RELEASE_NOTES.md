@@ -20,10 +20,13 @@ client, daemon, optional MCP adapter and any remote endpoints together.
   layouts and configuration first. The default layout file is
   `~/.local/state/splinterm/topology.json`. Treat it as private because it
   can contain commands and paths.
-- Arch packages leave a running daemon alone. After installing, use the
-  launcher’s restart prompt or run `systemctl --user daemon-reload` and
-  `systemctl --user restart splinterd.service` when ready. Reopen your
-  Windows afterwards. Nix installations also require a restart.
+- **Using `install.sh` or `tools/package/upgrade-local-package.sh`?** Once
+  you confirm, the script stops the active user service **before** replacing
+  packages. Running shells end during installation.
+- Installing directly with Pacman leaves a running daemon alone. When
+  ready, accept the launcher's restart prompt or run
+  `systemctl --user daemon-reload` and `systemctl --user restart splinterd.service`.
+  Nix installations also require a restart. Reopen your Windows afterwards.
 - If your agent configuration depends on individual MCP tool names or
   permissions, set `SPLINTERM_MCP_SURFACE=classic` in the adapter’s
   environment before upgrading. Restart the agent host to pick up the
