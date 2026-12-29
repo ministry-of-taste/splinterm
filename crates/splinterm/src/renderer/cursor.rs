@@ -118,6 +118,76 @@ pub(super) fn cursor_span(frame: &SnapshotFrame, column: u32, row: u32) -> u32 {
         .max(1)
 }
 
+/// Resolved pixel rectangles for painting the effective cursor.
+pub(super) fn cursor_draw_rects(
+    frame: &SnapshotFrame,
+    x: i32,
+    y: i32,
+    span: u32,
+    metrics: DecorationMetrics,
+    shape: EffectiveCursorShape,
+) -> [Option<(i32, i32, u32, u32)>; 4] {
+    let cursor_width = frame.cell_width.saturating_mul(span);
+    match shape {
+        EffectiveCursorShape::Block => [
+            Some((x, y, cursor_width, frame.cell_height)),
+            None,
+            None,
+            None,
+        ],
+        EffectiveCursorShape::Beam => {
+            let thickness = (2 * u32::from(frame.scale_120) + 60) / 120;
+            [
+                Some((
+                    x,
+                    y + frame.baseline - i32::try_from(frame.ascent).unwrap_or(i32::MAX),
+                    thickness,
+                    frame.ascent.saturating_add(frame.descent),
+                )),
+                None,
+                None,
+                None,
+            ]
+        }
+        EffectiveCursorShape::Underline => {
+            let thickness = metrics.underline_thickness.max(1);
+            let natural = frame
+                .baseline
+                .saturating_sub(metrics.underline_position)
+                .saturating_add(i32::try_from(thickness).unwrap_or(i32::MAX));
+            let maximum =
+                i32::try_from(frame.cell_height.saturating_sub(thickness)).unwrap_or(i32::MAX);
+            [
+                Some((x, y + natural.min(maximum), cursor_width, thickness)),
+                None,
+                None,
+                None,
+            ]
+        }
+        EffectiveCursorShape::Hollow => {
+            let border = (u32::from(frame.scale_120) + 60) / 120;
+            let border = border.min(frame.cell_height).min(cursor_width);
+            [
+                Some((x, y, cursor_width, border)),
+                Some((x, y, border, frame.cell_height)),
+                Some((
+                    x + i32::try_from(cursor_width.saturating_sub(border)).unwrap_or(0),
+                    y,
+                    border,
+                    frame.cell_height,
+                )),
+                Some((
+                    x,
+                    y + i32::try_from(frame.cell_height.saturating_sub(border)).unwrap_or(0),
+                    cursor_width,
+                    border,
+                )),
+            ]
+        }
+        EffectiveCursorShape::None => [None; 4],
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "cursor geometry is an explicit Foot contract"
@@ -134,69 +204,11 @@ pub(super) fn paint_effective_cursor(
     color: [u8; 4],
     shape: EffectiveCursorShape,
 ) {
-    let cursor_width = frame.cell_width.saturating_mul(span);
-    match shape {
-        EffectiveCursorShape::Block => fill_rect(
-            canvas,
-            width,
-            height,
-            (x, y, cursor_width, frame.cell_height),
-            color,
-        ),
-        EffectiveCursorShape::Beam => {
-            let thickness = (2 * u32::from(frame.scale_120) + 60) / 120;
-            fill_rect(
-                canvas,
-                width,
-                height,
-                (
-                    x,
-                    y + frame.baseline - i32::try_from(frame.ascent).unwrap_or(i32::MAX),
-                    thickness,
-                    frame.ascent.saturating_add(frame.descent),
-                ),
-                color,
-            );
-        }
-        EffectiveCursorShape::Underline => {
-            let thickness = metrics.underline_thickness.max(1);
-            let natural = frame
-                .baseline
-                .saturating_sub(metrics.underline_position)
-                .saturating_add(i32::try_from(thickness).unwrap_or(i32::MAX));
-            let maximum =
-                i32::try_from(frame.cell_height.saturating_sub(thickness)).unwrap_or(i32::MAX);
-            fill_rect(
-                canvas,
-                width,
-                height,
-                (x, y + natural.min(maximum), cursor_width, thickness),
-                color,
-            );
-        }
-        EffectiveCursorShape::Hollow => {
-            let border = (u32::from(frame.scale_120) + 60) / 120;
-            let border = border.min(frame.cell_height).min(cursor_width);
-            for rect in [
-                (x, y, cursor_width, border),
-                (x, y, border, frame.cell_height),
-                (
-                    x + i32::try_from(cursor_width.saturating_sub(border)).unwrap_or(0),
-                    y,
-                    border,
-                    frame.cell_height,
-                ),
-                (
-                    x,
-                    y + i32::try_from(frame.cell_height.saturating_sub(border)).unwrap_or(0),
-                    cursor_width,
-                    border,
-                ),
-            ] {
-                fill_rect(canvas, width, height, rect, color);
-            }
-        }
-        EffectiveCursorShape::None => {}
+    for rect in cursor_draw_rects(frame, x, y, span, metrics, shape)
+        .into_iter()
+        .flatten()
+    {
+        fill_rect(canvas, width, height, rect, color);
     }
 }
 

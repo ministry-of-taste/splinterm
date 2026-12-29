@@ -67,14 +67,26 @@ use cursor::paint_effective_cursor;
 pub use cursor::{
     CursorPresentation, EffectiveCursorShape, UnfocusedCursorStyle, effective_cursor_shape,
 };
-use decorations::DecorationMetrics;
-#[cfg(test)]
-use decorations::DecorationSpan;
+#[allow(
+    unused_imports,
+    reason = "re-exported for Wave 2G/4A GPU backend consumption"
+)]
+pub(crate) use decorations::{
+    CurlyUnderlineDraw, DecorationMetrics, DecorationRect, DecorationSpan, ResolvedDecorationDraw,
+    curly_underline_mask,
+};
 pub use evidence::{benchmark_json, phase4_benchmark_json, write_ppm};
 pub use fonts::*;
 pub use fonts::{ascii_glyph_evidence, production_ascii_glyph_evidence, snapshot_cache_metrics};
-pub(crate) use frame::SnapshotFrame;
-use frame::{SnapshotGlyph, packed_rgb};
+use frame::packed_rgb;
+#[allow(
+    unused_imports,
+    reason = "re-exported for Wave 2G/4A GPU backend consumption"
+)]
+pub(crate) use frame::{
+    BackgroundSpan, ResolvedCursorDraw, ResolvedGlyphDraw, SnapshotFrame, SnapshotGlyph,
+    SnapshotRenderPlan,
+};
 #[cfg(test)]
 use frame::{
     cell_is_renderable, default_background, default_foreground, leader_span, primary_face_index,
@@ -82,7 +94,12 @@ use frame::{
 };
 pub(crate) use icons::{ChromeIcon, chrome_icons_available};
 #[cfg(test)]
-use images::{KITTY_BACKGROUND_Z_THRESHOLD, SnapshotImage, compare_snapshot_images, image_tier};
+use images::{KITTY_BACKGROUND_Z_THRESHOLD, compare_snapshot_images, image_tier};
+#[allow(
+    unused_imports,
+    reason = "re-exported for Wave 2G/4A GPU backend consumption"
+)]
+pub(crate) use images::{ResolvedImageDraw, SnapshotImage};
 pub(crate) use overlays::actions::{
     CommandPaletteLayout, PaletteBody, PaletteShape, command_palette_hit_test,
     command_palette_layout, command_palette_row_hit_test, paint_command_palette,
@@ -102,6 +119,20 @@ pub(crate) use overlays::explorer::{
     lair_explorer_palette, lair_explorer_shown_layout, lair_explorer_shows_working,
     lair_explorer_with_agents, paint_lair_explorer,
 };
+#[allow(
+    unused_imports,
+    reason = "re-exported for Wave 4A wayland-ui floating scratchpad and remote pill overlays"
+)]
+pub(crate) use overlays::floating::{
+    FloatingPaneFrame, FloatingPaneLayout, RemoteOriginPill, RemoteOriginPillPalette,
+    floating_pane_layout, paint_floating_pane_frame, paint_remote_origin_pill,
+    remote_origin_pill_layout,
+};
+#[allow(
+    unused_imports,
+    reason = "re-exported for Wave 4A wayland-ui quick-select hint overlays"
+)]
+pub(crate) use overlays::hints::{HintBadge, HintBadgePalette, hint_badge_rect, paint_hint_badges};
 pub(crate) use overlays::history::{SnapshotOverlays, paint_snapshot_overlays};
 pub(crate) use overlays::menu_box::{
     TabContextMenuLayout, paint_tab_context_menu, tab_context_menu_hit_test,
@@ -115,6 +146,14 @@ pub(crate) use overlays::picker::{
 pub(crate) use overlays::picker_box::{
     paint_session_picker, picker_status_line, session_picker_layout,
 };
+#[allow(
+    unused_imports,
+    reason = "re-exported for Wave 4A wayland-ui OSC 9;4 progress overlays"
+)]
+pub(crate) use overlays::progress::{
+    ProgressBarEdge, ProgressBarLayout, ProgressBarPalette, ProgressBarState, paint_progress_bar,
+    progress_bar_layout,
+};
 pub(crate) use overlays::prompt_box::{
     DojoPromptLayout, dojo_prompt_hit_test, dojo_prompt_layout, dojo_prompt_metrics,
     paint_dojo_prompt,
@@ -123,6 +162,14 @@ pub(crate) use overlays::strip_box::{
     BannerMarks, ControlTransferStrip, HistoryOverlayLayout, HistoryOverlayStatus, SearchStrip,
     paint_control_transfer_notice, paint_handoff_banner, paint_history_overlay,
     paint_search_overlay, search_overlay_panel, strip_bounds,
+};
+#[allow(
+    unused_imports,
+    reason = "re-exported for Wave 4A wayland-ui synchronize-panes overlays"
+)]
+pub(crate) use overlays::sync::{
+    SyncPanesBanner, paint_sync_pane_border_tint, paint_sync_panes_banner, sync_pane_border_color,
+    sync_panes_banner_layout,
 };
 use raster::{alpha_u8, blend_glyph, blend_rect, premultiplied_rgba};
 pub(crate) use raster::{background_bgra, fill_rect, paint_box_drawing_cell};
