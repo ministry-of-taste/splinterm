@@ -1,8 +1,8 @@
 # ADR 0004: Use narrow fontconfig discovery with Swash and CPU SHM rendering
 
-- **Status:** Accepted — renderer decisions remain current; external release authority superseded by [ADR 0013](0013-splinterm-owned-renderer-acceptance.md)
+- **Status:** Accepted — renderer decisions remain current; external release authority superseded by [ADR 0013](0013-splinterm-owned-renderer-acceptance.md); amended for `0.4.0` with bit-exact CPU SHM fast paths and the optional audited `splinterm-gpu` backend
 - **Date:** 2026-07-18
-- **Amended:** 2026-09-04
+- **Amended:** 2026-09-04, 2026-12-28 (`0.4.0`)
 
 ## Context
 
@@ -222,3 +222,58 @@ fixture tests enforce deterministic blending, clipping, shaped placement,
 mask/color ink bounds, Foot-derived box geometry, cache reuse, and capture
 encoding. Retained Foot comparisons are advisory historical differentials under
 ADR 0013.
+
+## Amendment (0.4.0): bit-exact CPU SHM fast paths and optional audited `splinterm-gpu`
+
+Splinterm `0.4.0` adds rendering headroom on two complementary paths without
+weakening the deterministic CPU SHM oracle or the `#![forbid(unsafe_code)]`
+policy of the `splinterm` client crate:
+
+1. **Bit-exact CPU SHM fast paths (`crates/splinterm/src/renderer/`):**
+   `raster.rs`, `compose.rs`, and `frame.rs` accelerate safe CPU composition
+   with pre-clipped scanline glyph blending, alpha `0`/`255` fast paths,
+   horizontal background run coalescing, and an indexed glyph lookup table that
+   avoids per-glyph `HashMap` lookups during composition. Output remains
+   byte-for-byte identical to the ADR 0004 / ADR 0013 CPU SHM contract.
+2. **Optional audited GPU backend (`crates/splinterm-gpu`):**
+   - **Single-site `unsafe` isolation:** `crates/splinterm` retains
+     `#![forbid(unsafe_code)]` (enforced by
+     `crates/splinterd/tests/unsafe_boundary_audit.rs`). `wgpu` (Vulkan/GLES,
+     WGSL) lives exclusively in the leaf crate `crates/splinterm-gpu` under
+     `[lints.rust] unsafe_code = "deny"` with a single audited
+     `#[allow(unsafe_code)]` site wrapping `wgpu::Instance::create_surface_unsafe`
+     via `raw-window-handle 0.6` over `wayland-client`'s `Connection::display_ptr()`
+     and `WlSurface::id().as_ptr()`. `GpuSurface` holds `Connection` and
+     `WlSurface` alive and drops `wgpu::Surface` first.
+   - **Feature-gated and client-only:** `crates/splinterm` gates the backend
+     behind Cargo feature `gpu = ["dep:splinterm-gpu"]` (enabled by default;
+     `--no-default-features` and the Nix `splinterm-no-gpu` output build a pure
+     CPU SHM client with no `wgpu` dependency). `splinterd`, `splinterm-relay`,
+     and `splinterm-mcp` never depend on `splinterm-gpu` or `wgpu`.
+   - **Hardware-only with automatic CPU SHM fallback:** `[renderer] backend`
+     accepts `auto` (default), `cpu`, or `gpu`, overridable with
+     `SPLINTERM_RENDERER`. Adapter selection probes hardware Vulkan/GLES
+     adapters, explicitly rejects software rasterizers (`DeviceType::Cpu`,
+     `llvmpipe`, `lavapipe`), enforces device `max_texture_dimension_2d` bounds
+     before texture allocation, and falls back cleanly to CPU SHM on startup
+     failure or unrecoverable `SurfaceError::Lost` / `OutOfMemory` mid-session
+     without dropping the Window or any live Splints. Short-lived trusted
+     consent and picker dialogs remain on CPU SHM to avoid GPU startup cost.
+   - **Zero-divergence hybrid composition:** Both backends consume the same
+     `SnapshotFrame` (Swash shaping, FreeType/fcft grayscale masks, Pixman
+     color emoji, Foot-derived box drawing, premultiplied BGRA `ImageContent`,
+     `WindowGeometry`, and `PaneLayout`). On the GPU path, instanced WGSL
+     passes draw premultiplied backgrounds (preserving transparency and
+     compositor `ext-background-effect-v1` blur), bounded LRU `Rgba8Unorm`
+     terminal image textures, bounded shelf-packed `R8Unorm` monochrome and
+     `Rgba8Unorm` color-emoji atlases, and decorations/cursor/selection/dividers
+     with hardware scissor clipping. Window chrome and overlays (tab strip,
+     status bar, Explorer, command palette, search bar, Quick-Select hints, and
+     banners) continue using the deterministic CPU painters uploaded as
+     dirty-tracked premultiplied BGRA8 textures only when chrome changes.
+   - **Oracle authority unchanged:** CPU SHM remains the zero-tolerance
+     deterministic release oracle under
+     [ADR 0013](0013-splinterm-owned-renderer-acceptance.md); `splinterm-gpu`
+     adds bounded atlas, eviction, dimension-bound, and software-adapter
+     rejection unit tests alongside offscreen parity checks where hardware GPU
+     support exists.

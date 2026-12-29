@@ -7,10 +7,14 @@ launcher aliases. The same package works as a headless SSH session host without
 a compositor. Omarchy is not required; its optional integration commands are
 not part of NixOS setup.
 
-Initial packaging targets `x86_64-linux`. Other architectures are not advertised
-until built and tested. A native Wayland desktop is required for GUI windows;
-headless operation requires no graphical session. This packaging work does not
-establish graphical acceptance on every NixOS compositor.
+The flake exposes `x86_64-linux` and `aarch64-linux` outputs (`splinterm`,
+`splinterm-no-gpu`, and `splinterm-with-mcp`). On `x86_64-linux`, non-graphical
+package, module, and headless VM checks are run in CI; `aarch64-linux`
+derivations evaluate cleanly and remain pending native `aarch64` build and
+graphical acceptance before being advertised as graphically validated. A native
+Wayland desktop is required for GUI windows; headless operation requires no
+graphical session. This packaging work does not establish graphical acceptance
+on every NixOS compositor.
 
 ## Recommended: NixOS module
 
@@ -120,10 +124,22 @@ sha256sum /run/current-system/sw/bin/splinterm-relay
 Review/update policy after package changes. A NixOS activation does not silently
 grant a new executable automation authority.
 
-## Optional MCP adapter
+## Optional MCP adapter and CPU-only (`splinterm-no-gpu`) build
 
-The default package does not include MCP. Select the complete matching variant
-rather than mixing binaries from different derivations:
+The default package includes the optional audited `splinterm-gpu` hardware
+backend (with runtime RUNPATH entries for `vulkan-loader`, `libGL`, `wayland`,
+and `/run/opengl-driver/lib` patched directly onto the unwrapped `splinterm`
+ELF binary before provenance hashing, falling back automatically to CPU SHM
+when no hardware Vulkan/GLES adapter is available) and omits MCP. Select a
+complete matching variant rather than mixing binaries from different
+derivations:
+
+- `splinterm`: default Wayland client (with optional GPU backend) + daemon +
+  relay + PTY helper;
+- `splinterm-no-gpu`: pure CPU SHM build (`withGpu = false`, `--no-default-features`)
+  with no `wgpu` or Vulkan/GL loader linkage;
+- `splinterm-with-mcp`: full main package plus the independently authorized
+  `splinterm-mcp` adapter.
 
 ```nix
 { pkgs, ... }: {
@@ -145,15 +161,29 @@ package does not rename them to `.wrapped` files. Desktop scripts and service
 units use matching store paths, and native helpers such as `fc-match` are bound
 to their Nix dependencies without an `LD_LIBRARY_PATH` wrapper.
 
-A store generation change does not migrate a running daemon's processes.
-Schedule upgrades, stop the old user daemon, switch configuration, and restart
-it; close and reopen old GUI windows. Otherwise old daemon/new client identity
-checks may reject connections even when the protocol version is unchanged.
-A rollback must restore both the package/service generation and any associated
-policy identities. Persistent shell processes are not restored by rollback.
-Live daemon upgrade (`splinterm upgrade --now`) is not supported for Nix
-installations. `splinterm upgrade` reports this, and the
-restart procedure above remains the upgrade path.
+In `0.3.0` and earlier, a store generation change required stopping and
+restarting `splinterd.service` because `/nix/store/<hash>-splinterm` outputs
+are immutable and never update in place. Starting with `0.4.0`
+([ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md)), `splinterd` supports
+a **trusted-profile live-upgrade path** on Nix installations:
+
+- After rebuilding NixOS or switching your user profile, run
+  `splinterm upgrade` to inspect compatibility and `splinterm upgrade --now` to
+  hand off live shells in place.
+- `splinterd` resolves the forward `/nix/store/<output>/bin/{splinterd,splinterm}`
+  pair through `SPLINTERD_NIX_PROFILE_BIN`, `/run/current-system/sw/bin`, or
+  `/etc/profiles/per-user/$USER/bin` using `openat2`, verifies `/nix/store`
+  root ownership, store-output ownership/mode, and the adjacent
+  `share/splinterm/package-provenance-v1.json` (parameterized for `x86_64` and
+  `aarch64`), seals both binaries into immutable memfds, and updates the
+  forward manifest's `install_prefix` to the new store output's `bin/`.
+- Upgrading from `0.3.0` (or earlier) to `0.4.0` still requires one cold
+  restart because `0.3.0` predates range negotiation and Nix trusted-profile
+  handoff. Dirty development builds (`sourceDirty = true`) omit
+  `package-provenance-v1.json` and cannot take part in live handoff.
+- A cold rollback must still restore both the package/service generation and
+  any associated policy identities; persistent shell processes are not restored
+  by a cold restart or rollback.
 
 ## Build and non-graphical checks
 

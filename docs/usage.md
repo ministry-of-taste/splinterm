@@ -510,11 +510,23 @@ The built-in application controls are:
 | Focus pane | `Ctrl+Shift+Arrow` |
 | Close focused managed pane | `Ctrl+Shift+W` |
 | Resize pane smaller/larger | `Ctrl+Shift+[` / `Ctrl+Shift+]` |
+| Swap pane with previous / next leaf | `Ctrl+Shift+J` / `Ctrl+Shift+K` |
+| Rotate Dojo forward / backward | `Ctrl+Shift+O` / `Ctrl+Alt+[` |
+| Transpose parent split axis | `Ctrl+Shift+M` |
+| Equalize Dojo split ratios (or double-click a divider) | `Ctrl+Alt+=` |
+| Break pane to new Dojo / join pane into Dojo | `Ctrl+Alt+B` / `Ctrl+Alt+J` |
+| Toggle / new / close floating scratchpad pane | `Ctrl+Shift+G` / `Ctrl+Alt+N` / `Ctrl+Alt+W` |
+| Toggle synchronize-panes broadcast (active tab only) | `Ctrl+Shift+I` |
+| Open remote Dojo tab in current Window | `Ctrl+Shift+H` |
 | New Dojo tab | `Ctrl+Shift+D` |
 | Previous/next Dojo tab | `Ctrl+Shift+Tab` / `Ctrl+Tab` |
 | Detach active tab | `Ctrl+Shift+Q` |
 | Toggle Dojo tab strip | `Ctrl+Shift+B` (`Prefix+B` in `omarchy-tmux`) |
-| Search scrollback | `Ctrl+Shift+F` |
+| Search scrollback (`Alt+C` case, `Alt+R` regex) | `Ctrl+Shift+F` |
+| Previous / next OSC 133 semantic prompt | `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` |
+| Copy last command output (OSC 133) | `Ctrl+Shift+X` |
+| Quick-Select visible hints (URLs, paths, SHAs, IPs, UUIDs) | `Ctrl+Shift+Space` |
+| Open sanitized scrollback in `$EDITOR` (local floating pane) | `Ctrl+Shift+E` |
 | Page history | `Shift+PageUp` / `Shift+PageDown` |
 | Return to live output | `Shift+End`, or plain Enter while viewing history |
 | Copy / paste | `Ctrl+Shift+C` / `Ctrl+Shift+V` (`Super+C/V`, `Ctrl+Insert`/`Shift+Insert` aliases) |
@@ -524,6 +536,31 @@ The built-in application controls are:
 | Open forced-takeover confirmation | `Ctrl+Shift+U` |
 | Revoke active access | `Ctrl+Shift+R` |
 | Zoom terminal text in / out / reset (tabs, menus and other chrome keep their size; see [Chrome text size](configuration.md#chrome-text-size)) | `Ctrl++` / `Ctrl+-` / `Ctrl+0` |
+
+### Layout surgery, floating scratchpads, and synchronize-panes (`0.4.0`)
+
+- **Layout surgery & divider polish:** Reorganize tiled panes without
+  restarting shells using `swap`, `rotate`, `transpose`, `equalize`,
+  `break-pane`, and `join-pane` (via shortcuts, command palette, or CLI).
+  Dragging a divider resizes neighboring panes with native compositor cursor
+  shapes (`wp_cursor_shape_manager_v1`), and double-clicking a divider
+  equalizes that split to `500/500`.
+- **Floating scratchpad panes:** Each Dojo may host up to 8 z-ordered floating
+  scratchpad Splints (`Ctrl+Shift+G` toggle, `Ctrl+Alt+N` new, `Ctrl+Alt+W`
+  close) managed by `splinterd` with the same PTY, lease, and live-upgrade
+  lifecycle as tiled panes.
+- **Synchronize-panes broadcast (`Ctrl+Shift+I`):** Strictly Window-local and
+  scoped to the active Dojo tab. When enabled, keyboard input broadcasts
+  **only** to visible tiled panes in that tab for which this Window **already**
+  holds the controller lease (it never silently acquires, reclaims, or forces
+  control). A persistent high-contrast warning banner and pane border tint
+  remain visible while active; broadcast automatically disengages on tab
+  switch, modal/copy/search open, handoff pause, or when one or fewer
+  controlled panes remain.
+- **Compositor decorations:** On compositors that decline
+  `xdg-decoration-unstable-v1` (such as GNOME/Mutter), Splinterm renders a
+  minimal trusted client-side titlebar fallback (drag-move and close) instead
+  of leaving the Window undecorated.
 
 Application-owned chords are consumed rather than forwarded to the PTY. In a
 legacy direct single-Splint attachment, `Ctrl+Shift+W` remains terminal input;
@@ -558,10 +595,13 @@ With the `omarchy-tmux` profile, `Prefix+B` toggles the Dojo tab strip,
 labels, configuration names, shortcuts, sources, and closed keywords; use
 Up/Down or PageUp/PageDown to navigate, `Ctrl+U` to clear, and Escape once to
 clear a query or again to close.
-Move with `h/j/k/l`, arrows, `w`/`b`/`e` word motions, `0`/`$` (or Home/End),
-or PageUp/PageDown; press `v` to begin a selection, `y` or `Super+C` to publish
-it to the Wayland clipboard and exit, or
-Escape to cancel. Copy-mode `Super+V/X/Z` are consumed locally; copy mode never
+Move with `h/j/k/l`, arrows, `w`/`b`/`e` word motions, `0`/`^`/`$` (or
+Home/End), `gg`/`G` (top/bottom of loaded history), `H`/`M`/`L` (viewport
+top/middle/bottom), or PageUp/PageDown; search inside copy mode with `/`
+(forward) or `?` (backward) and step with `n`/`N`; press `v` for character
+selection, `V` for linewise selection, or `Ctrl+V` for rectangular block
+selection; press `y` or `Super+C` to publish the selection to the Wayland
+clipboard and exit, or Escape to cancel. Copy-mode `Super+V/X/Z` are consumed locally; copy mode never
 forwards these keys, pointer input, paste, or IME text to the terminal
 application. Outside copy mode, both built-in profiles provide terminal
 `Ctrl+Shift+C/V` and `Super+C/V` copy/paste. The `omarchy-tmux` profile advertises
@@ -666,10 +706,39 @@ for limits, permissions, metadata preservation, cancellation, and filesystem req
 
 While the focused pane is viewing historical output, plain Enter or keypad Enter
 returns it to live output and sends no PTY bytes; a later Enter pressed while
-already live submits normally. `Ctrl+Shift+F` opens local literal scrollback
-search. Enter submits, `Ctrl+N` and
+already live submits normally. `Ctrl+Shift+F` opens local scrollback search
+supporting literal and bounded linear-time regex modes (`Alt+C` toggles
+case-sensitivity, `Alt+R` toggles regex mode). Enter submits, `Ctrl+N` and
 `Ctrl+P` navigate matches, and Escape closes the trusted search surface. Search
 queries are not injected into the terminal.
+
+### Modern shell integration, Quick-Select hints, and `$EDITOR` capture (`0.4.0`)
+
+- **Opt-in shell integration (`splinterm shell-init`):** Print OSC 133 semantic
+  prompt + OSC 7 working-directory hooks for Bash, Zsh, or Fish with
+  `splinterm shell-init bash|zsh|fish` (never edits shell rc files; eval or
+  source explicitly). With OSC 133 active, jump between prompts with
+  `Ctrl+Alt+PageUp` / `Ctrl+Alt+PageDown` and copy the last command's output
+  with `Ctrl+Shift+X`.
+- **OSC 7, OSC 8, OSC 9;4, and desktop notifications:** Untrusted OSC 7 CWD
+  hints feed tab/status templates (`{cwd}`, `{cwd_short}`) and validated local
+  split defaults; bounded OSC 8 hyperlinks highlight on hover and open on
+  `Ctrl+Click` under the strict `http://`/`https://`/`mailto:` allowlist
+  (forbidding `file://`, `javascript:`, `data:`, and `ssh://`); OSC 9;4
+  progress displays in chrome; and bounded, rate-limited, sanitized OSC
+  9/99/777 notifications surface via D-Bus (`org.freedesktop.Notifications`)
+  only when the Window is unfocused.
+- **Quick-Select hint mode (`Ctrl+Shift+Space`):** Highlights visible URLs,
+  OSC 8 links, paths, git SHAs, IPs, UUIDs, and configured `[hints]` custom
+  patterns with prefix-free home-row labels to copy, paste into a controlled
+  pane, or open an allowlisted URL.
+- **Open scrollback in `$EDITOR` (`Ctrl+Shift+E`):** Fetches bounded scrollback
+  from the active local or remote pane, strips ANSI and C0/C1 control sequences
+  (keeping `\n` and `\t`), writes a `0600` `O_CREAT|O_EXCL|O_NOFOLLOW` file
+  under `$XDG_RUNTIME_DIR/splinterm/capture/`, opens the configured
+  `[scrollback] editor` (or `$VISUAL`/`$EDITOR`, direct-argv validated, never
+  `sh -c`) in a **local floating scratchpad pane**, and removes the temporary
+  file when the pane exits.
 
 The search box sits at the bottom left of the terminal area. Its frame holds
 the current match and the count (*2/17*), and its bottom edge its keys. The

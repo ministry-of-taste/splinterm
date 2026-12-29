@@ -5,8 +5,10 @@
   the dialog, the remote Window responder, and `splinterm approvals`. Amended
   for protocol 47 (Plan 0072 M3): a remote Window's forced-takeover
   confirmation. Amended for protocol 48 (Plan 0074 M2): which remote Windows
-  receive a program's OSC 52 clipboard requests.
+  receive a program's OSC 52 clipboard requests. Amended for `0.4.0`:
+  per-tab `EndpointSlot` consent/force isolation in mixed local+remote Windows.
 - **Date:** 2026-10-27
+- **Amended:** 2026-10-30, 2026-12-28 (`0.4.0`)
 - **Amends:** [ADR 0005](0005-trusted-consent-broker.md) (where the trusted
   prompt is shown), [ADR 0010](0010-one-authentication-graphical-relay.md)
   (what a relay connection may answer), and
@@ -289,3 +291,32 @@ could run the relay itself inside a Splint; such a relay may still watch
 control status, but its subscription carries no clipboard requests, and it
 can answer no query. Automation connections, MCP agents included, never
 receive a set or answer a query.
+
+## Amendment (0.4.0): per-endpoint `EndpointSlot` consent and force isolation in mixed Windows
+
+With mixed local and remote tabs in one graphical Window
+([ADR 0010](0010-one-authentication-graphical-relay.md)), consent routing and
+forced-takeover confirmation are isolated per endpoint rather than shared
+Window-wide:
+
+- **One `EndpointSlot` per `EndpointId`:** `EndpointRegistry` maintains an
+  isolated `EndpointSlot` for `EndpointId::Local` and for each open
+  `EndpointId::Remote(<profile>)`. Each slot owns its own `ConnectionFactory`,
+  `ForcesInFlight` map, `Osc52Hub`, reconnect supervisor, `AccessMonitor`, and
+  (for remote slots only) `RemoteConsent` responder task.
+- **Unambiguous `Remote profile: <profile>` origin:** When a remote slot
+  launches the local trusted `splinterm consent` dialog for either a workspace
+  access offer or a forced-takeover confirmation, the slot stamps the `remote`
+  origin from its own local `EndpointId::Remote(<profile>)` and displays
+  `Remote profile: <profile>` explicitly alongside the remote daemon's
+  display-only `Hello` hostname. A remote daemon can never cause a mixed Window
+  to display a `local` origin or attribute an offer to another remote profile.
+- **Strict force and answer isolation:** `ForcesInFlight` is scoped to the
+  originating `EndpointSlot`, so a forced-takeover offer arriving on profile A
+  can only match a live force initiated from a pane in profile A's slot and is
+  denied unseen if no matching force is active in that slot. An offer from one
+  remote slot can never be answered over another slot's relay connection.
+- **Per-endpoint OSC 52:** In addition to the daemon's outside-every-Splint
+  relay check above, the Window enforces `[remote] osc52` (default `copy`)
+  separately from local `[clipboard] osc52` based on the originating tab's
+  `EndpointId`.

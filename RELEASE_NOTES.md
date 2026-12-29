@@ -130,3 +130,52 @@ for permissions, examples and the classic catalog.
   Both Arch source builds compile the native QuickJS objects Rust needs.
 
 [All changes since 0.2.0](https://github.com/ministry-of-taste/splinterm/compare/v0.2.0...v0.3.0)
+
+---
+
+## Upcoming 0.4.0 (in development — not yet released)
+
+`v0.3.0` remains the current published stable release. The `0.4.0` development
+branch prepares the following capabilities (non-graphically tested; pending
+Omarchy VM graphical acceptance and release tagging):
+
+- **Continuity across upgrades & networks:**
+  - Private protocol `51..=52` and terminal checkpoint `v2..=v3` range
+    negotiation, chained in-place live re-execs retaining the adopted sealed
+    rollback pair, and a Nix trusted-profile live-upgrade path (`x86_64` and
+    `aarch64`). Moving from `0.3.0` to `0.4.0` remains the final one-time
+    restart boundary; subsequent compatible upgrades negotiate live.
+  - Mixed local and remote Dojo tabs in one Window (`Ctrl+Shift+H`), isolated
+    per endpoint (`EndpointSlot`) with unforgeable profile origin pills,
+    per-endpoint `[remote] osc52` (default `copy`), explicit
+    `Remote profile: <profile>` consent prompts, and `WindowResumeRecord` v2
+    mixed-tab restore on local live upgrades.
+  - SPGR `v1..=v2` graphical relay adding bounded `OpenImageChannel`
+    (`BinaryChunks`-only remote terminal images, `[remote] images = yes`) and
+    keepalive, supervised non-interactive SSH auto-reconnect (never spawning
+    unsolicited background askpass popups), and pooled observation
+    subscriptions (`MAX_POOLED_SUBSCRIPTIONS = 256`).
+- **Multiplexing ergonomics:**
+  - Layout surgery (`swap`, `rotate`, `transpose`, `equalize`, `break-pane`,
+    `join-pane`), bounded z-ordered floating scratchpad Splints (max 8 per
+    Dojo), Window-local controlled-only synchronize-panes broadcast
+    (`Ctrl+Shift+I`) with persistent warning chrome and auto-disengage,
+    divider cursor shapes + double-click equalize, and live `preset export`.
+- **Modern shell integration & capture:**
+  - Opt-in `splinterm shell-init bash|zsh|fish` (OSC 133 + OSC 7 without
+    editing rc files), prompt jumping (`Ctrl+Alt+PageUp`/`PageDown`),
+    `last-command-output` (`Ctrl+Shift+X`), OSC 8 allowlisted hyperlinks,
+    OSC 9;4 progress, bounded unfocused D-Bus desktop notifications, bounded
+    linear-time regex + case-sensitive scrollback search (`Alt+R`/`Alt+C`,
+    `--regex`), Quick-Select hints (`Ctrl+Shift+Space`), richer vi copy mode
+    (`V`/`Ctrl+V`/`gg`/`G`/`H`/`M`/`L`/`^`/`/`/`?`), and sanitized
+    scrollback-in-`$EDITOR` (`Ctrl+Shift+E`) in a local floating scratchpad.
+- **Rendering headroom, chrome & platform reach:**
+  - Bit-exact CPU SHM fast paths plus optional audited `splinterm-gpu` (`wgpu`
+    Vulkan/GLES, single-site `unsafe`, hardware-only with automatic CPU SHM
+    fallback, `[renderer] backend`, `SPLINTERM_RENDERER`, Nix
+    `splinterm-no-gpu`).
+  - Declarative `[bar] tab-template` and `[status]` bar templates (closed
+    15-token grammar), minimal trusted CSD titlebar fallback for GNOME/Mutter,
+    46 classic MCP tools + Code Mode parity, `aarch64` parameterization, and
+    Fedora RPM + Debian/Ubuntu DEB packaging recipes.

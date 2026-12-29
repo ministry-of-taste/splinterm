@@ -34,8 +34,16 @@ does not claim full Kitty graphics compatibility.
 - Linux local clients prefer exactly sized sealed memfds; a mode-0600 binary
   socket with bounded chunks, acknowledgement windows, and deadlines is the
   fallback;
-- composition reuses the existing CPU backing and Wayland SHM buffers instead
-  of allocating a second image surface cache.
+- **Remote terminal images (SPGR v2, `0.4.0`):** verified outside-every-Splint
+  `RemoteInteractive` graphical relay sessions negotiating SPGR `v2` can fetch
+  terminal images through bounded `OpenImageChannel`
+  (`MAX_IMAGE_TRANSFERS_PER_DAEMON = 4` concurrent channels) using
+  `ImageTransferMode::BinaryChunks` **only** (never `SealedMemfd`), controlled
+  by `[remote] images = yes | no` (default `yes`). Older SPGR `v1` relays and
+  raw `relay --stdio` automation sessions never receive image bodies;
+- composition reuses the existing CPU backing and Wayland SHM buffers (or the
+  optional `splinterm-gpu` LRU `Rgba8Unorm` texture cache when hardware GPU
+  rendering is active) instead of allocating a second image surface cache.
 
 Malformed, oversized, truncated, cancelled, or unsupported commands fail
 closed and parser synchronization resumes at the next accepted control

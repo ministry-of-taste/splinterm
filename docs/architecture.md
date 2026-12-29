@@ -11,15 +11,15 @@ client, including a coding agent or MCP adapter, is also disposable and receives
 no authority from running inside a Splint.
 
 ```text
-local native splinterm
-  ├─ trusted local endpoint ───────────────→ owner-only splinterd Unix socket
-  └─ remote endpoint (native Window, one endpoint per lifetime)
-       └─ one OpenSSH child
+local native splinterm (one Window may hold mixed local + remote tabs, keyed by WindowTabKey)
+  ├─ EndpointId::Local ────────────────────→ owner-only splinterd Unix socket (TrustedUi)
+  └─ EndpointId::Remote(<profile>) ────────→ isolated EndpointSlot per profile
+       └─ one supervised OpenSSH child (SPGR v1..=v2, keepalive, non-interactive reconnect)
             └─ splinterm relay --graphical-stdio
-                 └─ bounded logical channels
-                      └─ independently validated remote splinterd Unix connections
+                 ├─ bounded logical channels → remote splinterd Unix connections (RemoteInteractive)
+                 └─ bounded OpenImageChannel (SPGR v2, BinaryChunks-only, max 4 concurrent)
 
-splinterd → Topology → Lairs → Dojos → Splints
+splinterd → Topology → Lairs → Dojos → Tiled LayoutNode tree + bounded FloatingSplints (max 8/Dojo)
 ```
 
 ## Crate boundaries
@@ -28,14 +28,18 @@ splinterd → Topology → Lairs → Dojos → Splints
 
 Transport- and UI-independent state. A `Topology` catalogs named persistent
 `Lair` sessions. Each `Lair` owns zero or more `Dojo` layouts, and each `Dojo`
-owns a binary layout tree whose leaves are `Splint` terminal surfaces.
+owns a binary layout tree whose leaves are tiled `Splint` terminal surfaces plus
+at most 8 optional z-ordered floating scratchpad `Splint`s (`FloatingRect`
+normalized in thousandths). `splinterm-core` also owns pure layout surgery
+(`swap`, `rotate`, `transpose`, `equalize`, `break`, and `join`).
 
 This crate must not depend on Wayland, async runtimes, PTYs, or a wire format.
 
 ### `splinterm-protocol`
 
 Request/response types shared by both processes. The current development
-protocol uses bounded length-prefixed JSON frames, version-range negotiation,
+protocol uses bounded length-prefixed JSON frames, version-range negotiation
+(`51..=52`, `MIN_COMPATIBLE_PROTOCOL_VERSION..=PROTOCOL_VERSION`),
 request IDs, peer-UID verification, stable errors, and explicit subscription
 resynchronization. Protocol v27 carries closed access scopes, grant status,
 revocation events, bounded direct command argv/working-directory/shell launch
@@ -44,6 +48,18 @@ IDs, revision-bound scrollback/search pages, visible-row identity, and bounded
 per-Splint control-status/transfer events. Command arguments
 are never rebuilt as a shell string. Protocol DTOs remain separate from
 terminal and daemon runtime structs.
+
+Private protocol 52 negotiates `51..=52` (keeping `v51` wire compatibility for
+older clients) and adds layout-surgery and floating-Splint requests/preflights,
+`SearchMode::{Literal, Regex}` on scrollback search, additive OSC 133 semantic
+prompt marks/jumps/output-span queries (`JumpPrompt`, `LastCommandOutput`,
+`SubscriptionEvent::SemanticPrompt`), OSC 7 untrusted CWD hints, OSC 8 bounded
+hyperlinks, OSC 9;4 progress, bounded rate-limited display-only
+`SubscriptionEvent::TerminalNotification`, `WindowResumeRecord` v2 for mixed
+local+remote Windows, role-scoped `MAX_POOLED_SUBSCRIPTIONS = 256` for
+`TrustedUi`/`RemoteInteractive` (leaving `Automation` at `4`), and
+`BinaryChunks`-only remote image transfer for verified outside-every-Splint
+`RemoteInteractive` connections.
 
 Private protocol 51 reports the `all_workspaces` policy selector in the
 access inventory. The daemon checks the protected system adapter at
@@ -99,11 +115,26 @@ the program asked, answers an owed query empty after three seconds or before a
 live-upgrade capture, and keeps at most 16 owed; no terminal reply is written
 into the middle of a partly written input chunk. Audit records hold byte
 counts, not contents, at most 16 a minute per Splint.
-Literal search runs inside the owning terminal actor with fixed query/result/
-preview/deadline bounds and opaque cursors tied to incarnation, terminal
-revision, and history generation. See
+Literal and bounded linear-time regex (`regex-lite`, zero backtracking / 256 KiB
+NFA cap) scrollback search runs inside the owning terminal actor with fixed
+query/result/preview/deadline bounds and opaque cursors tied to incarnation,
+terminal revision, search mode, and history generation. See
 [ADR 0005](adr/0005-trusted-consent-broker.md) and
 [ADR 0006](adr/0006-multiplexing-lifecycle.md).
+
+### `splinterm-gpu`
+
+Optional audited leaf crate isolating `wgpu` (Vulkan/GLES, WGSL) from the
+`#![forbid(unsafe_code)]` `splinterm` client crate
+([ADR 0004](adr/0004-font-and-cpu-renderer.md)). It compiles under
+`[lints.rust] unsafe_code = "deny"` with a single audited `#[allow(unsafe_code)]`
+site wrapping `wgpu::Instance::create_surface_unsafe` over Wayland display and
+surface handles. `splinterm-gpu` rejects software rasterizers
+(`DeviceType::Cpu` / `llvmpipe` / `lavapipe`), enforces device texture
+dimension bounds, and consumes the same `SnapshotFrame` as the CPU SHM
+renderer; `splinterm` falls back automatically to CPU SHM whenever hardware GPU
+presentation is unavailable or fails mid-session. `splinterd`,
+`splinterm-relay`, and `splinterm-mcp` never depend on `splinterm-gpu`.
 
 ### `splinterm`
 
@@ -144,22 +175,24 @@ chrome, and one content rectangle below it is authoritative for pane layout,
 terminal geometry, input mapping, overlays, IME, and damage.
 
 The local daemon admits at most 128 simultaneous private protocol connections.
-This remains a hard resource bound while accommodating the current graphical
-model's independent observation and control connections for one 32-tab Window,
-its topology/theme channels, transient human inspection, and cleanup headroom.
-Image-body transport retains its separate eight-connection limit. Connection
-pooling or protocol-channel multiplexing may reduce this footprint later; the
-higher bounded admission ceiling does not expand authorization or per-connection
-subscription, frame, queue, controller, or image budgets.
+`TrustedUi` and `RemoteInteractive` connections now pool terminal observations
+and read/search traffic up to `MAX_POOLED_SUBSCRIPTIONS = 256` per connection
+(leaving `Automation` at `4`) while preserving isolated per-Splint controller
+leases so a 32-tab multi-pane Window stays well within both local and remote
+connection ceilings without broadening authorization, frame, queue, controller,
+or image budgets. Image-body transport retains its separate eight-connection
+limit locally (and `MAX_IMAGE_TRANSFERS_PER_DAEMON = 4` over SPGR v2).
 
 Terminal images remain sparse protocol-independent content and placement
-records in the daemon-owned terminal state. Trusted UI snapshots carry bounded
-metadata only; immutable pixel bodies are fetched on demand through sealed
-memfd or a separate bounded binary socket and retained under one renderer-wide
-source budget. The client composes premultiplied BGRA into its existing CPU
-backing/Wayland SHM path, clipped independently per pane. Public automation,
-audit, and relay records never expose image bodies. See [images.md](images.md)
-for the compatibility and resource matrix.
+records in the daemon-owned terminal state. Trusted UI and verified
+outside-every-Splint `RemoteInteractive` snapshots carry bounded metadata only;
+immutable pixel bodies are fetched on demand through sealed memfd (local UI
+only) or bounded `BinaryChunks` (local fallback or SPGR v2 `OpenImageChannel`
+when `[remote] images = yes`) and retained under one renderer-wide source
+budget. Both the CPU SHM compositor (with bit-exact fast paths) and the
+optional `splinterm-gpu` presenter compose premultiplied BGRA clipped
+independently per pane. Public automation and audit records never expose image
+bodies. See [images.md](images.md) for the compatibility and resource matrix.
 
 The graphical identity is fixed to `com.oldjobobo.splinterm` across Wayland and
 desktop metadata. `splinterm launch` is the `xdg-terminal-exec` boundary.
@@ -188,31 +221,44 @@ executable validation for every channel. Daemon EOF is channel-local; validated
 daemon process exit, SSH/stdin EOF, corrupt outer framing, or aggregate-bound
 failure closes the complete session.
 
-### Remote endpoint foundation
+### Remote endpoint and mixed-Window foundation
 
 `remote.rs` owns strict credential-free profile parsing and structured OpenSSH
-argv. `remote_session.rs` owns one SSH child, separate bounded stderr drain,
-outer negotiation, cloneable logical-channel creation, shutdown/kill/reap, and
-categorized transport failures. It never reads key material or stores password
-or passphrase values. `remote_askpass.rs` owns the native fallback prompt: a
-per-attempt private socket and token that the client binary, run by OpenSSH as
-`SSH_ASKPASS`, uses to ask the launching status Window, plus the wiped,
-non-reallocating buffers that carry the answer to OpenSSH.
+argv (including bounded `ServerAliveInterval`/`ServerAliveCountMax`).
+`remote_session.rs` owns one supervised OpenSSH child, separate bounded stderr
+drain, SPGR `v1..=v2` outer negotiation (`ClientMultiplexer::negotiate_range(1, 2)`),
+keepalive liveness, bounded `OpenImageChannel` opening, cloneable
+logical-channel creation, single-flight non-interactive/explicit-interactive
+reconnect, shutdown/kill/reap, and categorized transport failures. It never
+reads key material or stores password or passphrase values. `remote_askpass.rs`
+owns the native fallback prompt: a per-attempt private socket and token that
+the client binary, run by OpenSSH as `SSH_ASKPASS`, uses to ask the launching
+status Window, plus the wiped, non-reallocating buffers that carry the answer
+to OpenSSH.
 
-`endpoint.rs` defines the behavior carried with a clonable connection factory:
-local uses `TrustedUi`, trusted local image content, focus publication, local
-launch semantics, trusted force-transfer authority, and the `local` recency
-namespace; remote uses `RemoteInteractive`, unavailable image transport,
-disabled focus publication, forced transfer confirmed in the Window itself
-through its consent responder (Plan 0072 M3), remote-daemon launch defaults,
-and `remote-PROFILE` recency. OpenSSH authenticates the human remote
-account; persistent automation policy is not part of this path. The daemon
-accepts the role only from the adjacent relay running `--graphical-stdio`, while
-raw `--stdio` remains `Automation`. Phase 2 routes CLI selection, session
-discovery, Window startup, pane observation/control, topology reconciliation,
-hidden tabs, history, search, mutations, and cleanup through clones of that one
-factory. A Window therefore cannot retarget or mix local and remote identities
-after startup.
+`endpoint.rs` defines `EndpointId::{Local, Remote(String)}` and the behavior
+carried with a clonable connection factory: local uses `TrustedUi`, local
+sealed-memfd/binary-socket image content, focus publication, local launch
+semantics, trusted force-transfer authority, `[clipboard] osc52`, and the
+`local` recency namespace; remote uses `RemoteInteractive`, SPGR v2
+`BinaryChunks`-only image transport (when enabled by `[remote] images`),
+disabled focus publication, forced transfer confirmed in the Window through
+that endpoint's isolated consent responder ([ADR 0015](adr/0015-remote-consent.md)),
+`[remote] osc52` (default `copy`), remote-daemon launch defaults, and
+`remote-PROFILE` recency. OpenSSH authenticates the human remote account;
+persistent automation policy is not part of this path. The daemon accepts the
+role only from the adjacent relay running `--graphical-stdio`, while raw
+`--stdio` remains `Automation`.
+
+In `0.4.0`, one graphical Window may hold tabs from both `EndpointId::Local`
+and one or more `EndpointId::Remote(<profile>)` endpoints, keyed by
+`WindowTabKey { endpoint, dojo_id }`. `app/endpoint_registry.rs` isolates each
+endpoint in its own `EndpointSlot` (separate `ConnectionFactory`, pooled
+observation router, topology state, reconnect supervisor, `ForcesInFlight`,
+`Osc52Hub`, `AccessMonitor`, and per-remote `RemoteConsent` responder). Every
+remote tab displays an unforgeable origin pill naming the local SSH profile
+name alongside the active-tab remote header bar, and `[bar] tab-template`
+cannot override or hide that badge.
 
 ## Client module boundaries
 
@@ -228,9 +274,11 @@ one private application entry point. Binary-owned orchestration lives under
 | `app/local_service.rs`, `consent.rs`, `sessions.rs` | Local policy/reset/relay services, trusted consent, session selection, and picker presentation |
 | `app/remote_cli.rs` | Strict profile listing/inspection and non-mutating remote reachability checks |
 | `app/session_catalog.rs` | Endpoint-aware local/remote-safe launch requests, namespaced recent-session state, and picker projections |
-| `app/window.rs` | Graphical task startup, renderer configuration, image-cache setup, and single-/multi-pane lifecycle coordination |
+| `app/endpoint_registry.rs`, `app/observation_pool.rs` | Per-endpoint `EndpointSlot` isolation (`EndpointId`) and pooled `PooledObservation` routing |
+| `app/notifications.rs`, `app/scrollback_editor.rs`, `app/shell_integration.rs` | Unfocused D-Bus `org.freedesktop.Notifications` (`zbus`), sanitized `0o600` local scratchpad `$EDITOR` scrollback capture, and stdout-only Bash/Zsh/Fish OSC 133+7 `shell-init` |
+| `app/window.rs`, `app/window_resume.rs` | Graphical task startup, renderer configuration, image-cache setup, `WindowResumeRecord` v2 mixed-endpoint restore, and single-/multi-pane lifecycle coordination |
 | `app/pane_bridge.rs` | Bounded daemon-to-frontend pane subscriptions, control, resize, image leases, and resynchronization |
-| `app/topology_manager.rs` | Per-Dojo async task ownership and topology reconciliation |
+| `app/topology_manager.rs`, `app/topology_reconnect.rs` | Multi-endpoint per-Dojo async task ownership, reconnect resnapshot, and topology reconciliation |
 | `app/theme_watch.rs` | Bounded theme observation and publication |
 
 Application services do not own Smithay objects, Wayland proxies, SHM buffers,
@@ -328,43 +376,46 @@ Omarchy-owned directories; see [headless.md](headless.md),
 [integrations.md](integrations.md), [mcp.md](mcp.md), and
 [packaging.md](packaging.md).
 
-## Accepted 0.2 upgrade target (not implemented)
+## Guarded in-place daemon upgrade (`ADR 0011`)
 
-[ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md) replaces the current
-stale-protocol restart behavior only after their implementation gates pass. A
-fully negotiated compatible upgrade uses guarded descriptor-based in-place
-re-exec so the daemon PID, child parenthood, PTYs, terminal incarnations, and
-one-reader ownership can survive. Compatibility is negotiated by explicit
-protocol and schema ranges; `0.2.x` membership alone is insufficient.
+[ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md) is implemented for
+compatible upgrades. A fully negotiated compatible upgrade uses guarded
+descriptor-based in-place `execveat` so the daemon PID, child parenthood, PTYs,
+terminal incarnations, and one-reader ownership survive. Compatibility is
+negotiated explicitly across private protocol (`51..=52`), handoff protocol,
+terminal-checkpoint (`v2..=v3`), and descriptor-manifest ranges.
 
-The next human launcher invocation automatically performs a compatible handoff
-after bounded preflight. After the bootstrap boundary, an idle daemon may restart
-automatically, while an incompatible daemon with live Splints blocks until the
-user confirms an exact-count destructive fallback. Package scriptlets never
-initiate a user-service handoff or restart. The first `0.1.x` to handoff-capable
-`0.2.0` transition is a one-time confirmed destructive bootstrap boundary even
-when the old daemon is idle.
+In `0.4.0`, chained live upgrades retain the adopted sealed daemon+client
+memfd pair as the next generation's rollback authority (removing the one-shot
+`SpentByHandoff` stop), and Nix installations gain a trusted-profile
+live-upgrade path resolving `/nix/store/<output>/bin/{splinterd,splinterm}`
+through `SPLINTERD_NIX_PROFILE_BIN`, `/run/current-system/sw/bin`, or
+`/etc/profiles/per-user/$USER/bin` with `package-provenance-v1.json`
+verification. Upgrading from `0.3.0` to `0.4.0` remains the final one-time
+confirmed restart boundary because `0.3.0` advertised exact version `51` /
+checkpoint `v2` only; compatible upgrades from `0.4.0` onward negotiate
+overlapping ranges live.
 
 Handoff preserves the validated listening socket descriptor but disconnects
 accepted clients and expires connection-owned authority. Each eligible local
-Window carries only a bounded anonymous resume record for ordered Dojo tabs,
-active tab, focused panes, and exact old connections across the exact sealed
-adjacent-client snapshot exec. After recreating its connections and fully
-resnapshotting, it may reclaim only its prior controller disposition through the single-use
-resume claim defined by ADR 0011. The claim binds the same surviving process by
-monitored pidfd and kernel-supplied message credentials, the immutable sealed
-client-snapshot identity, and the new daemon generation. The normal active pane
-resumes input without a click after the trusted **input paused** handoff state clears; transfer, replay,
-mismatch, or conflict remains visibly view-only. Remote graphical clients
-reconnect and reauthenticate, and automation authority never crosses the
-generation boundary.
+Window carries a bounded anonymous `WindowResumeRecord` v2
+(`--splinterm-internal-window-resume-fd-v2` /
+`--splinterm-internal-continuation-fd-v2`) recording ordered local and remote
+tabs (with a deduplicated profile-name table, zero credentials or terminal
+bodies), active tab, focused panes, and exact old local connections across the
+sealed adjacent-client snapshot exec. Local tabs reclaim their prior controller
+disposition through the single-use generation-bound continuation ticket after
+resnapshot; remote tabs restore in exact tab order in `"Reconnecting..."` state
+and reconnect via non-interactive SSH (falling back to an explicit **Reconnect**
+button if interactive authentication is required) while remote `splinterd` keeps
+their shells alive. Automation authority never crosses the generation boundary.
 
 [ADR 0012](adr/0012-defer-durable-terminal-archives.md) keeps every body-bearing
 handoff checkpoint in an anonymous sealed memory-backed descriptor so even
-abrupt failure leaves no named artifact. `0.2.0` daemon-loss and reboot recovery
+abrupt failure leaves no named artifact. Daemon-loss and reboot recovery
 remains recipe-only and persists no terminal grids, scrollback bodies, image
-bodies, parser state, replies, or input. Crash continuity and durable terminal archives remain
-separately gated post-`0.2.0` work.
+bodies, parser state, replies, or input. Crash continuity and durable terminal
+archives remain separately gated future work.
 
 ## Foot reference map
 
@@ -391,10 +442,13 @@ Wayland client's lifetime.
 4. The protocol is versioned and rejects incompatible peers.
 5. Ported Foot code retains MIT attribution and provenance.
 6. Headless automation uses the dedicated, exact-policy raw relay over
-   authenticated SSH. Native human remote transport uses one authenticated SSH
-   child with bounded logical channels negotiating `RemoteInteractive`; it does
-   not consult automation policy or receive trusted image or graphical-focus
-   authority; its forced transfer is confirmed in the remote Window itself. `splinterd` exposes no network listener.
+   authenticated SSH. Native human remote transport uses one supervised
+   OpenSSH child per remote profile with bounded SPGR `v1..=v2` logical
+   channels negotiating `RemoteInteractive`; it does not consult automation
+   policy or receive trusted graphical-focus or `SealedMemfd` authority;
+   optional remote terminal images use `BinaryChunks` only over bounded
+   `OpenImageChannel` (SPGR v2); its forced transfer is confirmed in the
+   originating remote slot's dialog. `splinterd` exposes no network listener.
 7. Shutdown owns and drains connection tasks before runtime shutdown and final
    metadata persistence; one pinned signal future prevents lost SIGINT events.
 8. Dojo mutation never claims native Window mapping or focus; Window-local tab

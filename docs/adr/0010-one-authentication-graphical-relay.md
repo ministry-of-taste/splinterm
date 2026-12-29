@@ -1,7 +1,8 @@
 # ADR 0010: Multiplex native remote channels over one authenticated SSH process
 
-- **Status:** Accepted and validated — transport, native human-interactive routing, and reviewed real-host graphical closure are complete; which workspace access prompts a relay connection may answer amended by [ADR 0015](0015-remote-consent.md); a remote Window's resize reclaim and confirmed forced takeover amended for protocol 47
+- **Status:** Accepted and validated — transport, native human-interactive routing, and reviewed real-host graphical closure are complete; which workspace access prompts a relay connection may answer amended by [ADR 0015](0015-remote-consent.md); a remote Window's resize reclaim and confirmed forced takeover amended for protocol 47; amended for `0.4.0` with SPGR `v1..=v2` (`OpenImageChannel` `BinaryChunks`-only remote images and keepalive), supervised non-interactive SSH reconnect, pooled observation subscriptions, and mixed local/remote tabs in one Window
 - **Date:** 2026-08-07
+- **Amended:** 2026-10-30, 2026-12-28 (`0.4.0`)
 
 ## Context
 
@@ -236,3 +237,67 @@ Residual risk. A forced takeover now has a remote path, with a dialog:
 - The confirmation can be no stronger than the remote Window's own account:
   a compromised viewer account or relay can forge the answer, as it can for
   a workspace prompt (ADR 0015).
+
+## Amendment (0.4.0): SPGR v1..=v2 remote images, supervised reconnect, and mixed local+remote Windows
+
+Splinterm `0.4.0` extends the graphical relay and client endpoint architecture
+while keeping `splinterd` free of network listeners, keeping SSH out of the
+local trusted-UI boundary, and preserving backward compatibility with `v1`
+relays:
+
+1. **SPGR `v1..=v2` range negotiation, keepalive, and `OpenImageChannel`:**
+   - `RemoteSession` negotiates outer protocol range `1..=2` via
+     `ClientMultiplexer::negotiate_range(1, 2)` and falls back automatically to
+     SPGR `v1` when talking to an older remote `splinterm-relay` (with remote
+     images disabled on `v1`).
+   - SPGR `v2` adds bounded keepalive liveness frames alongside OpenSSH
+     `ServerAliveInterval` (default `15`) and `ServerAliveCountMax` (default
+     `3`) so dead links are detected promptly instead of hanging silently.
+   - SPGR `v2` adds bounded `OpenImageChannel` (capped at
+     `MAX_IMAGE_TRANSFERS_PER_DAEMON = 4` concurrent channels). The remote
+     relay repeats its adjacent-`splinterd` executable verification before
+     opening the daemon's image socket, and `splinterd` permits verified
+     outside-every-Splint `RemoteInteractive` connections to fetch image
+     content through `ImageTransferMode::BinaryChunks` **only** (never
+     `SealedMemfd`). Clients gate this capability with `[remote] images = yes | no`
+     (default `yes`).
+2. **Supervised single-flight SSH reconnect and pooled subscriptions:**
+   - `RemoteSession` supervises the `ClientMultiplexer` and OpenSSH child with
+     single-flight reconnect retaining only the credential-free `RemoteProfile`
+     and `AuthEnvironment`.
+   - Automatic background reconnects always run non-interactively
+     (`-o BatchMode=yes` with `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE` stripped)
+     and transition to `NeedsInteractiveAuth` when authentication is required,
+     never spawning unsolicited background askpass popups. Explicit user action
+     (**Reconnect**) triggers interactive re-authentication and bumps
+     `reconnect_epoch` to resnapshot open remote tabs and panes.
+   - Private protocol v52 raises `MAX_POOLED_SUBSCRIPTIONS` to `256` for
+     `TrustedUi` and `RemoteInteractive` roles (leaving `Automation` at `4`),
+     allowing observation and read/search traffic to pool across tabs and panes
+     within one endpoint while keeping per-Splint controller leases isolated.
+3. **Mixed local and remote Dojos in one Window:**
+   - A single graphical Window may now hold tabs from both `EndpointId::Local`
+     and one or more `EndpointId::Remote(<profile>)` endpoints, keyed by
+     `WindowTabKey { endpoint, dojo_id }` so identical UUIDs from distinct
+     daemons cannot collide.
+   - Every endpoint stays isolated inside its own `EndpointSlot` in
+     `EndpointRegistry` (separate `ConnectionFactory`, capabilities,
+     `ForcesInFlight`, `Osc52Hub`, reconnect supervisor, `AccessMonitor`, and
+     per-remote `RemoteConsent` responder; see [ADR 0015](0015-remote-consent.md)).
+   - **Unforgeable origin chrome:** Every remote tab carries a fixed-position,
+     non-overridable origin pill displaying the local SSH profile name in the
+     `remote_marker` theme role, alongside the active-tab remote header bar.
+     Remote terminal titles and user `[bar] tab-template` strings cannot hide,
+     spoof, or override the origin pill. The Explorer groups workspaces under
+     explicit `Local` and `Remote: <profile>` sections.
+   - **Per-endpoint OSC 52 policy:** `[remote] osc52` accepts `copy` (default),
+     `off`, or `copy-paste`, independent of local `[clipboard] osc52`. By
+     default a remote program in a controlled pane may set the local clipboard
+     but cannot silently read local clipboard secrets; `wayland/osc52.rs`
+     enforces the policy for the originating tab's `EndpointId`.
+   - **Capability boundaries preserved:** Remote tabs never publish local
+     compositor focus, never use `SealedMemfd` images, never anchor a local
+     daemon handoff, and synchronize-panes input broadcast stays strictly
+     scoped to already-controlled visible tiled panes inside the active tab.
+     Local Window live-upgrade continuity with open remote tabs is specified in
+     [ADR 0011](0011-guarded-in-place-daemon-reexec.md).
