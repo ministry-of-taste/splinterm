@@ -191,15 +191,20 @@ impl WindowHandler for App {
                 ..PerfTraceEvent::default()
             },
         );
+        let csd_changed = self.surface.csd.apply_configure(
+            configure.decoration_mode,
+            configure.is_maximized(),
+            configure.is_fullscreen(),
+        );
         let resized = (width, height) != (old_width, old_height);
-        if resized {
+        if resized || csd_changed {
             self.surface.logical_width = width;
             self.surface.logical_height = height;
             self.modal.session_picker_layout = None;
             self.modal.command_palette_layout = None;
             self.modal.dojo_prompt_layout = None;
             self.modal.tab_context_menu_layout = None;
-            if let Some(viewport) = &self.surface.viewport {
+            if resized && let Some(viewport) = &self.surface.viewport {
                 match viewport_destination(width, height) {
                     Ok((width, height)) => viewport.set_destination(width, height),
                     Err(error) => {
@@ -208,7 +213,9 @@ impl WindowHandler for App {
                     }
                 }
             }
-            self.surface.buffers.clear();
+            if resized {
+                self.surface.buffers.clear();
+            }
             self.presentation.full_redraw = true;
             self.update_ime_cursor_rectangle();
         }
@@ -219,7 +226,7 @@ impl WindowHandler for App {
         if initial_configure {
             self.surface.configured_at = Some(std::time::Instant::now());
         }
-        if initial_configure || resized {
+        if initial_configure || resized || csd_changed {
             debug_assert!(terminal_resize_allowed(
                 TerminalResizeCause::SurfaceConfigure,
                 self.panes.pane.last_resize.is_some(),
