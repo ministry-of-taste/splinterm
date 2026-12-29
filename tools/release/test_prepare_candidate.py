@@ -354,6 +354,9 @@ class PrepareCandidateTests(unittest.TestCase):
             paths = {asset["path"] for asset in manifest["assets"]}
             self.assertIn(f"splinterm-{commit}-aarch64.pkg.tar.zst", paths)
             self.assertIn(f"splinterm-mcp-{commit}-aarch64.pkg.tar.zst", paths)
+            aur_bin = (root / "out" / "aur-bin" / "PKGBUILD").read_text(encoding="utf-8")
+            self.assertIn("arch=('aarch64')\n", aur_bin)
+            self.assertNotIn("arch=('x86_64')", aur_bin)
 
     def test_manifest_example_is_json_serializable(self) -> None:
         manifest = {

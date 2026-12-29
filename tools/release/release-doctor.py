@@ -69,15 +69,23 @@ def check_versions(root: Path) -> list[str]:
         distro_version = version.replace("-", "~")
         rpm_spec = root / "packaging/rpm/splinterm.spec"
         if rpm_spec.is_file():
-            match = re.search(
-                r"^Version:\s+(\S+)$",
-                rpm_spec.read_text(encoding="utf-8"),
-                re.MULTILINE,
-            )
+            spec_text = rpm_spec.read_text(encoding="utf-8")
+            match = re.search(r"^Version:\s+(\S+)$", spec_text, re.MULTILINE)
             if match is None or match.group(1) != distro_version:
                 actual = None if match is None else match.group(1)
                 errors.append(
                     f"packaging/rpm/splinterm.spec Version {actual!r} != {distro_version!r}"
+                )
+            upstream_match = re.search(
+                r"^%global\s+upstream_version\s+(\S+)$", spec_text, re.MULTILINE
+            )
+            if upstream_match is None or upstream_match.group(1) != version:
+                actual_upstream = (
+                    None if upstream_match is None else upstream_match.group(1)
+                )
+                errors.append(
+                    "packaging/rpm/splinterm.spec upstream_version "
+                    f"{actual_upstream!r} != {version!r}"
                 )
         deb_changelog = root / "packaging/debian/changelog"
         if deb_changelog.is_file():

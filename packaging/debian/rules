@@ -19,6 +19,8 @@ $(error Unsupported DEB_HOST_ARCH for Splinterm: $(DEB_HOST_ARCH))
 endif
 
 SPLINTERM_BUILD_PROVENANCE ?= release-candidate
+# Map Debian's tilde prerelease separator back to Cargo/SemVer hyphen for provenance.
+SPLINTERM_UPSTREAM_VERSION := $(subst ~,-,$(DEB_VERSION_UPSTREAM))
 
 %:
 	dh $@
@@ -40,7 +42,7 @@ override_dh_auto_install:
 	python3 tools/package/generate-package-provenance.py \
 		--commit "$(SPLINTERM_BUILD_COMMIT)" \
 		--provenance "$(SPLINTERM_BUILD_PROVENANCE)" \
-		--version "$(DEB_VERSION_UPSTREAM)" \
+		--version "$(SPLINTERM_UPSTREAM_VERSION)" \
 		--architecture "$(SPLINTERM_ARCH)" \
 		--daemon debian/tmp/usr/bin/splinterd \
 		--client debian/tmp/usr/bin/splinterm \

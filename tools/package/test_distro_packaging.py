@@ -5,7 +5,10 @@ from email.utils import parsedate_to_datetime
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
+import subprocess
+import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -24,9 +27,17 @@ def workspace_version() -> str:
 class DistroPackagingTests(unittest.TestCase):
     def test_rpm_spec_declares_dual_arch_split_packages_and_honest_permissions(self) -> None:
         spec = RPM_SPEC.read_text(encoding="utf-8")
-        expected_version = workspace_version().replace("-", "~")
+        raw_version = workspace_version()
+        expected_version = raw_version.replace("-", "~")
         self.assertRegex(spec, rf"(?m)^Name:\s+splinterm$")
+        self.assertRegex(spec, rf"(?m)^%global\s+upstream_version\s+{re.escape(raw_version)}$")
         self.assertRegex(spec, rf"(?m)^Version:\s+{re.escape(expected_version)}$")
+        self.assertIn(
+            "Source0:        %{url}/releases/download/v%{upstream_version}/%{name}-%{upstream_version}.tar.gz",
+            spec,
+        )
+        self.assertIn("%autosetup -n %{name}-%{upstream_version}", spec)
+        self.assertIn('--version "%{upstream_version}"', spec)
         self.assertRegex(spec, r"(?m)^ExclusiveArch:\s+x86_64 aarch64$")
         self.assertIn("%package mcp", spec)
         self.assertIn("Requires:       %{name}%{?_isa} = %{version}-%{release}", spec)
@@ -103,7 +114,41 @@ class DistroPackagingTests(unittest.TestCase):
         self.assertIn("SPLINTERM_ARCH := x86_64", rules)
         self.assertIn("else ifeq ($(DEB_HOST_ARCH),arm64)", rules)
         self.assertIn("SPLINTERM_ARCH := aarch64", rules)
+        self.assertIn(
+            "SPLINTERM_UPSTREAM_VERSION := $(subst ~,-,$(DEB_VERSION_UPSTREAM))",
+            rules,
+        )
+        self.assertIn('--version "$(SPLINTERM_UPSTREAM_VERSION)"', rules)
         self.assertIn('--architecture "$(SPLINTERM_ARCH)"', rules)
+        if shutil.which("make") is not None:
+            with tempfile.TemporaryDirectory() as directory:
+                stubbed = Path(directory) / "rules"
+                stubbed.write_text(
+                    re.sub(
+                        r"^include /usr/share/dpkg/.*$",
+                        "# stubbed",
+                        rules,
+                        flags=re.MULTILINE,
+                    ),
+                    encoding="utf-8",
+                )
+                result = subprocess.run(
+                    [
+                        "make",
+                        "-n",
+                        "-f",
+                        str(stubbed),
+                        "DEB_HOST_ARCH=arm64",
+                        "DEB_VERSION_UPSTREAM=0.4.0~rc.1",
+                        "SPLINTERM_BUILD_COMMIT=" + "1" * 40,
+                        "override_dh_auto_install",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn('--version "0.4.0-rc.1"', result.stdout)
+                self.assertIn('--architecture "aarch64"', result.stdout)
         self.assertIn("override_dh_strip:", rules)
         self.assertIn("override_dh_dwz:", rules)
         self.assertIn(

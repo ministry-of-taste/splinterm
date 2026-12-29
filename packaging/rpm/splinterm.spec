@@ -17,6 +17,8 @@
 %define __strip /bin/true
 # Rust's linker needs native QuickJS objects for splinterm-mcp; disable GCC LTO.
 %global _lto_cflags %{nil}
+# Exact Cargo/SemVer version (keeps '-' for prereleases while Version uses '~').
+%global upstream_version 0.3.0
 
 Name:           splinterm
 Version:        0.3.0
@@ -25,7 +27,7 @@ Summary:        Persistent Wayland terminal for humans and bounded automation
 
 License:        MIT AND Apache-2.0
 URL:            https://github.com/ministry-of-taste/splinterm
-Source0:        %{url}/releases/download/v%{version}/%{name}-%{version}.tar.gz
+Source0:        %{url}/releases/download/v%{upstream_version}/%{name}-%{upstream_version}.tar.gz
 
 ExclusiveArch:  x86_64 aarch64
 
@@ -77,7 +79,7 @@ packaged separately so installations remain opt-in, and it fails closed until
 explicitly authorized in the user's Splinterm policy file.
 
 %prep
-%autosetup -n %{name}-%{version}
+%autosetup -n %{name}-%{upstream_version}
 
 %build
 %{?splinterm_commit:export SPLINTERM_BUILD_COMMIT="%{splinterm_commit}"}
@@ -102,7 +104,7 @@ install -Dm0755 target/release/splinterm-mcp %{buildroot}%{_bindir}/splinterm-mc
 python3 tools/package/generate-package-provenance.py \
   --commit "$SPLINTERM_BUILD_COMMIT" \
   --provenance "$SPLINTERM_BUILD_PROVENANCE" \
-  --version "%{version}" \
+  --version "%{upstream_version}" \
   --architecture "%{_arch}" \
   --daemon "%{buildroot}%{_bindir}/splinterd" \
   --client "%{buildroot}%{_bindir}/splinterm" \

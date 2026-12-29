@@ -333,6 +333,7 @@ def assemble(arguments: argparse.Namespace) -> dict[str, Any]:
     binary_pkgbuild = binary_recipe / "PKGBUILD"
     binary_text = binary_pkgbuild.read_text(encoding="utf-8")
     binary_text = replace_assignment(binary_text, "_commit", commit)
+    binary_text = replace_assignment(binary_text, "arch", f"('{architecture}')")
     binary_text = validate_binary_release_urls(binary_text, arguments.version)
     binary_text = replace_checksums(
         binary_text, [sha256(main_package), sha256(mcp_package)]
