@@ -289,6 +289,10 @@ pub(super) fn terminal_update_full_frame_reasons(
                 .is_some_and(|images| !images.placements.is_empty())
                 && !update.scrolls.is_empty(),
         ) << 6)
+        | (u64::from(update.progress.is_some_and(|progress| {
+            (!progress.is_hidden()).then_some(progress) != current.progress
+        })) << 7)
+        | (u64::from(update.cwd.as_ref().is_some_and(|cwd| *cwd != current.cwd)) << 8)
 }
 
 #[cfg(test)]
@@ -431,7 +435,8 @@ pub(super) fn apply_terminal_update_for_viewport(
     let hold = HistoryHold::for_viewport(viewport);
     let screen = (hold == HistoryHold::IfUnjoinable && update.scrollback.is_some())
         .then(|| snapshot.visible_rows.clone());
-    let applied = apply_terminal_update_holding(snapshot, update, hold)?;
+    let retained_rows = viewport.held_screen().or(screen.as_deref());
+    let applied = apply_terminal_update_holding(snapshot, update, hold, retained_rows)?;
     if let HistoryApplied::Held { appended_rows } = applied {
         if let Some(screen) = screen {
             viewport.hold(screen);
@@ -471,6 +476,10 @@ pub(super) fn retain_history_for_viewport(
                 next.scrollback_rows.clear();
                 next.omitted_oldest_scrollback_rows = next.available_scrollback_rows;
             }
+            next.merge_retained_hyperlinks(
+                current.hyperlinks.iter().cloned(),
+                viewport.held_screen(),
+            );
         }
         return;
     }
@@ -501,6 +510,7 @@ pub(super) fn retain_history_for_viewport(
         current.scrollback_rows.clone()
     };
     std::mem::swap(&mut next.scrollback_rows, &mut rows);
+    next.merge_retained_hyperlinks(current.hyperlinks.iter().cloned(), viewport.held_screen());
     next.omitted_oldest_scrollback_rows = omitted_rows_before_cache(
         next.oldest_available_scrollback_row_id,
         &next.scrollback_rows,
@@ -525,6 +535,7 @@ pub(super) fn discard_lagging_history(
         return;
     }
     snapshot.scrollback_rows.clear();
+    snapshot.merge_retained_hyperlinks([], None);
     snapshot.omitted_oldest_scrollback_rows = snapshot.available_scrollback_rows;
 }
 
@@ -558,13 +569,14 @@ pub(super) fn apply_terminal_update(
     snapshot: &mut TerminalSnapshot,
     update: TerminalUpdate,
 ) -> Result<()> {
-    apply_terminal_update_holding(snapshot, update, HistoryHold::Off).map(|_| ())
+    apply_terminal_update_holding(snapshot, update, HistoryHold::Off, None).map(|_| ())
 }
 
 fn apply_terminal_update_holding(
     snapshot: &mut TerminalSnapshot,
     update: TerminalUpdate,
     hold: HistoryHold,
+    retained_rows: Option<&[TerminalRow]>,
 ) -> Result<HistoryApplied> {
     update
         .validate_against(
@@ -574,6 +586,12 @@ fn apply_terminal_update_holding(
             snapshot.rows,
         )
         .map_err(|error| anyhow::anyhow!(error.message))?;
+    let links_changed = update.hyperlinks.is_some()
+        || (!snapshot.hyperlinks.is_empty()
+            && (!update.rows.is_empty()
+                || !update.scrolls.is_empty()
+                || update.scrollback.is_some()
+                || update.row_count.is_some()));
     if let Some(columns) = update.columns {
         if columns == 0 || columns > usize::from(splinterm_protocol::MAX_COLUMNS) {
             anyhow::bail!("terminal update columns exceed protocol limits");
@@ -630,10 +648,10 @@ fn apply_terminal_update_holding(
         snapshot.images = Some(images);
     }
     if let Some(prompt_state) = update.prompt_state {
-        snapshot.prompt_state = Some(prompt_state);
+        snapshot.prompt_state = (!prompt_state.is_default()).then_some(prompt_state);
     }
     if let Some(cwd) = update.cwd {
-        snapshot.cwd = Some(cwd);
+        snapshot.cwd = cwd;
     }
     if let Some(progress) = update.progress {
         snapshot.progress = if progress.is_hidden() {
@@ -642,8 +660,15 @@ fn apply_terminal_update_holding(
             Some(progress)
         };
     }
-    if let Some(hyperlinks) = update.hyperlinks {
-        snapshot.hyperlinks = hyperlinks;
+    if links_changed {
+        let retained_screen =
+            if hold == HistoryHold::Always || matches!(applied, HistoryApplied::Held { .. }) {
+                retained_rows
+            } else {
+                None
+            };
+        snapshot
+            .merge_retained_hyperlinks(update.hyperlinks.into_iter().flatten(), retained_screen);
     }
     snapshot.revision = update.revision;
     Ok(applied)

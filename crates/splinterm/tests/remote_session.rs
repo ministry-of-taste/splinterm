@@ -551,6 +551,7 @@ async fn capped_graphical_fixture_supports_the_complete_pane_handshake() {
             splint_id,
             incarnation: Some(1),
             scrollback_rows: 16,
+            omit_images: false,
         })
         .await
         .unwrap()
@@ -649,6 +650,7 @@ async fn read_only_pane_access_succeeds_without_interactive_scopes() {
             splint_id,
             incarnation: Some(5),
             scrollback_rows: 0,
+            omit_images: false,
         })
         .await
         .unwrap();

@@ -730,6 +730,37 @@ fn controlled_input(id: SplintId, bytes: &[u8], focus_report: bool) -> Request {
 }
 
 #[tokio::test]
+async fn synchronized_input_never_acquires_control_after_a_queued_release() {
+    let id = SplintId::new();
+    let (result, updates, _) = run_case(
+        id,
+        true,
+        vec![
+            WindowCommand::SynchronizedInput(b"before".to_vec()),
+            WindowCommand::ReleaseControl,
+            WindowCommand::SynchronizedInput(b"after".to_vec()),
+        ],
+        vec![
+            (
+                controlled_input(id, b"before", false),
+                Ok(input_acknowledged(id)),
+            ),
+            (
+                Request::ReleaseControl { controller_id: 1 },
+                Ok(Response::Acknowledged),
+            ),
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, WindowUpdate::InputDropped))
+    );
+}
+
+#[tokio::test]
 async fn generated_focus_reports_are_flagged_and_typed_bytes_are_not() {
     let id = SplintId::new();
     let (result, _, _) = run_case(
@@ -1007,6 +1038,7 @@ fn handoff_pause_drops_input_resize_and_transfer_but_not_reads_or_releases() {
     };
     for paused in [
         WindowCommand::Input(b"x".to_vec()),
+        WindowCommand::SynchronizedInput(b"y".to_vec()),
         WindowCommand::FocusReport(true),
         resize,
         prepare,
@@ -2089,6 +2121,7 @@ async fn reattachment_follows_the_first_attachment_and_stops_when_the_splint_cha
                     splint_id: id,
                     incarnation: Some(7),
                     scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
+                    omit_images: false,
                 },
                 Ok(Response::Attached {
                     subscription_id: 3,
@@ -2127,6 +2160,7 @@ async fn serve_while_the_window_is_away(
                 splint_id,
                 incarnation: Some(7),
                 scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
+                omit_images: false,
             },
             Response::Attached {
                 subscription_id: 2,
@@ -3189,7 +3223,10 @@ async fn a_pane_hands_osc52_requests_to_its_window_and_answers_every_query() {
         cancellation.clone(),
     ));
     let request = next_osc52_request(&hub, &mut taken).await;
-    let Osc52Request::Set { selection, text } = request else {
+    let Osc52Request::Set {
+        selection, text, ..
+    } = request
+    else {
         panic!("the set comes first");
     };
     assert_eq!(selection, ClipboardSelection::Clipboard);
@@ -3197,7 +3234,10 @@ async fn a_pane_hands_osc52_requests_to_its_window_and_answers_every_query() {
     // The Window answers one query, drops the next, and never answers the
     // third.
     let request = next_osc52_request(&hub, &mut taken).await;
-    let Osc52Request::Query { selection, answer } = request else {
+    let Osc52Request::Query {
+        selection, answer, ..
+    } = request
+    else {
         panic!("a query follows");
     };
     assert_eq!(selection, ClipboardSelection::Primary);

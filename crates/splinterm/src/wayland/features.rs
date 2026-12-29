@@ -244,8 +244,8 @@ pub(super) fn remote_status_banner(
     match status {
         RemoteSessionStatus::Connected { .. } => None,
         RemoteSessionStatus::Reconnecting { attempt, .. } => Some((
-            format!("Remote ({profile}): reconnecting (attempt {attempt})… [Reconnect]"),
-            Some(profile.to_owned()),
+            format!("Remote ({profile}): reconnecting (attempt {attempt})…"),
+            None,
         )),
         RemoteSessionStatus::NeedsInteractiveAuth { reason, .. } => Some((
             format!("Remote ({profile}): authentication required — {reason} [Reconnect]"),
@@ -400,6 +400,21 @@ impl App {
         if !rect_contains(rect, event.position) {
             return false;
         }
+        // Status and tab selection can change before the next frame.
+        // Consume a stale click without prompting for the previous host.
+        let active = &self.tab_state.active_endpoint;
+        if active.remote_profile() != Some(profile.as_str())
+            || !matches!(
+                self.tab_state.remote_status(active),
+                Some(
+                    RemoteSessionStatus::NeedsInteractiveAuth { .. }
+                        | RemoteSessionStatus::Disconnected { .. }
+                )
+            )
+        {
+            self.tab_state.remote_reconnect_button = None;
+            return true;
+        }
         match event.kind {
             PointerEventKind::Press {
                 button: BTN_LEFT, ..
@@ -440,7 +455,7 @@ impl App {
                     | RemoteSessionStatus::Disconnected { .. }
             )
         );
-        if !needs_auth {
+        if !needs_auth || self.explorer.focused() || self.panes.pane.search.input.is_some() {
             return false;
         }
         let plain =
@@ -521,7 +536,10 @@ impl App {
             .chain(self.panes.inactive_panes.iter())
             .filter(|pane| {
                 pane.controller_active
-                    && pane.commands.is_some()
+                    && pane
+                        .commands
+                        .as_ref()
+                        .is_some_and(|commands| !commands.is_closed())
                     && pane.snapshot.as_ref().is_some_and(|s| {
                         visible_tiled_ids.contains(&s.splint_id)
                             && !self.is_floating_splint(s.splint_id)
@@ -536,7 +554,12 @@ impl App {
             controlled_tiled_panes,
             focused_is_floating,
             focused_controlled: self.panes.pane.controller_active
-                && self.panes.pane.commands.is_some(),
+                && self
+                    .panes
+                    .pane
+                    .commands
+                    .as_ref()
+                    .is_some_and(|commands| !commands.is_closed()),
             zoomed: self.presentation.zoomed_splint.is_some(),
             modal_or_search_open: self.modal.input_modal_open()
                 || self.modal.copy_mode.is_some()
@@ -560,6 +583,25 @@ impl App {
     /// Toggles synchronize-panes mode for the active Dojo tab.
     pub(super) fn toggle_sync_input(&mut self) -> bool {
         let guard = self.sync_input_guard();
+        if self.input.sync_input.is_active() && guard.allows_sync() && !self.pty_input_blocked() {
+            let focused = self.panes.focused_splint();
+            let mut delivered = true;
+            for (id, commands, modes) in self.sync_broadcast_targets() {
+                if Some(id) != focused {
+                    delivered &= self.input.terminal_keys.settle_receiver(
+                        self.input.modifiers,
+                        &super::input::terminal_keys::Target {
+                            commands: &commands,
+                            generation: self.input.input_generation,
+                            modes,
+                        },
+                    );
+                }
+            }
+            if !delivered {
+                self.window_notice(super::INPUT_DROPPED_NOTICE);
+            }
+        }
         let _ = self.input.sync_input.toggle(guard);
         self.presentation.full_redraw = true;
         true
@@ -568,7 +610,13 @@ impl App {
     /// Returns the list of visible tiled pane command senders that should receive
     /// broadcast input when synchronize-panes mode is active (NEVER steals control,
     /// NEVER includes floating panes or uncontrolled panes).
-    pub(super) fn sync_broadcast_targets(&self) -> Vec<(SplintId, Sender<WindowCommand>)> {
+    pub(super) fn sync_broadcast_targets(
+        &self,
+    ) -> Vec<(
+        SplintId,
+        Sender<WindowCommand>,
+        splinterm_protocol::TerminalInputModes,
+    )> {
         let visible_tiled_ids: std::collections::HashSet<SplintId> = self
             .computed_pane_layout()
             .map(|layout| layout.panes.into_iter().map(|p| p.splint_id).collect())
@@ -584,7 +632,14 @@ impl App {
                 if !visible_tiled_ids.contains(&id) || self.is_floating_splint(id) {
                     return None;
                 }
-                Some((id, pane.controller_active && pane.commands.is_some()))
+                Some((
+                    id,
+                    pane.controller_active
+                        && pane
+                            .commands
+                            .as_ref()
+                            .is_some_and(|commands| !commands.is_closed()),
+                ))
             })
             .collect();
         let ids = sync_input::broadcast_targets(
@@ -595,7 +650,11 @@ impl App {
         ids.into_iter()
             .filter_map(|id| {
                 let pane = self.pane_for_splint(id)?;
-                Some((id, pane.commands.as_ref()?.clone()))
+                Some((
+                    id,
+                    pane.commands.as_ref()?.clone(),
+                    pane.snapshot.as_ref()?.input_modes,
+                ))
             })
             .collect()
     }
@@ -718,7 +777,7 @@ impl App {
         }
         let bytes =
             encode_bracketed_paste(text.as_bytes(), self.panes.input_modes().bracketed_paste);
-        self.send_command(WindowCommand::Input(bytes));
+        self.send_input(bytes);
     }
 
     /// Opens a URL with `xdg-open` ONLY if it passes `crate::hints::is_allowed_url`
@@ -752,13 +811,14 @@ impl App {
 
     /// Opens the focused pane's scrollback in `$EDITOR` inside a local floating scratchpad.
     pub(super) fn open_scrollback_in_editor(&mut self) -> Result<()> {
-        let Some(splint_id) = self.panes.focused_splint() else {
+        let Some(snapshot) = self.panes.pane.snapshot.as_ref() else {
             return Ok(());
         };
         let command = WindowTopologyCommand::OpenScrollbackInEditor {
             endpoint: self.tab_state.active_endpoint.clone(),
             dojo_id: self.tab_state.active_dojo_id(),
-            splint_id,
+            splint_id: snapshot.splint_id,
+            incarnation: snapshot.incarnation,
         };
         self.send_topology_command(command)
     }
@@ -933,50 +993,25 @@ impl App {
                 &self.presentation.render_context,
             )?);
         }
+        let focused = focused.filter(|id| {
+            floating
+                .iter()
+                .any(|item| item.splint.id == *id && item.visible)
+        });
         if key == self.tab_state.active_tab_key() {
-            // If the currently focused pane is a floating pane that was removed or
-            // hidden, move focus back to a tiled pane first.
-            let current_id = self.panes.focused_splint();
-            let current_was_floating = current_id.is_some_and(|id| self.is_floating_splint(id));
-            let current_removed_or_hidden = current_id.is_some_and(|id| {
-                current_was_floating
-                    && (removed_set.contains(&id)
-                        || !floating
-                            .iter()
-                            .any(|item| item.splint.id == id && item.visible))
-            });
-            if current_removed_or_hidden
-                && let Some(tiled_id) = self
-                    .panes
-                    .inactive_panes
-                    .first()
-                    .and_then(|p| p.snapshot.as_ref().map(|s| s.splint_id))
-            {
-                let _ = self.focus_splint(tiled_id);
-            }
-            self.panes.floating_panes.retain(|pane| {
-                pane.snapshot
-                    .as_ref()
-                    .is_some_and(|s| !removed_set.contains(&s.splint_id))
-            });
-            for pane in prepared {
-                let id = pane.snapshot.as_ref().map(|s| s.splint_id);
-                if let Some(id) = id {
-                    self.panes.floating_panes.retain(|existing| {
-                        existing.snapshot.as_ref().is_none_or(|s| s.splint_id != id)
-                    });
-                }
-                self.panes.floating_panes.push(pane);
-            }
+            let changed = tabs::refresh_floating_views(
+                &mut self.panes.pane,
+                &mut self.panes.inactive_panes,
+                &mut self.panes.floating_panes,
+                &self.panes.floating,
+                &floating,
+                &removed_set,
+                prepared,
+            )?;
             self.panes.floating = floating;
-            if let Some(focus_id) = focused
-                && self
-                    .panes
-                    .floating
-                    .iter()
-                    .any(|item| item.splint.id == focus_id && item.visible)
-            {
-                let _ = self.focus_splint(focus_id);
+            let moved = focused.is_some_and(|id| self.focus_splint(id));
+            if changed && !moved {
+                self.focused_pane_changed();
             }
             self.panes.restored_frontend_needs_resize = true;
             self.presentation.full_redraw = true;
@@ -989,12 +1024,15 @@ impl App {
             .get_by_key_mut(&key)
             .and_then(|tab| tab.value.as_mut())
         {
-            view.floating_panes.retain(|pane| {
-                pane.snapshot
-                    .as_ref()
-                    .is_some_and(|s| !removed_set.contains(&s.splint_id))
-            });
-            view.floating_panes.extend(prepared);
+            tabs::refresh_floating_views(
+                &mut view.pane,
+                &mut view.inactive_panes,
+                &mut view.floating_panes,
+                &view.floating,
+                &floating,
+                &removed_set,
+                prepared,
+            )?;
             view.floating = floating;
             if let Some(focus_id) = focused {
                 let _ = view.focus_splint(focus_id);
@@ -2183,6 +2221,17 @@ mod tests {
             )
             .is_none()
         );
+
+        let (progress, button) = remote_status_banner(
+            &remote,
+            &RemoteSessionStatus::Reconnecting {
+                epoch: 2,
+                attempt: 1,
+            },
+        )
+        .expect("a background attempt is informational");
+        assert!(!progress.contains("[Reconnect]"));
+        assert!(button.is_none());
 
         let (auth_msg, auth_profile) = remote_status_banner(
             &remote,

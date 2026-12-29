@@ -1004,6 +1004,10 @@ impl Drop for ActiveWorkloadScope {
 }
 
 impl ProcessPlacement for ActiveWorkloadScope {
+    fn workload_dojo_id(&self) -> Option<DojoId> {
+        Some(self.identity().dojo_id())
+    }
+
     fn release(self) {
         let _ = ActiveWorkloadScope::release(self);
     }

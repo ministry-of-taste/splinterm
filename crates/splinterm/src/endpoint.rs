@@ -377,8 +377,16 @@ impl ConnectionFactory {
             handoff_status: HandoffStatusHub::default(),
             handoff_control: HandoffControlRestore::default(),
             forces: ForcesInFlight::default(),
-            osc52: Osc52Hub::default(),
+            osc52: Osc52Hub::default().for_endpoint(EndpointId::Remote(profile_name.to_owned())),
         }
+    }
+
+    /// Share only the Window clipboard dispatcher. Each controller still
+    /// supplies the endpoint and pane identity owned by its own factory.
+    #[must_use]
+    pub fn with_window_clipboard(mut self, window: &Osc52Hub) -> Self {
+        self.osc52 = window.for_endpoint(self.endpoint_id());
+        self
     }
 
     /// Opens one protocol connection with the endpoint's fixed role and transport.
@@ -392,6 +400,9 @@ impl ConnectionFactory {
             EndpointKind::Local => Connection::connect().await?,
             EndpointKind::Remote { session, .. } => session.connect_interactive().await?,
         };
+        if self.capabilities.image_transport == ImageTransport::Unavailable {
+            connection.disable_terminal_images();
+        }
         if let Some(correlation) = crate::diagnostics::global()
             .and_then(crate::diagnostics::ClientDiagnostics::protocol_correlation)
         {

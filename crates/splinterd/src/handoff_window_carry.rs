@@ -811,6 +811,7 @@ mod tests {
         ManifestSplint {
             lair_id: splinterm_core::LairId::new(),
             dojo_id: splinterm_core::DojoId::new(),
+            workload_dojo_id: None,
             splint_id: SplintId::new(),
             incarnation: 4,
             pty: ManifestPtyIdentity {

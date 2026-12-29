@@ -736,17 +736,15 @@ pub fn apply_terminal_update(
         candidate.images = Some(images);
     }
     if let Some(prompt_state) = update.prompt_state {
-        candidate.prompt_state = Some(prompt_state);
+        candidate.prompt_state = (!prompt_state.is_default()).then_some(prompt_state);
     }
     if let Some(cwd) = update.cwd {
-        candidate.cwd = Some(cwd);
+        candidate.cwd = cwd;
     }
     if let Some(progress) = update.progress {
-        candidate.progress = Some(progress);
+        candidate.progress = (!progress.is_hidden()).then_some(progress);
     }
-    if let Some(hyperlinks) = update.hyperlinks {
-        candidate.hyperlinks = hyperlinks;
-    }
+    candidate.merge_retained_hyperlinks(update.hyperlinks.into_iter().flatten(), None);
     candidate.revision = update.revision;
     candidate
         .validate()
@@ -1753,13 +1751,15 @@ fn mutation_resource(identity: MutationIdentityV2) -> Result<MutationResourceV2>
     })
 }
 
-/// Creates a reviewed create/split/new-Dojo success envelope.
+/// Creates a success envelope for a mutation that started a fresh Splint.
 pub fn created_mutation_envelope(
     operation: &'static str,
     identity: MutationIdentityV2,
 ) -> Result<CliEnvelopeV2> {
-    if !matches!(operation, "create_lair" | "split_splint" | "new_dojo")
-        || identity.lair_id.is_none()
+    if !matches!(
+        operation,
+        "create_lair" | "split_splint" | "new_dojo" | "add_floating_splint"
+    ) || identity.lair_id.is_none()
         || identity.dojo_id.is_none()
         || identity.splint_id.is_none()
         || identity.topology_revision.is_none()
@@ -1781,16 +1781,29 @@ pub fn committed_mutation_envelope(
     identity: MutationIdentityV2,
     confirmed: bool,
 ) -> Result<CliEnvelopeV2> {
-    let destructive = matches!(operation, "close_splint" | "close_dojo");
+    let destructive = matches!(
+        operation,
+        "close_splint" | "close_dojo" | "close_floating_splint"
+    );
     let valid = match operation {
-        "close_splint" | "set_split_ratio" | "rename_splint" | "set_dojo_default_focus" => {
+        "close_splint"
+        | "set_split_ratio"
+        | "rename_splint"
+        | "set_dojo_default_focus"
+        | "swap_splints"
+        | "transpose_split"
+        | "break_splint_to_dojo"
+        | "join_splint_into_dojo"
+        | "toggle_floating_splint"
+        | "set_floating_splint_rect"
+        | "close_floating_splint" => {
             identity.lair_id.is_some()
                 && identity.dojo_id.is_some()
                 && identity.splint_id.is_some()
                 && identity.topology_revision.is_some()
                 && identity.incarnation.is_none()
         }
-        "close_dojo" | "rename_dojo" => {
+        "close_dojo" | "rename_dojo" | "rotate_dojo" | "equalize_dojo" => {
             identity.lair_id.is_some()
                 && identity.dojo_id.is_some()
                 && identity.splint_id.is_none()
@@ -3265,6 +3278,7 @@ pub struct Connection {
     queued_events: VecDeque<(ServerFrame, usize)>,
     queued_event_bytes: usize,
     protocol_version: u16,
+    text_only: bool,
     limits: ServerLimits,
     daemon_hostname: Option<String>,
     daemon_generation: u64,
@@ -3272,6 +3286,29 @@ pub struct Connection {
     daemon_pid: Option<u32>,
     role: ClientRole,
     unusable: bool,
+}
+
+fn suppress_image_metadata(frame: &mut ServerFrame) {
+    use splinterm_protocol::SubscriptionEvent;
+    match frame {
+        ServerFrame::Response {
+            result: Response::Attached { snapshot, .. },
+            ..
+        }
+        | ServerFrame::Event {
+            event: SubscriptionEvent::Snapshot { snapshot },
+            ..
+        } => {
+            snapshot.images = None;
+        }
+        ServerFrame::Event {
+            event: SubscriptionEvent::Update { update },
+            ..
+        } => {
+            update.images = None;
+        }
+        _ => {}
+    }
 }
 
 impl std::fmt::Debug for Connection {
@@ -3477,6 +3514,7 @@ impl Connection {
             socket_path,
             daemon_pid: None,
             role,
+            text_only: false,
             unusable: false,
         })
     }
@@ -3812,6 +3850,12 @@ impl Connection {
         self.diagnostic_correlation = Some(correlation);
     }
 
+    /// Request text-only observations for this connection. A v51 peer cannot
+    /// negotiate omission, so also discard any image metadata it sends.
+    pub fn disable_terminal_images(&mut self) {
+        self.text_only = true;
+    }
+
     fn reserve_request_id(&mut self) -> Result<u64> {
         self.ensure_usable()?;
         let request_id = self.next_request;
@@ -3822,7 +3866,20 @@ impl Connection {
         Ok(request_id)
     }
 
-    async fn perform_request(&mut self, request_id: u64, request: Request) -> Result<Response> {
+    async fn perform_request(&mut self, request_id: u64, mut request: Request) -> Result<Response> {
+        if self.text_only
+            && self.protocol_version >= 52
+            && let Request::Attach { omit_images, .. } = &mut request
+        {
+            *omit_images = true;
+        }
+        request
+            .check_version(self.protocol_version)
+            .map_err(DaemonProtocolFailure)?;
+        let detached = match &request {
+            Request::Detach { subscription_id } => Some(*subscription_id),
+            _ => None,
+        };
         if let Err(error) = self
             .write_client_frame(&ClientFrame::Request {
                 request_id,
@@ -3846,7 +3903,14 @@ impl Connection {
                 ServerFrame::Response {
                     request_id: response_id,
                     result,
-                } if response_id == request_id => return Ok(result),
+                } if response_id == request_id => {
+                    if let Some(id) = detached
+                        && matches!(result, Response::Acknowledged)
+                    {
+                        self.discard_queued_subscription_events(id);
+                    }
+                    return Ok(result);
+                }
                 ServerFrame::Error {
                     request_id: Some(response_id),
                     error,
@@ -3872,6 +3936,19 @@ impl Connection {
                 }
             }
         }
+    }
+
+    // A Detach acknowledgement is a barrier for this ID. Other subscriptions
+    // retain both their original order and their exact share of the queue budget.
+    fn discard_queued_subscription_events(&mut self, id: u64) {
+        self.queued_events.retain(|(frame, bytes)| {
+            if matches!(frame, ServerFrame::Event { subscription_id, .. } if *subscription_id == id)
+            {
+                self.queued_event_bytes -= bytes;
+                return false;
+            }
+            true
+        });
     }
 
     /// Takes one event buffered during an earlier request, without reading the socket.
@@ -3981,7 +4058,12 @@ impl Connection {
                         {
                             bail!("splinterd sent a handoff decision prompt outside a handoff")
                         }
-                        Some(frame) => return Ok(frame),
+                        Some(mut frame) => {
+                            if self.text_only {
+                                suppress_image_metadata(&mut frame);
+                            }
+                            return Ok(frame);
+                        }
                         None => continue,
                     }
                 }
@@ -4634,6 +4716,7 @@ mod tests {
             socket_path: None,
             daemon_pid: None,
             role: ClientRole::Automation,
+            text_only: false,
             unusable: false,
         }
     }
@@ -5184,6 +5267,41 @@ mod tests {
             splint_id: Some(splint_id),
             topology_revision: Some(7),
             incarnation: Some(2),
+        }
+    }
+
+    #[test]
+    fn layout_mutations_require_the_exact_resource_and_confirmation() {
+        let created = mutation_identity();
+        let pane = MutationIdentityV2 {
+            incarnation: None,
+            ..created
+        };
+        let dojo = MutationIdentityV2 {
+            splint_id: None,
+            ..pane
+        };
+        assert!(created_mutation_envelope("add_floating_splint", created).is_ok());
+        assert!(created_mutation_envelope("add_floating_splint", pane).is_err());
+        for name in [
+            "swap_splints",
+            "transpose_split",
+            "break_splint_to_dojo",
+            "join_splint_into_dojo",
+            "toggle_floating_splint",
+            "set_floating_splint_rect",
+            "close_floating_splint",
+        ] {
+            let confirmed = name == "close_floating_splint";
+            assert!(committed_mutation_envelope(name, pane, confirmed).is_ok());
+            assert!(committed_mutation_envelope(name, pane, !confirmed).is_err());
+            assert!(committed_mutation_envelope(name, dojo, confirmed).is_err());
+            assert!(committed_mutation_envelope(name, created, confirmed).is_err());
+        }
+        for name in ["rotate_dojo", "equalize_dojo"] {
+            assert!(committed_mutation_envelope(name, dojo, false).is_ok());
+            assert!(committed_mutation_envelope(name, pane, false).is_err());
+            assert!(committed_mutation_envelope(name, dojo, true).is_err());
         }
     }
 
@@ -6511,6 +6629,77 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v51_refuses_regex_before_writing_and_keeps_literal_search_usable() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = read_client_frame(&mut server).await;
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Hello {
+                        version: 51,
+                        limits: ServerLimits::default(),
+                        development_terminal_access: false,
+                        daemon_hostname: None,
+                        daemon_generation: 1,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            let ClientFrame::Request {
+                request_id,
+                request:
+                    Request::StartSearchScrollback {
+                        mode: splinterm_protocol::SearchMode::Literal,
+                        ..
+                    },
+                ..
+            } = read_client_frame(&mut server).await
+            else {
+                panic!("v51 should receive only the literal search");
+            };
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Response {
+                        request_id,
+                        result: Response::Acknowledged,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+        let mut connection = Connection::connect_stream(client, ClientRole::Automation)
+            .await
+            .unwrap();
+        let search = |mode| Request::StartSearchScrollback {
+            splint_id: SplintId::new(),
+            incarnation: None,
+            query: "a.*b".into(),
+            case_sensitive: false,
+            mode,
+            max_results: 1,
+        };
+        let error = connection
+            .request(search(splinterm_protocol::SearchMode::Regex))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<DaemonProtocolFailure>()
+                .unwrap()
+                .0
+                .code,
+            ErrorCode::UnsupportedOperation
+        );
+        connection
+            .request(search(splinterm_protocol::SearchMode::Literal))
+            .await
+            .unwrap();
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn handshake_negotiates_both_v51_and_v52_and_rejects_outside_range() {
         for version in [MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION] {
             let (client, mut server) = UnixStream::pair().unwrap();
@@ -6698,11 +6887,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pooled_observation_tracks_multiple_panes_sequences_and_limits() {
+        for terminal in [
+            SubscriptionEvent::Exited {
+                code: Some(0),
+                signal: None,
+            },
+            SubscriptionEvent::AccessRevoked { grant_id: 7 },
+            SubscriptionEvent::ResyncRequired {
+                current_revision: 9,
+            },
+        ] {
+            exercise_pooled_observation(terminal).await;
+        }
+    }
+
     #[allow(
         clippy::too_many_lines,
         reason = "exercises attach, routing, cap enforcement, sequence gap, and detach across panes"
     )]
-    async fn pooled_observation_tracks_multiple_panes_sequences_and_limits() {
+    async fn exercise_pooled_observation(terminal: SubscriptionEvent) {
         let lair_id = LairId::new();
         let dojo_id = DojoId::new();
         let splint_a = SplintId::new();
@@ -6809,17 +7013,20 @@ mod tests {
                 ServerFrame::Event {
                     subscription_id: 12,
                     sequence: 1,
-                    event: SubscriptionEvent::ResyncRequired {
-                        current_revision: 2,
+                    event: SubscriptionEvent::Snapshot {
+                        snapshot: make_snapshot(splint_b),
                     },
                 },
                 ServerFrame::Event {
                     subscription_id: 11,
-                    sequence: 1,
-                    event: SubscriptionEvent::Exited {
-                        code: Some(0),
-                        signal: None,
+                    // Priority control frames may pass queued data. An ordinary
+                    // Exited frame is still required to arrive in sequence.
+                    sequence: if matches!(terminal, SubscriptionEvent::Exited { .. }) {
+                        1
+                    } else {
+                        4
                     },
+                    event: terminal,
                 },
             ] {
                 server
@@ -6828,28 +7035,44 @@ mod tests {
                     .unwrap();
             }
 
-            // Detach subscription 12.
-            let ClientFrame::Request {
-                request_id,
-                request:
-                    Request::Detach {
-                        subscription_id: 12,
-                    },
-                ..
-            } = read_client_frame(&mut server).await
-            else {
-                panic!("expected Detach");
-            };
-            server
-                .write_all(
-                    &encode_frame(&ServerFrame::Response {
-                        request_id,
-                        result: Response::Acknowledged,
-                    })
-                    .unwrap(),
-                )
-                .await
-                .unwrap();
+            for expected_id in [11, 12] {
+                let ClientFrame::Request {
+                    request_id,
+                    request: Request::Detach { subscription_id },
+                    ..
+                } = read_client_frame(&mut server).await
+                else {
+                    panic!("expected Detach");
+                };
+                assert_eq!(subscription_id, expected_id);
+                // Frames already in flight while the client waits for the ACK.
+                for id in [11, 12] {
+                    if id < expected_id {
+                        continue;
+                    }
+                    let frame = ServerFrame::Event {
+                        subscription_id: id,
+                        sequence: if expected_id == 11 { 2 } else { 3 },
+                        event: SubscriptionEvent::ResyncRequired {
+                            current_revision: 4,
+                        },
+                    };
+                    server
+                        .write_all(&encode_frame(&frame).unwrap())
+                        .await
+                        .unwrap();
+                }
+                server
+                    .write_all(
+                        &encode_frame(&ServerFrame::Response {
+                            request_id,
+                            result: Response::Acknowledged,
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
         });
 
         let mut connection = Connection::connect_stream(client, ClientRole::TrustedUi)
@@ -6881,24 +7104,38 @@ mod tests {
         assert_eq!(first.splint_id, splint_b);
         assert_eq!(first.sequence, 1);
 
-        // Exited removes sub_a automatically from the pool.
+        // All three terminal events wait for the Detach acknowledgement.
         let second = pool.next_event(&mut connection).await.unwrap();
         assert_eq!(second.splint_id, splint_a);
         assert_eq!(pool.len(), 1);
         assert!(!pool.contains_subscription(sub_a));
+        assert_eq!(connection.queued_events.len(), 1);
+        assert_eq!(connection.queued_event_bytes, connection.queued_events[0].1);
 
         // Sequence gap on sub_b is rejected.
         assert!(
             pool.route_frame(ServerFrame::Event {
                 subscription_id: sub_b,
                 sequence: 3,
-                event: SubscriptionEvent::ResyncRequired {
-                    current_revision: 3,
+                event: SubscriptionEvent::Snapshot {
+                    snapshot: make_snapshot(splint_b)
                 },
             })
             .unwrap_err()
             .to_string()
             .contains("out-of-order")
+        );
+
+        assert!(
+            pool.route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 1,
+                event: SubscriptionEvent::ResyncRequired {
+                    current_revision: 1
+                },
+            })
+            .is_err(),
+            "even a priority event cannot move backwards"
         );
 
         // Unsanitized/oversized notifications and mismatched Splint/incarnation
@@ -6994,7 +7231,20 @@ mod tests {
         assert_eq!(routed_notification.splint_id, splint_b);
         assert_eq!(routed_notification.sequence, 2);
 
+        // The preserved event was for B. The synthetic sequence checks above
+        // consumed its sequence number, so inspect the frame directly.
+        assert!(matches!(
+            connection.take_queued_event(),
+            Some(ServerFrame::Event {
+                subscription_id: 12,
+                sequence: 2,
+                ..
+            })
+        ));
+        assert_eq!(connection.queued_event_bytes, 0);
         pool.detach(&mut connection, sub_b).await.unwrap();
+        assert!(connection.queued_events.is_empty());
+        assert_eq!(connection.queued_event_bytes, 0);
         assert!(pool.is_empty());
         server_task.await.unwrap();
     }

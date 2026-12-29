@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 bytemuck.workspace = true
 raw-window-handle.workspace = true
+smithay-client-toolkit.workspace = true
 thiserror.workspace = true
 wayland-client = { workspace = true, features = ["system"] }
 wgpu.workspace = true

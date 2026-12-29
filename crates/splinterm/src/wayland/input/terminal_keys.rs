@@ -21,7 +21,7 @@ struct Press {
 #[derive(Default)]
 pub(in crate::wayland) struct TerminalKeys {
     pub(in crate::wayland) layout: Layout,
-    held: HashMap<u32, Press>,
+    held: HashMap<u32, Vec<Press>>,
     modifiers: HashMap<u32, u8>,
 }
 
@@ -29,6 +29,62 @@ pub(in crate::wayland) struct Target<'a> {
     pub(in crate::wayland) commands: &'a Sender<WindowCommand>,
     pub(in crate::wayland) generation: u64,
     pub(in crate::wayland) modes: TerminalInputModes,
+}
+
+/// Only these events can be synchronized. Pointer reports, pastes and
+/// synthetic focus events are always addressed to a single channel.
+#[derive(Clone, Copy)]
+pub(in crate::wayland) enum KeyboardInput<'a> {
+    Key(&'a KeyEvent, Kind, Option<&'a str>),
+    Commit(&'a str),
+    Prefix,
+}
+
+impl KeyboardInput<'_> {
+    pub(in crate::wayland) fn encode(
+        self,
+        keys: &mut TerminalKeys,
+        mods: Modifiers,
+        target: &Target<'_>,
+    ) -> Option<Vec<u8>> {
+        match self {
+            Self::Key(event, kind, text) => keys.encode(event, kind, text, mods, target),
+            Self::Commit(text) => {
+                super::kitty::commit(text.to_owned(), target.modes.kitty_keyboard)
+            }
+            Self::Prefix => Some(vec![0]),
+        }
+    }
+
+    pub(in crate::wayland) fn forget(self, keys: &mut TerminalKeys) {
+        if let Self::Key(event, ..) = self {
+            keys.forget(event.raw_code);
+        }
+    }
+
+    /// Reserve every destination before delivering any part of the event.
+    /// A full or retired channel cannot leave half a typed command queued.
+    pub(in crate::wayland) fn broadcast(
+        self,
+        keys: &mut TerminalKeys,
+        mods: Modifiers,
+        targets: &[Target<'_>],
+    ) -> bool {
+        let mut pending = Vec::with_capacity(targets.len());
+        for target in targets {
+            if let Some(bytes) = self.encode(keys, mods, target) {
+                let Ok(permit) = target.commands.try_reserve() else {
+                    self.forget(keys);
+                    return false;
+                };
+                pending.push((permit, bytes));
+            }
+        }
+        for (permit, bytes) in pending {
+            permit.send(WindowCommand::SynchronizedInput(bytes));
+        }
+        true
+    }
 }
 
 impl Press {
@@ -51,6 +107,41 @@ impl TerminalKeys {
     pub(in crate::wayland) fn forget(&mut self, raw: u32) {
         self.held.remove(&raw);
         self.modifiers.remove(&raw);
+    }
+
+    /// End key ownership on a background tile before the user switches
+    /// synchronization off. The physical release still belongs to the focused
+    /// tile. Never send text or replay a press across a change of controller.
+    pub(in crate::wayland) fn settle_receiver(
+        &mut self,
+        mods: Modifiers,
+        target: &Target<'_>,
+    ) -> bool {
+        let mut releases = Vec::new();
+        self.held.retain(|raw, presses| {
+            if let Some(index) = presses.iter().position(|press| press.matches(target)) {
+                let held = presses.swap_remove(index);
+                if held.release {
+                    let mask = self
+                        .modifiers
+                        .iter()
+                        .filter(|(other, _)| *other != raw)
+                        .fold(0, |bits, (_, bit)| bits | bit);
+                    if let Some(encoded) =
+                        held.key
+                            .encode(None, mods, target.modes, Kind::Release, mask)
+                    {
+                        releases.extend(encoded.bytes);
+                    }
+                }
+            }
+            !presses.is_empty()
+        });
+        releases.is_empty()
+            || target
+                .commands
+                .try_send(WindowCommand::SynchronizedInput(releases))
+                .is_ok()
     }
 
     // Keep the side-specific modifier state even if the Window consumes
@@ -81,17 +172,20 @@ impl TerminalKeys {
                 }
             }
             Kind::Repeat => {
-                let held = self.held.get(&raw)?;
-                if !held.matches(target) {
-                    return None;
-                }
+                let held = self
+                    .held
+                    .get(&raw)?
+                    .iter()
+                    .find(|press| press.matches(target))?;
                 // XKB can change the symbol while a key repeats.
                 held.key.repeated(event.keysym)
             }
             Kind::Release => {
                 self.modifiers.remove(&raw);
-                let held = self.held.remove(&raw)?;
-                if !held.release || !held.matches(target) {
+                let presses = self.held.get_mut(&raw)?;
+                let index = presses.iter().position(|press| press.matches(target))?;
+                let held = presses.swap_remove(index);
+                if !held.release {
                     return None;
                 }
                 held.key
@@ -100,16 +194,15 @@ impl TerminalKeys {
         let mask = self.modifiers.values().fold(0, |bits, &bit| bits | bit);
         let encoded = key.encode(utf8, mods, target.modes, kind, mask)?;
         if kind == Kind::Press {
-            self.held.insert(
-                raw,
-                Press {
-                    commands: target.commands.downgrade(),
-                    generation: target.generation,
-                    flags: target.modes.kitty_keyboard,
-                    key,
-                    release: encoded.release,
-                },
-            );
+            let presses = self.held.entry(raw).or_default();
+            presses.retain(|press| !press.matches(target));
+            presses.push(Press {
+                commands: target.commands.downgrade(),
+                generation: target.generation,
+                flags: target.modes.kitty_keyboard,
+                key,
+                release: encoded.release,
+            });
         }
         Some(encoded.bytes)
     }
@@ -128,6 +221,145 @@ mod tests {
             time: 0,
             utf8: None,
         }
+    }
+
+    #[test]
+    fn synchronized_keys_and_ime_use_each_tiles_encoding_but_mouse_and_wheel_stay_local() {
+        use crate::wayland::{
+            CellPosition, MouseAction, mouse_report, queue_terminal_input, sync_input,
+        };
+        use splinterm_core::SplintId;
+        let (first, mut plain) = channel(8);
+        let (second, mut kitty) = channel(8);
+        let (third, mut observer) = channel(8);
+        let ids = [SplintId::new(), SplintId::new(), SplintId::new()];
+        let controlled = sync_input::broadcast_targets(
+            true,
+            false,
+            &[(ids[0], true), (ids[1], true), (ids[2], false)],
+        );
+        let targets: Vec<_> = ids
+            .into_iter()
+            .zip([(&first, 0), (&second, 26), (&third, 26)])
+            .filter(|(id, _)| controlled.contains(id))
+            .map(|(_, (commands, flags))| Target {
+                commands,
+                generation: 1,
+                modes: modes(flags),
+            })
+            .collect();
+        let mut keys = TerminalKeys::default();
+        let mods = Modifiers::default();
+        let a = event(30, Keysym::a);
+        let enter = event(28, Keysym::Return);
+        for input in [
+            KeyboardInput::Key(&a, Kind::Press, Some("a")),
+            KeyboardInput::Key(&a, Kind::Repeat, Some("a")),
+            KeyboardInput::Key(&a, Kind::Release, None),
+            KeyboardInput::Key(&enter, Kind::Press, Some("\r")),
+            KeyboardInput::Key(&enter, Kind::Release, None),
+            KeyboardInput::Commit("é"),
+        ] {
+            assert!(input.broadcast(&mut keys, mods, &targets));
+        }
+        for text in ["a", "a", "\r", "é"] {
+            assert_eq!(
+                plain.try_recv().unwrap(),
+                WindowCommand::SynchronizedInput(text.as_bytes().to_vec())
+            );
+        }
+        for text in [
+            "\x1b[97;;97u",
+            "\x1b[97;1:2;97u",
+            "\x1b[97;1:3u",
+            "\x1b[13u",
+            "\x1b[13;1:3u",
+            "\x1b[0;;233u",
+        ] {
+            assert_eq!(
+                kitty.try_recv().unwrap(),
+                WindowCommand::SynchronizedInput(text.as_bytes().to_vec())
+            );
+        }
+        for action in [
+            MouseAction::Press(0),
+            MouseAction::Release(0),
+            MouseAction::WheelDown,
+        ] {
+            let report =
+                mouse_report(action, CellPosition { row: 2, column: 1 }, mods, true).unwrap();
+            queue_terminal_input(
+                Some(&first),
+                &mut std::collections::VecDeque::new(),
+                report.clone(),
+            );
+            assert_eq!(plain.try_recv().unwrap(), WindowCommand::Input(report));
+        }
+        assert!(plain.is_empty() && kitty.is_empty() && observer.try_recv().is_err());
+    }
+
+    #[test]
+    fn switching_sync_off_releases_only_live_background_owners_and_stops_their_repeats() {
+        let (first, mut focused) = channel(8);
+        let (second, mut other) = channel(8);
+        let (changed, mut retired) = channel(8);
+        let mut targets = [&first, &second, &changed].map(|commands| Target {
+            commands,
+            generation: 1,
+            modes: modes(26),
+        });
+        let mut keys = TerminalKeys::default();
+        let mods = Modifiers::default();
+        let a = event(30, Keysym::a);
+        assert!(
+            KeyboardInput::Key(&a, Kind::Press, Some("a")).broadcast(&mut keys, mods, &targets)
+        );
+        for rx in [&mut focused, &mut other, &mut retired] {
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                WindowCommand::SynchronizedInput(b"\x1b[97;;97u".to_vec())
+            );
+        }
+        targets[2].generation += 1;
+        for target in &targets[1..] {
+            assert!(keys.settle_receiver(mods, target));
+        }
+        let release = WindowCommand::SynchronizedInput(b"\x1b[97;1:3u".to_vec());
+        assert_eq!(other.try_recv().unwrap(), release);
+        assert!(focused.is_empty() && retired.is_empty());
+        // Even toggling back on before the physical key-up cannot leak repeats.
+        assert!(
+            KeyboardInput::Key(&a, Kind::Repeat, Some("a")).broadcast(&mut keys, mods, &targets)
+        );
+        assert!(KeyboardInput::Key(&a, Kind::Release, None).broadcast(&mut keys, mods, &targets));
+        assert_eq!(
+            focused.try_recv().unwrap(),
+            WindowCommand::SynchronizedInput(b"\x1b[97;1:2;97u".to_vec())
+        );
+        assert_eq!(focused.try_recv().unwrap(), release);
+        assert!(focused.is_empty() && other.is_empty() && retired.is_empty());
+    }
+
+    #[test]
+    fn a_full_synchronized_target_drops_the_whole_press_and_its_repeat() {
+        let (first, plain) = channel(1);
+        let (second, mut kitty) = channel(1);
+        second.try_send(WindowCommand::ReleaseControl).unwrap();
+        let targets = [&first, &second].map(|commands| Target {
+            commands,
+            generation: 1,
+            modes: modes(26),
+        });
+        let mut keys = TerminalKeys::default();
+        let a = event(30, Keysym::a);
+        let send = |keys: &mut TerminalKeys, kind| {
+            KeyboardInput::Key(&a, kind, Some("a")).broadcast(keys, Modifiers::default(), &targets)
+        };
+        assert!(!send(&mut keys, Kind::Press));
+        assert_eq!(kitty.try_recv().unwrap(), WindowCommand::ReleaseControl);
+        assert!(send(&mut keys, Kind::Repeat));
+        assert!(send(&mut keys, Kind::Release));
+        assert!(plain.is_empty() && kitty.is_empty());
     }
 
     #[test]

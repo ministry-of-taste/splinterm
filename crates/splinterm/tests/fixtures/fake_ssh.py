@@ -259,7 +259,7 @@ while True:
                         }
                     },
                     'development_terminal_access': False,
-                    'daemon_generation': 1
+                    'daemon_generation': instance if mode == 'window-recovery' else 1
                 })
             else:
                 request_id = message['request_id']
@@ -295,15 +295,31 @@ while True:
                         'error': {'code': 'unauthorized', 'message': 'fixture denied interactive control'}
                     })
                     continue
+                if mode == 'window-recovery' and request['type'] == 'ping' and instance == 1:
+                    # Drop the entire first SSH transport, keeping the same daemon layout.
+                    sys.exit(0)
                 if request['type'] == 'ping':
                     result = {'type': 'pong'}
+                elif request['type'] == 'inspect_topology' and mode == 'window-recovery':
+                    result = {
+                        'type': 'topology',
+                        'snapshot': {
+                            'revision': 1,
+                            'topology': {'revision': 1, 'lairs': {LAIR_ID: capped_lairs()[0]}},
+                            'runtimes': [{
+                                'splint_id': MISMATCHED_SPLINT_ID, 'live_incarnation': 1,
+                                'last_incarnation': 1, 'restorable': False, 'lifecycle': 'running',
+                                'exit_status': None
+                            }]
+                        }
+                    }
                 elif request['type'] == 'list_lairs':
                     result = {
                         'type': 'lairs',
                         'lairs': capped_lairs() if mode == 'graphical-capped' else [],
                         'topology_revision': 1
                     }
-                elif request['type'] == 'inspect_splint' and mode == 'graphical-capped':
+                elif request['type'] == 'inspect_splint' and mode in ('graphical-capped', 'window-recovery'):
                     result = {
                         'type': 'splint',
                         'lair_id': LAIR_ID,
@@ -389,6 +405,17 @@ while True:
                         'exited_code': None,
                         'exited_signal': None
                     })
+                    if mode == 'window-recovery':
+                        snapshot['visible_rows'][0]['cells'] = [{'content': 'R'}]
+                        assert request.get('omit_images') is True
+                        # Simulate a peer that sends metadata anyway, for both a
+                        # blank plane and one with retained graphic content.
+                        contents = [] if instance == 1 else [{
+                            'content_id': 1, 'generation': 1, 'width': 1, 'height': 1,
+                            'source_format': 'kitty_rgba', 'alpha_mode': 'opaque',
+                            'digest': [0] * 32, 'byte_length': 4, 'retention': 'explicit_delete'
+                        }]
+                        snapshot['images'] = {'screen': 'normal', 'contents': contents, 'placements': []}
                     result = {
                         'type': 'attached',
                         'subscription_id': 73,
@@ -445,8 +472,16 @@ while True:
                     'request_id': request_id,
                     'result': result
                 })
+                if mode == 'window-recovery' and request['type'] == 'attach':
+                    private_write(channel, {
+                        'type': 'event', 'subscription_id': 73, 'sequence': 1,
+                        'event': {'type': 'update', 'update': {
+                            'base_revision': 11, 'revision': 12, 'rows': [], 'scrolls': [],
+                            'title': 'live-' + str(instance), 'images': snapshot['images']
+                        }}
+                    })
                 # A consent responder's first offer, as the test wrote it.
-                if request['type'] == 'subscribe_consent_offers':
+                if request['type'] == 'subscribe_consent_offers' and mode != 'window-recovery':
                     with open(os.path.join(base, 'consent-offer.json'), encoding='utf-8') as handle:
                         private_write(channel, json.load(handle))
     elif kind == 7:

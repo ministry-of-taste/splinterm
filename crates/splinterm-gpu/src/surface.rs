@@ -8,32 +8,28 @@ use std::ptr::NonNull;
 use raw_window_handle::{
     RawDisplayHandle, RawWindowHandle, WaylandDisplayHandle, WaylandWindowHandle,
 };
-use wayland_client::{Connection, Proxy, protocol::wl_surface::WlSurface};
+use smithay_client_toolkit::shell::{WaylandSurface, xdg::window::Window};
+use wayland_client::{Connection, Proxy};
 
 use crate::error::GpuError;
 
-/// Owns a `wgpu::Surface<'static>` alongside the Wayland [`Connection`] and
-/// [`WlSurface`] handles from which it was constructed.
-///
-/// Rust guarantees that struct fields drop in declaration order (RFC 1857).
-/// Declaring `surface` before `_wl_surface` and `_connection` guarantees that
-/// `wgpu::Surface` is always destroyed while the underlying Wayland surface
-/// and display pointers remain live.
-pub(crate) struct GpuSurface {
-    surface: wgpu::Surface<'static>,
-    _wl_surface: WlSurface,
-    _connection: Connection,
+/// Fields drop in declaration order. An SCTK Window owns the actual surface
+/// and sends its destroy request when its last strong reference goes away.
+/// Keep that reference and the matching display until wgpu finishes teardown.
+pub(crate) struct GpuSurface<S = wgpu::Surface<'static>, W = Window, C = Connection> {
+    surface: S,
+    _window: W,
+    _connection: C,
 }
 
 impl GpuSurface {
-    /// Borrows the underlying `wgpu::Surface` without allowing callers to
-    /// separate its lifetime from `_wl_surface` and `_connection`.
+    /// Borrows the surface without separating it from its owners.
     pub(crate) fn wgpu_surface(&self) -> &wgpu::Surface<'static> {
         &self.surface
     }
 }
 
-/// Creates a [`GpuSurface`] bound to `connection` and `wl_surface`.
+/// Creates a [`GpuSurface`] bound to the given Window and its display.
 ///
 /// This is the sole audited `unsafe` boundary in `splinterm-gpu`.
 ///
@@ -44,9 +40,15 @@ impl GpuSurface {
 #[allow(unsafe_code)]
 pub(crate) fn create_wayland_surface(
     instance: &wgpu::Instance,
-    connection: Connection,
-    wl_surface: WlSurface,
+    window: Window,
 ) -> Result<GpuSurface, GpuError> {
+    let wl_surface = window.wl_surface();
+    let connection = Connection::from_backend(
+        wl_surface
+            .backend()
+            .upgrade()
+            .ok_or(GpuError::InvalidSurfaceHandle("Wayland display is gone"))?,
+    );
     let display_ptr = NonNull::new(connection.backend().display_ptr().cast())
         .ok_or(GpuError::InvalidSurfaceHandle("wl_display pointer is null"))?;
     let surface_ptr = NonNull::new(wl_surface.id().as_ptr().cast())
@@ -61,16 +63,15 @@ pub(crate) fn create_wayland_surface(
     // 1. `display_ptr` and `surface_ptr` were extracted from live `wayland-client`
     //    `Connection` (`wl_display*`) and `WlSurface` (`wl_proxy*`) handles and
     //    verified non-null.
-    // 2. Ownership of both `wl_surface` and `connection` is moved into `GpuSurface`
-    //    after `surface` in field declaration order, and `GpuSurface` never moves
-    //    `surface` out. By Rust's guaranteed declaration-order drop rule (RFC 1857),
-    //    `surface` always drops before `_wl_surface` and `_connection`, satisfying
-    //    `wgpu::SurfaceTargetUnsafe::RawHandle`'s lifetime contract.
+    // 2. The display belongs to that exact surface. GpuSurface keeps the
+    //    strong SCTK Window owner and Connection until after wgpu::Surface
+    //    drops on normal closure, fallback and all initialization errors.
+    //    A WlSurface proxy alone would allow SCTK to destroy its target.
     let surface = unsafe { instance.create_surface_unsafe(target) }?;
 
     Ok(GpuSurface {
         surface,
-        _wl_surface: wl_surface,
+        _window: window,
         _connection: connection,
     })
 }
@@ -128,5 +129,47 @@ pub fn choose_present_mode(modes: &[wgpu::PresentMode]) -> wgpu::PresentMode {
         wgpu::PresentMode::Mailbox
     } else {
         modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::GpuSurface;
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Tracked<'a>(&'static str, &'a RefCell<Vec<&'static str>>);
+
+    impl Drop for Tracked<'_> {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(self.0);
+        }
+    }
+
+    #[test]
+    fn gpu_surface_drops_before_window_and_display_on_close_error_and_fallback() {
+        // Model the actual owner's strong references. Even relinquishing the
+        // outer Window and display first cannot invalidate the wgpu handles.
+        for drop_outer_first in [true, false] {
+            let log = RefCell::new(Vec::new());
+            let window = Rc::new(Tracked("window", &log));
+            let display = Rc::new(Tracked("display", &log));
+            let gpu = GpuSurface {
+                surface: Tracked("gpu", &log),
+                _window: window.clone(),
+                _connection: display.clone(),
+            };
+            if drop_outer_first {
+                drop(window);
+                drop(display);
+                assert!(log.borrow().is_empty());
+                drop(gpu);
+            } else {
+                drop(gpu);
+                assert_eq!(*log.borrow(), ["gpu"]);
+                drop(window);
+                drop(display);
+            }
+            assert_eq!(*log.borrow(), ["gpu", "window", "display"]);
+        }
     }
 }

@@ -169,6 +169,7 @@ async fn machine_history_context(
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             },
             deadline.saturating_sub(started.elapsed()),
         )
@@ -441,6 +442,7 @@ async fn machine_snapshot_envelope(
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             },
             deadline.saturating_sub(started.elapsed()),
         )

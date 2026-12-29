@@ -1,9 +1,9 @@
 use super::super::{
     App, BTN_LEFT, Connection, ModalPointerFrame, MouseAction, MouseTracking, PasteTarget,
     PointerEvent, PointerEventKind, PointerHandler, PressOwner, QueueHandle, WaylandSurface,
-    WindowCommand, application_motion, classify_press, history_return_to_live_hit,
-    local_selection_owner, mouse_report, pending_selection_drag_anchor, pointer_axis_focus_target,
-    take_press_owner, url_at, wl_pointer,
+    application_motion, classify_press, history_return_to_live_hit, local_selection_owner,
+    mouse_report, pending_selection_drag_anchor, pointer_axis_focus_target, take_press_owner,
+    url_at, wl_pointer,
 };
 
 impl PointerHandler for App {
@@ -267,7 +267,7 @@ impl PointerHandler for App {
                                     sgr,
                                 )
                             {
-                                self.send_command(WindowCommand::Input(report));
+                                self.send_input(report);
                             }
                         }
                         PressOwner::Selection => {
@@ -309,7 +309,7 @@ impl PointerHandler for App {
                                     sgr,
                                 )
                             {
-                                self.send_command(WindowCommand::Input(report));
+                                self.send_input(report);
                             }
                         }
                         PressOwner::Selection => {

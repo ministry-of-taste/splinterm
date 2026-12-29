@@ -570,20 +570,28 @@ impl NavigationExplorerView {
         })
     }
 
-    /// Resolves the [`EndpointId`] owning `node` within this Explorer view.
+    /// The source that supplied this row and the revision the user reviewed.
+    /// Bare IDs can be identical in independent daemons. Refuse ambiguous or
+    /// stale rows instead of routing an action to the first matching host.
     #[must_use]
-    pub fn endpoint_for_node(&self, node: NavigationNodeId) -> EndpointId {
-        let lair_node = match node {
-            NavigationNodeId::Lair(lair_id)
-            | NavigationNodeId::Dojo { lair_id, .. }
-            | NavigationNodeId::Splint { lair_id, .. } => NavigationNodeId::Lair(lair_id),
+    pub fn action_origin(&self, node: NavigationNodeId) -> Option<(&EndpointId, TopologyRevision)> {
+        let lair = match node {
+            NavigationNodeId::Lair(id)
+            | NavigationNodeId::Dojo { lair_id: id, .. }
+            | NavigationNodeId::Splint { lair_id: id, .. } => NavigationNodeId::Lair(id),
         };
-        for section in &self.sections {
-            if section.lair_ids.contains(&lair_node) {
-                return section.endpoint.clone();
-            }
+        if self.sections.is_empty() {
+            return (self.freshness == EndpointFreshness::Current
+                && self.lairs.iter().any(|row| row.id == lair))
+            .then_some((&self.endpoint, self.topology_revision));
         }
-        self.endpoint.clone()
+        let mut owners = self
+            .sections
+            .iter()
+            .filter(|section| section.lair_ids.contains(&lair));
+        let owner = owners.next()?;
+        (owners.next().is_none() && owner.freshness == EndpointFreshness::Current)
+            .then_some((&owner.endpoint, owner.topology_revision))
     }
 
     /// Applies one `AgentStatusChanged` delivery only when the incarnation
@@ -591,14 +599,27 @@ impl NavigationExplorerView {
     /// topology snapshot supersedes it. Returns whether anything changed.
     pub fn apply_agent_status(
         &mut self,
+        endpoint: &EndpointId,
         splint_id: SplintId,
         incarnation: u64,
         status: Option<NavigationAgentStatus>,
     ) -> bool {
-        let Some(splint) = self
-            .lairs
+        // A merged view may contain the same Splint and process number on
+        // different hosts. Match the reviewed section before updating a row.
+        let Some(index) = self.lairs.iter().position(|lair| {
+            self.action_origin(lair.id)
+                .is_some_and(|(owner, _)| owner == endpoint)
+                && lair.dojos.iter().any(|dojo| {
+                    dojo.splints
+                        .iter()
+                        .any(|row| row.target.splint_id == splint_id)
+                })
+        }) else {
+            return false;
+        };
+        let Some(splint) = self.lairs[index]
+            .dojos
             .iter_mut()
-            .flat_map(|lair| &mut lair.dojos)
             .flat_map(|dojo| &mut dojo.splints)
             .find(|splint| {
                 splint.target.splint_id == splint_id
@@ -3195,8 +3216,18 @@ mod tests {
             .explorer_view();
         let blocked =
             NavigationAgentStatus::from_summary(&agent_summary(AgentState::NeedsInput, false, 0));
-        assert!(!view.apply_agent_status(splint_id, 2, Some(blocked.clone())));
-        assert!(!view.apply_agent_status(SplintId::new(), 1, None));
+        assert!(!view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            2,
+            Some(blocked.clone())
+        ));
+        assert!(!view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            SplintId::new(),
+            1,
+            None
+        ));
         assert_eq!(
             view.lairs[0].dojos[0].splints[0]
                 .agent_status
@@ -3204,9 +3235,19 @@ mod tests {
                 .map(|status| status.state),
             Some(AgentState::Error)
         );
-        assert!(view.apply_agent_status(splint_id, 1, Some(blocked.clone())));
-        assert!(!view.apply_agent_status(splint_id, 1, Some(blocked)));
-        assert!(view.apply_agent_status(splint_id, 1, None));
+        assert!(view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            1,
+            Some(blocked.clone())
+        ));
+        assert!(!view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            1,
+            Some(blocked)
+        ));
+        assert!(view.apply_agent_status(&crate::endpoint::EndpointId::Local, splint_id, 1, None));
         assert!(!view.has_agent_status());
     }
 

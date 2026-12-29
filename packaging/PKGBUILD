@@ -1,8 +1,8 @@
 # Maintainer: OldJobobo
 pkgbase=splinterm
 pkgname=('splinterm' 'splinterm-mcp')
-pkgver=0.3.0
-_build_version=0.3.0
+pkgver=0.4.0
+_build_version=0.4.0
 pkgrel=1
 arch=('x86_64' 'aarch64')
 # Rust's linker needs native QuickJS objects. Disable makepkg's GCC LTO.

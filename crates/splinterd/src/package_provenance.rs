@@ -106,6 +106,10 @@ pub struct PackageProvenanceRecord {
 }
 
 impl PackageProvenanceRecord {
+    pub(crate) const fn executable_digests(&self) -> ([u8; 32], [u8; 32]) {
+        (self.daemon_sha256, self.client_sha256)
+    }
+
     /// Opens and parses one bounded root-trust package record without following
     /// symlinks in any path component.
     ///

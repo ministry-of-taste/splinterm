@@ -158,6 +158,7 @@ pub(in crate::app) async fn attach(
             splint_id,
             incarnation: Some(incarnation),
             scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
+            omit_images: false,
         })
         .await?
     else {
@@ -485,7 +486,9 @@ const fn focus_report_bytes(focused: bool) -> &'static [u8] {
 /// this Window generated rather than input from the user.
 fn terminal_input(command: WindowCommand) -> Option<(Vec<u8>, bool)> {
     match command {
-        WindowCommand::Input(bytes) => Some((bytes, false)),
+        WindowCommand::Input(bytes) | WindowCommand::SynchronizedInput(bytes) => {
+            Some((bytes, false))
+        }
         WindowCommand::FocusReport(focused) => Some((focus_report_bytes(focused).to_vec(), true)),
         _ => None,
     }
@@ -655,6 +658,7 @@ pub(in crate::app) const UNTRUSTED_AFTER_UPGRADE: &str = "splinterm: splinterd n
 pub(in crate::app) const fn paused_during_handoff(command: &WindowCommand) -> bool {
     match command {
         WindowCommand::Input(_)
+        | WindowCommand::SynchronizedInput(_)
         | WindowCommand::FocusReport(_)
         | WindowCommand::Resize { .. }
         | WindowCommand::PrepareResize { .. }
@@ -1201,6 +1205,8 @@ pub(in crate::app) async fn drive_controller(
     let mut coalescing_barrier = None;
     let mut reclaim_refusal_logged = false;
     let mut osc52_answer = None;
+    let mut osc52_lease = active_controller;
+    let mut clipboard = outputs.osc52.for_pane(splint_id, incarnation);
     let resize_delay = Duration::from_millis(resize_delay_ms);
     tokio::select! {
         () = cancellation.cancelled() => return Ok(()),
@@ -1208,6 +1214,11 @@ pub(in crate::app) async fn drive_controller(
     }
     let result = async {
         loop {
+                        if osc52_lease != active_controller {
+                            clipboard = outputs.osc52.for_pane(splint_id, incarnation);
+                            osc52_lease = active_controller;
+                            osc52_answer = None;
+                        }
             let (command, debounce_incoming_resize) = if let Some(command) = deferred_command.take()
             {
                 (Some(command), false)
@@ -1226,7 +1237,7 @@ pub(in crate::app) async fn drive_controller(
                         let Some(frame) = route_osc52_event(
                             frame,
                             control_subscription,
-                            &outputs.osc52,
+                            &clipboard,
                             &mut osc52_answer,
                         ) else {
                             continue;
@@ -1328,7 +1339,14 @@ pub(in crate::app) async fn drive_controller(
                 continue;
             }
             let request = match command {
-                WindowCommand::Input(_) | WindowCommand::FocusReport(_) => {
+                WindowCommand::Input(_) | WindowCommand::SynchronizedInput(_) | WindowCommand::FocusReport(_) => {
+                    let synchronized = matches!(command, WindowCommand::SynchronizedInput(_));
+                    if synchronized && active_controller.is_none() {
+                        // This tile became a viewer after the Window selected it.
+                        // A broadcast must never acquire a replacement lease.
+                        let _ = outputs.updates.try_send(WindowUpdate::InputDropped);
+                        continue;
+                    }
                     let Some((bytes, focus_report)) = terminal_input(command) else {
                         unreachable!("matched terminal input");
                     };
@@ -1336,7 +1354,7 @@ pub(in crate::app) async fn drive_controller(
                     // input lag behind typing; send what is already queued at
                     // once. A generated focus report keeps its own flagged
                     // request, and the coalescer stops at one as a barrier.
-                    let bytes = if focus_report {
+                    let bytes = if focus_report || synchronized {
                         bytes
                     } else {
                         let (bytes, barrier) = coalesce_input(
@@ -1772,18 +1790,16 @@ pub(in crate::app) async fn drive_controller(
                         })
                         .await
                     {
-                        Ok(Response::CommandOutput { span, .. }) => {
-                            let text = if let Some(span) = span {
-                                fetch_command_output_text(&mut control, splint_id, incarnation, span)
-                                    .await
-                                    .unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            let _ = outputs
-                                .updates
-                                .send(WindowUpdate::LastCommandOutput { span, text })
-                                .await;
+                        Ok(Response::CommandOutput { provenance, span }) => {
+                            if let Some(span) = span
+                                && provenance.splint_id == splint_id
+                                && provenance.incarnation == incarnation
+                                && let Ok(text) = fetch_command_output_text(&mut control, &provenance, span).await
+                            {
+                                let _ = outputs.updates.send(WindowUpdate::LastCommandOutput {
+                                    span: Some(span), text,
+                                }).await;
+                            }
                         }
                         Err(error) if protocol_error(&error).is_some() => {
                             let _ = outputs
@@ -1852,8 +1868,13 @@ pub(in crate::app) async fn drive_controller(
     }
     // Commands already taken out of the queue are also lost on failure.
     if result.is_err() {
-        state.input_interrupted |= matches!(coalescing_barrier, Some(WindowCommand::Input(_)))
-            || matches!(deferred_command, Some(WindowCommand::Input(_)));
+        state.input_interrupted |= matches!(
+            coalescing_barrier,
+            Some(WindowCommand::Input(_) | WindowCommand::SynchronizedInput(_))
+        ) || matches!(
+            deferred_command,
+            Some(WindowCommand::Input(_) | WindowCommand::SynchronizedInput(_))
+        );
     } else if let Some(controller_id) = active_controller {
         let _ = control.release_control(controller_id).await;
     }
@@ -1915,123 +1936,135 @@ async fn execute_pane_search(
     Ok(())
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "bounded scrollback pagination, deduplication, and sanitization stay together for capture limits"
-)]
+/// Walk backwards from the newest visible row, then through older pages.
+/// An ID is stable within a generation, but newer visible rows can have
+/// smaller IDs than rows just moved into history.
+#[derive(Default)]
+struct CommandOutputCapture {
+    seen: std::collections::HashSet<u64>,
+    newest_first: Vec<String>,
+    bytes: usize,
+}
+
+impl CommandOutputCapture {
+    fn prepend(
+        &mut self,
+        rows: &[splinterm_protocol::TerminalRow],
+        span: CommandOutputSpan,
+    ) -> Result<bool> {
+        for row in rows.iter().rev() {
+            let Some(id) = row.row_id else {
+                continue;
+            };
+            anyhow::ensure!(
+                self.seen.len() < MAX_CAPTURE_LINES && self.seen.insert(id),
+                "command output is beyond retained history or repeats a row"
+            );
+            if self.newest_first.is_empty() && id != span.end_row_id {
+                continue;
+            }
+            let mut text = row_plain_text(row);
+            if !self.newest_first.is_empty() {
+                if row.linebreak || row.cells.iter().all(|cell| cell.content.is_empty()) {
+                    text.push('\n');
+                } else {
+                    text = super::scrollback_editor::wrapped_row_text(row);
+                }
+            }
+            self.bytes = self.bytes.saturating_add(text.len());
+            anyhow::ensure!(
+                self.bytes <= MAX_CAPTURE_BYTES,
+                "command output exceeds the copy limit"
+            );
+            self.newest_first.push(text);
+            if self.newest_first.len() == span.row_count {
+                anyhow::ensure!(id == span.start_row_id, "command output start is stale");
+                return Ok(true);
+            }
+            anyhow::ensure!(id != span.start_row_id, "command output length is stale");
+        }
+        Ok(false)
+    }
+
+    fn finish(self) -> String {
+        let text: String = self.newest_first.into_iter().rev().collect();
+        sanitize_scrollback_text(&text)
+    }
+}
+
 async fn fetch_command_output_text(
     control: &mut Connection,
-    splint_id: SplintId,
-    incarnation: u64,
+    provenance: &splinterm_protocol::TerminalProvenance,
     span: CommandOutputSpan,
 ) -> Result<String> {
-    let Response::Attached {
+    span.validate()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    anyhow::ensure!(
+        span.row_count <= MAX_CAPTURE_LINES,
+        "command output exceeds the copy limit"
+    );
+    let splint_id = provenance.splint_id;
+    let incarnation = provenance.incarnation;
+    let Attachment {
         subscription_id,
         snapshot,
-        ..
-    } = control
-        .request(Request::Attach {
-            splint_id,
-            incarnation: Some(incarnation),
-            scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
-        })
-        .await?
-    else {
-        bail!("splinterd did not return snapshot for command output");
-    };
-    let _ = control.request(Request::Detach { subscription_id }).await;
-    snapshot
-        .validate()
-        .map_err(|error| anyhow::anyhow!(error.message))?;
-
-    let mut rows: Vec<(u64, String)> = Vec::new();
-    let collect_matching = |source: &[splinterm_protocol::TerminalRow],
-                            out: &mut Vec<(u64, String)>| {
-        for row in source {
-            if let Some(row_id) = row.row_id
-                && row_id >= span.start_row_id
-                && row_id <= span.end_row_id
-            {
-                out.push((row_id, row_plain_text(row)));
-            }
-        }
-    };
-    collect_matching(&snapshot.scrollback_rows, &mut rows);
-    collect_matching(&snapshot.visible_rows, &mut rows);
-
-    let mut earliest_seen = snapshot
-        .scrollback_rows
-        .first()
-        .or_else(|| snapshot.visible_rows.first())
-        .and_then(|row| row.row_id);
-    let mut revision = snapshot.revision;
-    let history_generation = snapshot.history_generation;
-    let mut resync_retries = 0usize;
-    while let Some(before) = earliest_seen {
-        if before <= span.start_row_id || rows.len() >= MAX_CAPTURE_LINES {
+    } = attach(control, splint_id, incarnation).await?;
+    anyhow::ensure!(
+        matches!(
+            control.request(Request::Detach { subscription_id }).await?,
+            Response::Acknowledged
+        ),
+        "command output snapshot did not detach"
+    );
+    anyhow::ensure!(
+        snapshot.history_generation == provenance.history_generation
+            && snapshot.revision == provenance.terminal_revision
+            && snapshot.active_screen == splinterm_protocol::ActiveScreen::Normal,
+        "command output changed before the copy"
+    );
+    let mut capture = CommandOutputCapture::default();
+    if capture.prepend(&snapshot.visible_rows, span)?
+        || capture.prepend(&snapshot.scrollback_rows, span)?
+    {
+        return Ok(capture.finish());
+    }
+    let mut earliest = snapshot.scrollback_rows.first().and_then(|row| row.row_id);
+    while let Some(before_row_id) = earliest {
+        let max_rows = splinterm_protocol::MAX_SCROLLBACK_PAGE_ROWS
+            .min(MAX_CAPTURE_LINES.saturating_sub(capture.seen.len()));
+        if max_rows == 0 {
             break;
         }
-        let max_rows = splinterm_protocol::MAX_SCROLLBACK_PAGE_ROWS
-            .min(MAX_CAPTURE_LINES.saturating_sub(rows.len()).max(1));
-        match control
+        let Response::ScrollbackPage { page, .. } = control
             .request(Request::ScrollbackPage {
                 splint_id,
                 incarnation,
-                terminal_revision: revision,
-                history_generation,
-                before_row_id: before,
+                terminal_revision: snapshot.revision,
+                history_generation: snapshot.history_generation,
+                before_row_id,
                 max_rows,
             })
             .await?
-        {
-            Response::ScrollbackPage { page, .. } => {
-                resync_retries = 0;
-                if page.rows.is_empty() {
-                    break;
-                }
-                earliest_seen = page.rows.first().and_then(|row| row.row_id);
-                let has_older = page.has_older;
-                collect_matching(&page.rows, &mut rows);
-                if !has_older {
-                    break;
-                }
-            }
-            Response::ScrollbackResyncRequired {
-                current_revision,
-                history_generation: current_gen,
-                ..
-            } => {
-                let Some(next_revision) = super::scrollback_editor::next_scrollback_resync_revision(
-                    revision,
-                    history_generation,
-                    current_revision,
-                    current_gen,
-                    &mut resync_retries,
-                ) else {
-                    break;
-                };
-                revision = next_revision;
-            }
-            _ => break,
+        else {
+            bail!("command output history changed during the copy");
+        };
+        validate_scrollback_page_response(
+            &page,
+            splint_id,
+            incarnation,
+            snapshot.revision,
+            snapshot.history_generation,
+            before_row_id,
+        )?;
+        if capture.prepend(&page.rows, span)? {
+            return Ok(capture.finish());
         }
-    }
-    rows.sort_by_key(|(row_id, _)| *row_id);
-    rows.dedup_by_key(|(row_id, _)| *row_id);
-    let joined = rows
-        .into_iter()
-        .take(MAX_CAPTURE_LINES)
-        .map(|(_, line)| line)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut sanitized = sanitize_scrollback_text(&joined);
-    if sanitized.len() > MAX_CAPTURE_BYTES {
-        let mut end = MAX_CAPTURE_BYTES;
-        while end > 0 && !sanitized.is_char_boundary(end) {
-            end -= 1;
+        if !page.has_older {
+            break;
         }
-        sanitized.truncate(end);
+        earliest = page.rows.first().and_then(|row| row.row_id);
     }
-    Ok(sanitized)
+    bail!("command output is no longer retained")
 }
 
 fn forced_control_request(
@@ -2231,7 +2264,8 @@ pub(in crate::app) async fn prepare_live_pane_pooled(
     image_cache: SharedImageContentCache,
     claim_control: bool,
 ) -> Result<PreparedPane> {
-    let (updates, receiver) = mpsc::channel(WINDOW_UPDATE_QUEUE);
+    // Preserve the normal update budget alongside the pool's reserved final notice.
+    let (updates, receiver) = mpsc::channel(WINDOW_UPDATE_QUEUE + 1);
     let Ok(attached) = pool
         .attach_pane(splint_id, expected_incarnation, updates.clone())
         .await
@@ -2243,6 +2277,7 @@ pub(in crate::app) async fn prepare_live_pane_pooled(
             expected_incarnation,
             image_cache,
             claim_control,
+            pool.notifications.clone(),
         ))
         .await;
     };
@@ -2314,7 +2349,7 @@ pub(in crate::app) async fn prepare_live_pane_pooled(
                     let _ = updates.try_send(WindowUpdate::Control(false));
                 }
                 Some(()) = resyncs.recv() => {
-                    pool_clone.request_resync(handle_id, splint_id, incarnation);
+                    pool_clone.request_resync(handle_id, splint_id, incarnation).await;
                 }
             }
         }
@@ -2340,6 +2375,7 @@ pub(in crate::app) async fn prepare_live_pane_at_incarnation(
     expected_incarnation: Option<u64>,
     image_cache: SharedImageContentCache,
     claim_control: bool,
+    notifications: Option<DesktopNotificationHub>,
 ) -> Result<PreparedPane> {
     let mut connection = factory.connect().await?;
     let terminal_grid_limits = terminal_grid_limits(connection.limits());
@@ -2417,7 +2453,7 @@ pub(in crate::app) async fn prepare_live_pane_at_incarnation(
             incarnation,
             image_transport: factory.capabilities().image_transport,
             factory: Some(factory.clone()),
-            notifications: None,
+            notifications,
             image_cache: image_cache.clone(),
             cancellation: cancellation.clone(),
             detach_on_cancel: Arc::clone(&detach_on_cancel),
@@ -3807,6 +3843,52 @@ mod control_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_output_follows_display_order_across_history_pages_and_refuses_stale_spans() {
+        let row = |id, content: &str| {
+            splinterm_protocol::TerminalRow::new(
+                Some(id),
+                true,
+                vec![splinterm_protocol::TerminalCell {
+                    content: content.to_owned(),
+                    spacer_remaining: None,
+                    attributes: splinterm_protocol::CellAttributes::default(),
+                }],
+            )
+        };
+        let span = CommandOutputSpan {
+            start_row_id: 31,
+            end_row_id: 28,
+            row_count: 3,
+            exit_code: Some(0),
+            finished: true,
+            truncated: false,
+        };
+        span.validate().unwrap();
+        let live = [row(27, "y"), row(28, "z"), row(29, "next prompt")];
+        let history = [row(30, "previous command"), row(31, "x")];
+        let mut capture = CommandOutputCapture::default();
+        assert!(!capture.prepend(&live, span).unwrap());
+        assert!(capture.prepend(&history, span).unwrap());
+        assert_eq!(capture.finish(), "x\ny\nz");
+
+        let paged = CommandOutputSpan {
+            start_row_id: 7,
+            row_count: 6,
+            ..span
+        };
+        let mut capture = CommandOutputCapture::default();
+        for rows in [&live[..], &history, &[row(8, "middle")]] {
+            assert!(!capture.prepend(rows, paged).unwrap());
+        }
+        assert!(capture.prepend(&[row(7, "first")], paged).unwrap());
+        assert_eq!(capture.finish(), "first\nmiddle\nprevious command\nx\ny\nz");
+
+        let mut stale = CommandOutputCapture::default();
+        assert!(!stale.prepend(&live, span).unwrap());
+        assert!(stale.prepend(&[row(99, "unrelated")], span).is_err());
+    }
 
     #[test]
     fn unavailable_image_transport_fails_closed_on_metadata() {

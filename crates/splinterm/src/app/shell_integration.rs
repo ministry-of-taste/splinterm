@@ -53,7 +53,12 @@ if [[ $- == *i* ]]; then
     }
 
     if [[ "${PS1:-}" != *'133;B'* ]]; then
-        PS1="${PS1}\[\033]133;B\033\\\]"
+        # Bash builds without Readline print its width markers literally.
+        if [[ -o emacs || -o vi ]]; then
+            PS1+='\[\033]133;B\033\\\]'
+        else
+            PS1+='\033]133;B\033\\'
+        fi
     fi
     trap '__splinterm_preexec' DEBUG
     if [[ "${PROMPT_COMMAND:-}" != *'__splinterm_precmd'* ]]; then
@@ -99,7 +104,7 @@ if [[ -o interactive ]]; then
     }
 
     if [[ "${PROMPT:-}" != *'133;B'* ]]; then
-        PROMPT="${PROMPT}%{\033]133;B\033\\%}"
+        PROMPT+=$'%{\033]133;B\033\\%}'
     fi
     add-zsh-hook preexec __splinterm_preexec
     add-zsh-hook precmd __splinterm_precmd

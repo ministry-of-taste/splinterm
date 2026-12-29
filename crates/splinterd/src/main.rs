@@ -176,6 +176,13 @@ impl AbortOnDrop {
         }
     }
 
+    async fn abort_and_join(mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
     async fn join(mut self) {
         if let Some(task) = self.task.take() {
             let _ = task.await;
@@ -1081,9 +1088,9 @@ struct PlainDojo {
 
 /// One subscription owned by a connection.
 struct ConnectionSubscription {
-    _task: AbortOnDrop,
-    _attachment: Option<AttachmentGuard>,
-    _window_attachment: Option<handoff_windows::WindowAttachment>,
+    task: AbortOnDrop,
+    attachment: Option<AttachmentGuard>,
+    window_attachment: Option<handoff_windows::WindowAttachment>,
 }
 
 struct TopologySubscriber {
@@ -2223,14 +2230,9 @@ async fn connect_adoption_workload_units(required: bool) -> Option<WorkloadUnitM
 /// what remains degrades instead (an unpinnable client snapshot is logged
 /// and not pinned).
 ///
-/// The adopted daemon has no rollback authority: its sealed rollback pair
-/// closed at commit, and the pair it would retain for the next handoff is a
-/// startup capture of an installed image it no longer runs from. Handoff is
-/// therefore unavailable until the daemon restarts (Plan 0061 D8); this
-/// holds for a forward adoption and a rollback adoption alike, since both
-/// serve with `RollbackAuthority::SpentByHandoff`, whose `Execute` refusal
-/// names the restart. Rebuilding that authority after a handoff is deferred
-/// to Milestone 4 (M3.17 coordinator decision).
+/// Chained handoffs require the retained, sealed pair for the generation
+/// now serving. Rebuild its authority against the installed provenance
+/// after commit. Failure leaves this daemon serving without live upgrades.
 #[allow(
     clippy::too_many_lines,
     reason = "one ordered adopt, commit, publish sequence with nothing fallible after commit"
@@ -3384,7 +3386,11 @@ async fn reap_uncaptured(
         {
             recorded += 1;
         }
-        dojos.extend(dojo_of(&topology, handle.splint_id));
+        dojos.extend(
+            handle
+                .workload_dojo_id()
+                .or_else(|| dojo_of(&topology, handle.splint_id)),
+        );
     }
     if let Some(manager) = workload_units
         && !dojos.is_empty()
@@ -4852,7 +4858,10 @@ async fn serve_authenticated(
             .await
             .insert(connection_id, peer.clone());
     }
-    let limits = server_limits_for_role(role);
+    let mut limits = server_limits_for_role(role);
+    if negotiated_version < 52 {
+        limits.maximum_subscriptions = splinterm_protocol::MAX_SUBSCRIPTIONS;
+    }
     let max_subscriptions = limits.maximum_subscriptions;
     let hello = ServerFrame::Hello {
         version: negotiated_version,
@@ -5026,6 +5035,10 @@ async fn serve_authenticated(
                     continue;
                 }
                 last_request_id = request_id;
+                if let Err(error) = request.check_version(negotiated_version) {
+                    send_response(outbound, state, request_id, Err(error)).await?;
+                    continue;
+                }
                 if diagnostic_correlation.is_some()
                     && !trusted_ui_client
                     && !remote_interactive_client
@@ -5070,7 +5083,9 @@ async fn serve_authenticated(
                         .await?;
                         continue;
                     };
-                    drop(task);
+                    // No producer can enqueue another frame behind the ACK.
+                    task.task.abort_and_join().await;
+                    drop((task.attachment, task.window_attachment));
                     state.topology_hub.lock().await.remove(*subscription_id);
                     // At once, not when the aborted task is next dropped.
                     state
@@ -5114,14 +5129,17 @@ async fn serve_authenticated(
                     }
                 )
                 .then(|| HandoffInitiatorLink::register(state, connection_id, request_id, control));
-                let handled = handle_request(
+                let handled = handle_session_request(
                     request,
                     state,
                     peer,
                     connection_id,
                     subscriptions.len(),
-                    trusted_ui_client,
-                    remote_interactive_client,
+                    SessionClient {
+                        trusted_ui_client,
+                        remote_interactive_client,
+                        negotiated_version,
+                    },
                 );
                 let handled = if let Some(operation) = in_flight_exclusive {
                     tokio::pin!(handled);
@@ -5161,10 +5179,14 @@ async fn serve_authenticated(
                 };
                 match handled {
                     Ok(Handled {
-                        response,
+                        mut response,
                         subscription,
                         ..
                     }) => {
+                        if let Err(error) = response.project_for_version(negotiated_version) {
+                            send_response(outbound, state, request_id, Err(error)).await?;
+                            continue;
+                        }
                         if let (Some(correlation), Some(event)) =
                             (diagnostic_correlation, diagnostic_event)
                             && !dojo_kept_in_use(&response)
@@ -5218,6 +5240,7 @@ async fn serve_authenticated(
                                         stream,
                                         handle,
                                         SubscriptionOutputs {
+                                            version: negotiated_version,
                                             outbound: outbound.clone(),
                                             control: control.clone(),
                                             connection_id,
@@ -5237,6 +5260,7 @@ async fn serve_authenticated(
                                 } => (
                                     id,
                                     spawn_topology_subscription(
+                                        negotiated_version,
                                         id,
                                         stream,
                                         outbound.clone(),
@@ -5282,9 +5306,9 @@ async fn serve_authenticated(
                             subscriptions.insert(
                                 id,
                                 ConnectionSubscription {
-                                    _task: AbortOnDrop::new(task),
-                                    _attachment: attachment,
-                                    _window_attachment: window_attachment,
+                                    task: AbortOnDrop::new(task),
+                                    attachment,
+                                    window_attachment,
                                 },
                             );
                         } else {
@@ -7022,6 +7046,9 @@ fn observe_process_exit(state: &Arc<DaemonState>, handle: LiveSplintHandle) {
 
 #[derive(Debug, Default)]
 struct RequestAuthorizationContext {
+    /// The peer reviewed a projection without floating Splints. It cannot
+    /// approve an aggregate operation that would also act on hidden members.
+    tiled_only: bool,
     policy_match: Option<policy::PolicyMatch>,
     /// The incarnation of the single Splint resource the policy matched, if
     /// any; a request that names an incarnation must still name this one.
@@ -7050,6 +7077,35 @@ fn tighter_byte_limit(first: Option<usize>, second: Option<usize>) -> Option<usi
 }
 
 impl RequestAuthorizationContext {
+    fn check_dojo_members(
+        &self,
+        topology: &Topology,
+        dojo_id: DojoId,
+    ) -> Result<(), ProtocolError> {
+        if self.tiled_only && !topology.floating_splints(dojo_id).is_empty() {
+            return Err(ProtocolError::new(
+                ErrorCode::UnsupportedOperation,
+                "aggregate operation includes floating Splints unavailable in this protocol version",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_lair_members(
+        &self,
+        topology: &Topology,
+        lair_id: LairId,
+    ) -> Result<(), ProtocolError> {
+        if self.tiled_only
+            && let Some(lair) = topology.find_lair(lair_id)
+        {
+            for dojo in &lair.dojos {
+                self.check_dojo_members(topology, dojo.id)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a Lair list or topology read may show this Lair.
     fn shows_lair(&self, lair_id: LairId) -> bool {
         self.granted_lairs
@@ -10071,7 +10127,14 @@ async fn resolve_automation_mutation(
     })
 }
 
-async fn handle_request(
+struct SessionClient {
+    trusted_ui_client: bool,
+    remote_interactive_client: bool,
+    negotiated_version: u16,
+}
+
+#[cfg(test)]
+fn handle_request(
     request: Request,
     state: &Arc<DaemonState>,
     peer: &PeerIdentity,
@@ -10079,7 +10142,34 @@ async fn handle_request(
     active_subscriptions: usize,
     trusted_ui_client: bool,
     remote_interactive_client: bool,
+) -> impl Future<Output = Result<Handled, ProtocolError>> {
+    handle_session_request(
+        request,
+        state,
+        peer,
+        connection_id,
+        active_subscriptions,
+        SessionClient {
+            trusted_ui_client,
+            remote_interactive_client,
+            negotiated_version: PROTOCOL_VERSION,
+        },
+    )
+}
+
+async fn handle_session_request(
+    request: Request,
+    state: &Arc<DaemonState>,
+    peer: &PeerIdentity,
+    connection_id: u64,
+    active_subscriptions: usize,
+    client: SessionClient,
 ) -> Result<Handled, ProtocolError> {
+    let SessionClient {
+        trusted_ui_client,
+        remote_interactive_client,
+        negotiated_version,
+    } = client;
     if let Some(result) =
         window_acknowledgement(&request, state, peer, connection_id, trusted_ui_client).await
     {
@@ -10101,7 +10191,7 @@ async fn handle_request(
         .first()
         .copied()
         .and_then(audit_resource);
-    let authorization = match authorize_request(
+    let mut authorization = match authorize_request(
         &request,
         state,
         peer,
@@ -10129,6 +10219,7 @@ async fn handle_request(
             return Err(error);
         }
     };
+    authorization.tiled_only = negotiated_version < 52;
     // The handoff fence's one choke point: after authorization, so a peer the
     // policy would refuse learns nothing about a handoff, and before any
     // handler side effect. The refusal is audited as an authorized request
@@ -10218,14 +10309,13 @@ fn remote_force_refusal_reason(
     }
 }
 
-/// A relaunch can replace a process without changing the topology revision.
-/// Hold the transaction across launch resolution and commit so even an
-/// inherited working directory belongs to the target we validated.
-async fn splint_mutation_transaction<'a>(
-    state: &'a DaemonState,
-    request: &Request,
-) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, ProtocolError> {
-    let (splint_id, expected) = match request {
+fn primary_mutation_target(request: &Request) -> Option<(SplintId, Option<u64>)> {
+    Some(match request {
+        Request::SwapSplints {
+            first_splint_id,
+            expected_first_incarnation,
+            ..
+        } => (*first_splint_id, *expected_first_incarnation),
         Request::SplitSplintAutomation {
             target_splint_id: splint_id,
             expected_incarnation,
@@ -10301,16 +10391,44 @@ async fn splint_mutation_transaction<'a>(
             ..
         }
         | Request::RelaunchSplint { splint_id, .. } => (*splint_id, None),
-        _ => return Ok(None),
+        _ => return None,
+    })
+}
+
+/// A relaunch can replace a process without changing the topology revision.
+/// Hold the transaction across launch resolution and commit so even an
+/// inherited working directory belongs to the target we validated.
+async fn splint_mutation_transaction<'a>(
+    state: &'a DaemonState,
+    request: &Request,
+) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, ProtocolError> {
+    let Some((splint_id, expected)) = primary_mutation_target(request) else {
+        return Ok(None);
     };
     let transaction = state
         .topology_transactions
         .acquire()
         .await
         .map_err(|_| internal())?;
-    if let Some(expected) = expected {
+    let second = match request {
+        Request::SwapSplints {
+            second_splint_id,
+            expected_second_incarnation,
+            ..
+        } => Some((*second_splint_id, *expected_second_incarnation)),
+        Request::JoinSplintIntoDojo {
+            target_splint_id,
+            expected_target_incarnation,
+            ..
+        } => Some((*target_splint_id, *expected_target_incarnation)),
+        _ => None,
+    };
+    for (id, expected) in std::iter::once((splint_id, expected)).chain(second) {
+        let Some(expected) = expected else {
+            continue;
+        };
         let topology = state.topology.read().await;
-        let splint = topology.find_splint(splint_id).ok_or_else(not_found)?;
+        let splint = topology.find_splint(id).ok_or_else(not_found)?;
         if expected == 0 || splint.last_incarnation != Some(expected) {
             return Err(ProtocolError::new(
                 ErrorCode::StaleIncarnation,
@@ -10409,9 +10527,24 @@ async fn handle_authorized_request(
             state.image_transfer_expiry_changed.notify_one();
             Response::ImageContentReady { transfer }
         }
-        Request::PrepareMutation { mutation } => Response::MutationPrepared {
-            preparation: prepare_mutation(&consistent_topology_snapshot(state).await, mutation)?,
-        },
+        Request::PrepareMutation { mutation } => {
+            use splinterm_protocol::MutationPreflight;
+            let snapshot = consistent_topology_snapshot(state).await;
+            match &mutation {
+                MutationPreflight::RestoreDojo { dojo_id }
+                | MutationPreflight::CloseDojo { dojo_id } => {
+                    authorization.check_dojo_members(&snapshot.topology, *dojo_id)?;
+                }
+                MutationPreflight::RestoreLair { lair_id }
+                | MutationPreflight::TerminateLair { lair_id } => {
+                    authorization.check_lair_members(&snapshot.topology, *lair_id)?;
+                }
+                _ => {}
+            }
+            Response::MutationPrepared {
+                preparation: prepare_mutation(&snapshot, mutation)?,
+            }
+        }
         Request::ListLairs => {
             let lair = state.topology.read().await;
             Response::Lairs {
@@ -11149,6 +11282,7 @@ async fn handle_authorized_request(
             require_current_topology_revision(state, expected_topology_revision).await?;
             let splint_ids = {
                 let topology = state.topology.read().await;
+                authorization.check_dojo_members(&topology, dojo_id)?;
                 topology
                     .find_dojo(dojo_id)
                     .map(|dojo| dojo_all_splint_ids(&topology, dojo))
@@ -11172,6 +11306,7 @@ async fn handle_authorized_request(
             require_current_topology_revision(state, expected_topology_revision).await?;
             let splint_ids = {
                 let topology = state.topology.read().await;
+                authorization.check_lair_members(&topology, lair_id)?;
                 topology
                     .lairs()
                     .find(|lair| lair.id == lair_id)
@@ -11509,6 +11644,9 @@ async fn handle_authorized_request(
                 .acquire()
                 .await
                 .map_err(|_| internal())?;
+            if authorization.tiled_only {
+                authorization.check_dojo_members(&*state.topology.read().await, dojo_id)?;
+            }
             let (candidate, (topology_revision, ids)) = durable_topology_candidate(state, |lair| {
                 let ids = lair
                     .find_dojo(dojo_id)
@@ -11524,9 +11662,15 @@ async fn handle_authorized_request(
                 *lair = candidate;
                 begin_runtime_shutdowns(
                     &state.retiring,
-                    ids.into_iter().filter_map(|id| registry.remove(id)),
+                    ids.iter().filter_map(|id| registry.remove(*id)),
                 )
             };
+            {
+                let mut notifications = state.notifications.lock().unwrap();
+                for id in ids {
+                    notifications.remove(id);
+                }
+            }
             publish_topology(state, topology_revision, TopologyChangeKind::DojoClosed).await;
             drop(transaction);
             // Committed: the closed Splints left the registry, so capture
@@ -11630,6 +11774,7 @@ async fn handle_authorized_request(
                         current: topology.revision(),
                     }));
                 }
+                authorization.check_lair_members(&topology, lair_id)?;
                 let lair = topology
                     .lairs()
                     .find(|lair| lair.id == lair_id)
@@ -11858,25 +12003,28 @@ async fn handle_authorized_request(
             splint_id,
             incarnation,
             scrollback_rows,
+            omit_images,
         } => {
             let incarnation = incarnation.ok_or_else(internal)?;
-            let include_images =
-                if include_image_metadata(trusted_ui_client, peer.connection_matches_splinterm()) {
-                    true
-                } else if remote_interactive_client {
-                    let context = remote_consent::TreeContext {
-                        splint_leaders: splint_leaders(state).await,
-                        workload_slices: workload_slices(state),
-                        requester: None,
-                    };
-                    state
-                        .consent_responders
-                        .check_remote_window(connection_id, peer, context)
-                        .await
-                        .is_ok()
-                } else {
-                    false
+            let include_images = if omit_images {
+                false
+            } else if include_image_metadata(trusted_ui_client, peer.connection_matches_splinterm())
+            {
+                true
+            } else if remote_interactive_client {
+                let context = remote_consent::TreeContext {
+                    splint_leaders: splint_leaders(state).await,
+                    workload_slices: workload_slices(state),
+                    requester: None,
                 };
+                state
+                    .consent_responders
+                    .check_remote_window(connection_id, peer, context)
+                    .await
+                    .is_ok()
+            } else {
+                false
+            };
             let required = if scrollback_rows == 0 {
                 vec![AccessScope::Observe]
             } else {
@@ -12824,12 +12972,9 @@ async fn handle_authorized_request(
             expected_topology_revision,
             first_splint_id,
             second_splint_id,
+            ..
         } => {
-            let _transaction = state
-                .topology_transactions
-                .acquire()
-                .await
-                .map_err(|_| internal())?;
+            debug_assert!(transaction.is_some());
             let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
                 topology.swap_splints_at(
                     expected_topology_revision,
@@ -13810,10 +13955,20 @@ fn acknowledge_handoff_prepare(
 /// The client images a Window may run to take part in a handoff: the client
 /// installed at `<prefix>/splinterm` now, and the retained rollback pair's
 /// client, the image every Window started before a package upgrade still
-/// executes. Both are matched by device and inode, never by content.
+/// executes, plus the exact sealed client pinned after adoption. A carried
+/// Window executes this last image until the next handoff. All three are
+/// matched by device and inode, never by content.
 fn window_client_identities(state: &DaemonState) -> Vec<handoff_windows::FileIdentity> {
     let (installed, rollback) = window_client_sources(state);
-    installed.into_iter().chain(rollback).collect()
+    let pinned = state.pinned_client_snapshot.as_ref().map(|snapshot| {
+        let (device, inode) = snapshot.identity();
+        handoff_windows::FileIdentity { device, inode }
+    });
+    installed
+        .into_iter()
+        .chain(rollback)
+        .chain(pinned)
+        .collect()
 }
 
 /// The installed client now and the retained rollback client, either absent
@@ -16006,6 +16161,18 @@ async fn build_fenced_manifests<F: ForwardPreparation>(
     if take_handoff_fault(state, HandoffFault::AfterCapture) {
         return Err(HandoffCancelReason::Failed);
     }
+    // A failed exec can resume a live actor without re-adopting its
+    // systemd scope. The layout alone cannot prove the launch Dojo after
+    // a move. Refuse this attempt while every PTY can still be returned.
+    if state.workload_cgroups_required
+        && captures
+            .captured()
+            .iter()
+            .any(|capture| capture.evidence().workload_dojo_id.is_none())
+    {
+        warn!("handoff blocked by an unverified required workload scope");
+        return Err(HandoffCancelReason::Failed);
+    }
     let windows = manifest_window_inputs(state, windows).await;
     let manifests =
         forward.build_manifests(state, &*state.topology.read().await, captures, &windows)?;
@@ -16824,6 +16991,7 @@ async fn send_clipboard_delivery(
 }
 
 fn spawn_topology_subscription(
+    version: u16,
     id: u64,
     mut subscription: TopologySubscription,
     outbound: mpsc::Sender<QueuedServerFrame>,
@@ -16832,7 +17000,7 @@ fn spawn_topology_subscription(
     tokio::spawn(async move {
         let mut sequence = 1_u64;
         loop {
-            let (event, resync_required) = tokio::select! {
+            let (mut event, resync_required) = tokio::select! {
                 biased;
                 changed = subscription.resync.changed() => {
                     if changed.is_err() {
@@ -16857,6 +17025,9 @@ fn spawn_topology_subscription(
                     (event, false)
                 }
             };
+            if !event.project_for_version(version) {
+                continue;
+            }
             let frame = ServerFrame::Event {
                 subscription_id: id,
                 sequence,
@@ -16916,6 +17087,7 @@ impl Drop for ConnectionResponder {
 }
 
 struct SubscriptionOutputs {
+    version: u16,
     outbound: mpsc::Sender<QueuedServerFrame>,
     control: mpsc::Sender<ControlFrame>,
     /// The connection the subscription writes to, for its logs (Plan 0073).
@@ -17267,7 +17439,7 @@ fn spawn_subscription(
                             .iter()
                             .map(|row| row.cells.len())
                             .sum::<usize>();
-                        let (event, next_visible_rows) = subscription_update_event(
+                        let (mut event, next_visible_rows) = subscription_update_event(
                             &updates,
                             *snapshot,
                             previous_history,
@@ -17301,6 +17473,9 @@ fn spawn_subscription(
                                     ..PerfTraceEvent::default()
                                 },
                             );
+                        }
+                        if !event.project_for_version(outputs.version) {
+                            continue;
                         }
                         let frame = ServerFrame::Event {
                             subscription_id: id,
@@ -18423,8 +18598,7 @@ fn wire_update(
         prompt_state: (prompt_changed || full_snapshot)
             .then(|| wire_prompt_state(snapshot.prompt_state)),
         cwd: (cwd_changed || full_snapshot)
-            .then(|| snapshot.cwd.as_ref().map(wire_working_directory))
-            .flatten(),
+            .then(|| snapshot.cwd.as_ref().map(wire_working_directory)),
         progress: (progress_changed || full_snapshot).then(|| wire_progress(snapshot.progress)),
         hyperlinks,
     })
@@ -18697,6 +18871,27 @@ enum NotificationAuditDecision {
     Skip,
 }
 
+// A trailing subscription update can arrive after its runtime was removed.
+// Keep the registry locked through admission so a close either clears this
+// entry afterwards or wins first and the delayed update cannot recreate it.
+async fn admit_notification(
+    state: &DaemonState,
+    handle: &LiveSplintHandle,
+) -> Option<(bool, NotificationAuditDecision)> {
+    let registry = state.runtimes.lock().await;
+    let current = registry.handle(handle.splint_id)?;
+    if current.incarnation != handle.incarnation {
+        return None;
+    }
+    Some(
+        state
+            .notifications
+            .lock()
+            .unwrap()
+            .admit(handle.splint_id, Instant::now()),
+    )
+}
+
 #[derive(Default)]
 struct NotificationLimiter {
     per_splint: HashMap<SplintId, SplintNotificationBudget>,
@@ -18784,6 +18979,10 @@ async fn emit_terminal_osc_events(
     maximum_returned_bytes: Option<usize>,
     updates: &[TerminalUpdate],
 ) -> bool {
+    // Never consume a legacy peer's sequence number or notification quota.
+    if outputs.version < 52 {
+        return true;
+    }
     let mut emitted_count = 0_usize;
     for event in updates.iter().flat_map(TerminalUpdate::events) {
         if emitted_count >= MAX_OSC_EVENTS_PER_UPDATE {
@@ -18801,11 +19000,10 @@ async fn emit_terminal_osc_events(
                 ) else {
                     continue;
                 };
-                let (allowed, audit_decision) = state
-                    .notifications
-                    .lock()
-                    .unwrap()
-                    .admit(handle.splint_id, Instant::now());
+                let Some((allowed, audit_decision)) = admit_notification(state, handle).await
+                else {
+                    continue;
+                };
                 let byte_count = sanitized.title.len().saturating_add(sanitized.body.len());
                 record_notification_audit(
                     state,
@@ -21570,6 +21768,7 @@ mod tests {
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             },
             state,
             &PeerIdentity::for_test(),
@@ -23720,6 +23919,7 @@ mod tests {
                 splint_id,
                 incarnation: None,
                 scrollback_rows: 0,
+                omit_images: false,
             },
         ];
         let mut kinds = HashSet::new();
@@ -24317,7 +24517,13 @@ mod tests {
         let report = gated_handoff_report(&state).await;
         let subscription = state.topology_hub.lock().await.subscribe(7, 41);
         let (outbound, mut frames) = mpsc::channel(8);
-        let task = AbortOnDrop::new(spawn_topology_subscription(7, subscription, outbound, None));
+        let task = AbortOnDrop::new(spawn_topology_subscription(
+            PROTOCOL_VERSION,
+            7,
+            subscription,
+            outbound,
+            None,
+        ));
         let error = execute_with_forward_prepared(&state, &report).await;
         // A preparation without exec authority: the attempt cancels as
         // failed, and the fresh report names only `NotPackaged`, since live
@@ -25265,6 +25471,7 @@ mod tests {
                 assert!(refused.message.contains("workload cgroups are required"));
                 assert_eq!(state.runtimes.lock().await.handles().len(), live.len());
                 assert_actors_echo(&handles, "after-refused-launch").await;
+                assert_retry_with_missing_scopes_is_safe(state, &handles).await;
             }
             assert_eq!(
                 state
@@ -25510,6 +25717,38 @@ mod tests {
             }
         });
         std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    async fn assert_retry_with_missing_scopes_is_safe(
+        state: &Arc<DaemonState>,
+        handles: &[LiveSplintHandle],
+    ) {
+        assert!(
+            handles
+                .iter()
+                .all(|handle| handle.workload_dojo_id().is_none())
+        );
+        let report = gated_handoff_report(state).await;
+        let mut subscription = state.topology_hub.lock().await.subscribe(1, 41);
+        let result = time::timeout(
+            Duration::from_secs(10),
+            execute_daemon_handoff_with(state, &report, Ok(()), None, |_| async {
+                Ok(ExecTestPreparation)
+            }),
+        )
+        .await
+        .expect("a degraded round must stop before the exec boundary");
+        assert_eq!(result.code, ErrorCode::HandoffUnavailable);
+        assert_eq!(
+            handoff_status_phases(&mut subscription),
+            [
+                HandoffStatusPhase::Preparing,
+                HandoffStatusPhase::Fenced,
+                cancelled(HandoffCancelReason::Failed),
+            ]
+        );
+        assert!(!state.handoff_exit.is_ready());
+        assert_released(state, handles, "after-refused-upgrade").await;
     }
 
     /// With workload cgroups required and no manager after resume (unit tests
@@ -27637,9 +27876,26 @@ mod tests {
         state: &Arc<DaemonState>,
         peer: &PeerIdentity,
     ) -> Result<Vec<LairId>, ProtocolError> {
-        let listed = handle_request(Request::ListLairs, state, peer, 1, 0, false, false).await;
-        let inspected =
-            handle_request(Request::InspectTopology, state, peer, 1, 0, false, false).await;
+        let listed = Box::pin(handle_request(
+            Request::ListLairs,
+            state,
+            peer,
+            1,
+            0,
+            false,
+            false,
+        ))
+        .await;
+        let inspected = Box::pin(handle_request(
+            Request::InspectTopology,
+            state,
+            peer,
+            1,
+            0,
+            false,
+            false,
+        ))
+        .await;
         let (listed, inspected) = match (listed, inspected) {
             (Ok(listed), Ok(inspected)) => (listed.response, inspected.response),
             (Err(listed), Err(inspected)) => {
@@ -27785,6 +28041,7 @@ mod tests {
                 splint_id,
                 incarnation: Some(1),
                 scrollback_rows: 100,
+                omit_images: false,
             },
             Request::AcquireControl {
                 splint_id,
@@ -28251,6 +28508,7 @@ mod tests {
                 splint_id: SplintId::new(),
                 incarnation: Some(1),
                 scrollback_rows: 0,
+                omit_images: false,
             },
             &state,
             &peer,
@@ -29844,10 +30102,6 @@ mod tests {
         device: 41,
         inode: 1002,
     };
-    const OTHER_CLIENT: handoff_windows::FileIdentity = handoff_windows::FileIdentity {
-        device: 41,
-        inode: 1003,
-    };
 
     /// A daemon whose installed client is [`INSTALLED_CLIENT`] and whose
     /// retained rollback client is [`ROLLBACK_CLIENT`].
@@ -30495,7 +30749,12 @@ mod tests {
         let (second_prepare, second_descriptors) = second_window.read_prepare().await;
         assert_eq!(second_prepare.daemon_generation, generation);
         // Only the anchor the frame went to, for its generation, once.
-        assert_acknowledgement_binding(&state, &first_prepare, &second_prepare).await;
+        Box::pin(assert_acknowledgement_binding(
+            &state,
+            &first_prepare,
+            &second_prepare,
+        ))
+        .await;
 
         let (prompt_generation, deadline_ms, windows) = decision_prompt(&mut prompts).await;
         assert_eq!(prompt_generation, generation);
@@ -30673,46 +30932,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_window_still_running_the_rollback_client_may_take_part() {
-        let state = window_test_state();
-        let (old_client, other) = (TestWindowProcess::spawn(), TestWindowProcess::spawn());
-        // The package upgrade replaced the client: this Window still runs the
-        // rollback pair's inode, which `<prefix>/splinterm` no longer names.
-        let mut stale_window = declare_test_window(&state, 11, old_client.pinned(ROLLBACK_CLIENT));
-        let _other_window = declare_test_window(&state, 12, other.pinned(OTHER_CLIENT));
-        let (control, mut prompts) = mpsc::channel(CONTROL_QUEUE);
-        let initiator = HandoffInitiator::new(9, control);
-        let answers = Arc::clone(&initiator.answers);
-        let execute = spawn_window_execute(&state, Some(initiator));
-        let (stale_prepare, descriptors) = stale_window.read_prepare().await;
-        assert_eq!(
-            acknowledge(&state, 11, &stale_prepare).await,
-            Ok(Response::Acknowledged)
-        );
-        // A Window running any other image is sent nothing.
-        let (_, _, windows) = decision_prompt(&mut prompts).await;
-        assert_eq!(
-            windows
-                .iter()
-                .map(|window| (window.index, window.pid, window.reason))
-                .collect::<Vec<_>>(),
-            [(
-                1,
-                other.pid(),
-                splinterm_protocol::HandoffWindowIssue::Unpinned
-            )]
-        );
-        answers
-            .accept(ClientFrame::HandoffDecision {
-                request_id: 9,
-                proceed_without: vec![1],
-            })
-            .unwrap();
-        let exec = take_exec_ready(&state, execute).await;
-        assert_eq!(exec.windows.windows.len(), 1);
-        assert_eq!(exec.windows.windows[0].executable, ROLLBACK_CLIENT);
-        exec.cancel(HandoffCancelReason::Failed).await;
-        assert!(continuation_closed(descriptors.continuation()));
+    async fn a_carried_window_can_prepare_and_acknowledge_again_only_from_the_pinned_snapshot() {
+        // Start on the rollback pair's inode. Each successful prepare hands
+        // the same Window process a new sealed descriptor for the next round.
+        // Stop at the exec boundary and model each forward adoption by pinning
+        // that descriptor in a fresh daemon state.
+        let (client, other) = (TestWindowProcess::spawn(), TestWindowProcess::spawn());
+        let mut executable = ROLLBACK_CLIENT;
+        let mut pinned = None;
+        for generation in 1..=3 {
+            let mut state = window_test_state();
+            let daemon = Arc::get_mut(&mut state).unwrap();
+            daemon.daemon_generation = generation;
+            daemon.pinned_client_snapshot = pinned;
+            let mut window = declare_test_window(&state, 11, client.pinned(executable));
+            // Same bytes as the stand-in forward snapshot, different inode.
+            let (_copy, identity) = sealed_test_client_snapshot();
+            let copy = handoff_windows::FileIdentity {
+                device: identity.device,
+                inode: identity.inode,
+            };
+            assert_ne!(copy, executable);
+            let _other_window = declare_test_window(&state, 12, other.pinned(copy));
+            let (control, mut prompts) = mpsc::channel(CONTROL_QUEUE);
+            let initiator = HandoffInitiator::new(9, control);
+            let answers = Arc::clone(&initiator.answers);
+            let execute = spawn_window_execute(&state, Some(initiator));
+            let (prepare, descriptors) = window.read_prepare().await;
+            assert_eq!(prepare.daemon_generation, generation);
+            assert_eq!(
+                acknowledge(&state, 11, &prepare).await,
+                Ok(Response::Acknowledged)
+            );
+            let (_, _, windows) = decision_prompt(&mut prompts).await;
+            assert_eq!(
+                windows
+                    .iter()
+                    .map(|window| (window.index, window.pid, window.reason))
+                    .collect::<Vec<_>>(),
+                [(
+                    1,
+                    other.pid(),
+                    splinterm_protocol::HandoffWindowIssue::Unpinned
+                )]
+            );
+            answers
+                .accept(ClientFrame::HandoffDecision {
+                    request_id: 9,
+                    proceed_without: vec![1],
+                })
+                .unwrap();
+            let exec = take_exec_ready(&state, execute).await;
+            assert_eq!(exec.windows.windows.len(), 1);
+            assert_eq!(exec.windows.windows[0].executable, executable);
+            pinned = pin_forward_client(
+                false,
+                descriptors.client_snapshot().try_clone_to_owned().unwrap(),
+            );
+            let (device, inode) = pinned.as_ref().unwrap().identity();
+            executable = handoff_windows::FileIdentity { device, inode };
+            exec.cancel(HandoffCancelReason::Failed).await;
+            assert!(continuation_closed(descriptors.continuation()));
+        }
     }
 
     #[test]
@@ -31122,6 +31403,7 @@ mod tests {
         let (outbound, _outbound_rx) = mpsc::channel(1);
         let (control, _control_rx) = mpsc::channel(1);
         let outputs = SubscriptionOutputs {
+            version: splinterm_protocol::PROTOCOL_VERSION,
             outbound,
             control,
             connection_id: 5,
@@ -31223,6 +31505,7 @@ mod tests {
             stream,
             handle.clone(),
             SubscriptionOutputs {
+                version: splinterm_protocol::PROTOCOL_VERSION,
                 outbound,
                 control,
                 connection_id: 41,
@@ -31271,6 +31554,7 @@ mod tests {
             stream,
             handle.clone(),
             SubscriptionOutputs {
+                version: splinterm_protocol::PROTOCOL_VERSION,
                 outbound,
                 control,
                 connection_id: 42,
@@ -31349,6 +31633,7 @@ mod tests {
             stream,
             handle.clone(),
             SubscriptionOutputs {
+                version: splinterm_protocol::PROTOCOL_VERSION,
                 outbound,
                 control,
                 connection_id: 43,
@@ -33868,6 +34153,7 @@ mod tests {
             splint_id,
             incarnation: Some(incarnation),
             scrollback_rows: 0,
+            omit_images: false,
         };
         let subscribe_control = Request::SubscribeControl {
             splint_id,
@@ -36129,10 +36415,30 @@ mod tests {
         assert_eq!(preparation.lair_id, Some(lair_id));
         assert_eq!(preparation.dojo_id, Some(dojo_id));
         assert_eq!(preparation.targets.len(), 2);
+        // Simulate a relaunch of either prepared target with no revision bump.
+        let first = preparation.targets[0].incarnation;
+        let second = preparation.targets[1].incarnation;
+        for (first, second) in [(first + 1, second), (first, second + 1)] {
+            let stale_request = Request::SwapSplints {
+                expected_topology_revision: rev,
+                expected_first_incarnation: Some(first),
+                expected_second_incarnation: Some(second),
+                first_splint_id: s1,
+                second_splint_id: s2,
+            };
+            let error = handle_request(stale_request, &state, &peer, 1, 0, true, false)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, ErrorCode::StaleIncarnation);
+            assert_eq!(state.topology.read().await.revision(), rev);
+        }
         let Response::TopologyCommitted {
             topology_revision: rev,
         } = handle_request(
             Request::SwapSplints {
+                expected_first_incarnation: Some(preparation.targets[0].incarnation),
+                expected_second_incarnation: Some(preparation.targets[1].incarnation),
                 expected_topology_revision: rev,
                 first_splint_id: s1,
                 second_splint_id: s2,
@@ -36308,8 +36614,30 @@ mod tests {
         };
         assert_eq!(preparation.dojo_id, Some(dojo_id));
         assert_eq!(preparation.targets.len(), 2);
+        // Simulate a relaunch of either prepared target with no revision bump.
+        let first = preparation.targets[0].incarnation;
+        let second = preparation.targets[1].incarnation;
+        for (first, second) in [(first + 1, second), (first, second + 1)] {
+            let stale_request = Request::JoinSplintIntoDojo {
+                expected_topology_revision: rev,
+                expected_incarnation: Some(first),
+                expected_target_incarnation: Some(second),
+                source_splint_id: s3,
+                target_splint_id: s1,
+                axis: splinterm_core::Axis::Vertical,
+                side: splinterm_core::SplitSide::Second,
+                ratio: splinterm_core::SplitRatio::new(500).unwrap(),
+            };
+            let error = handle_request(stale_request, &state, &peer, 1, 0, true, false)
+                .await
+                .err()
+                .unwrap();
+            assert_eq!(error.code, ErrorCode::StaleIncarnation);
+            assert_eq!(state.topology.read().await.revision(), rev);
+        }
         let Response::TopologyCommitted { .. } = handle_request(
             Request::JoinSplintIntoDojo {
+                expected_target_incarnation: Some(preparation.targets[1].incarnation),
                 expected_topology_revision: rev,
                 expected_incarnation: Some(preparation.targets[0].incarnation),
                 source_splint_id: s3,
@@ -36336,6 +36664,90 @@ mod tests {
         for runtime in state.runtimes.lock().await.drain() {
             let _ = runtime.shutdown().await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn closing_the_last_tile_cannot_orphan_an_exited_floating_runtime() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let tile = exited_splint(&state, 0).await;
+        let topology = state.topology.read().await.clone();
+        let dojo_id = dojo_of(&topology, tile).unwrap();
+        let Response::SplintStarted {
+            splint_id: floating,
+            ..
+        } = trusted_request(
+            &state,
+            81,
+            Request::AddFloatingSplint {
+                expected_topology_revision: topology.revision(),
+                dojo_id,
+                visible: false,
+                rect: splinterm_core::FloatingRect::default(),
+                title: None,
+                launch: test_launch(&["/bin/sh", "-c", "exit 7"]),
+            },
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("missing floating runtime");
+        };
+        wait_for_splint_state(&state, floating, SplintState::Exited(7)).await;
+        let before = state.topology.read().await.clone();
+        let handle = state.runtimes.lock().await.handle(floating).unwrap();
+        let _held: Vec<_> = (0..MAX_LIVE_SPLINTS - 2)
+            .map(|_| state.retiring.hold())
+            .collect();
+        assert!(state.runtimes.lock().await.at_capacity());
+        assert!(admit_notification(&state, &handle).await.unwrap().0);
+        let error = trusted_request(
+            &state,
+            81,
+            Request::CloseSplint {
+                expected_topology_revision: before.revision(),
+                expected_incarnation: None,
+                splint_id: tile,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+        assert_eq!(*state.topology.read().await, before);
+        assert!(state.runtimes.lock().await.handle(floating).is_some());
+        assert!(
+            state
+                .notifications
+                .lock()
+                .unwrap()
+                .per_splint
+                .contains_key(&floating)
+        );
+
+        trusted_request(
+            &state,
+            81,
+            Request::CloseDojo {
+                expected_topology_revision: before.revision(),
+                dojo_id,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(admit_notification(&state, &handle).await.is_none());
+        assert!(
+            !state
+                .notifications
+                .lock()
+                .unwrap()
+                .per_splint
+                .contains_key(&floating)
+        );
+        let mut registry = state.runtimes.lock().await;
+        assert!(registry.handle(floating).is_none());
+        assert!(registry.handle(tile).is_none());
+        let _tile_slot = registry.reserve().unwrap();
+        let _float_slot = registry.reserve().unwrap();
+        assert!(registry.at_capacity());
     }
 
     #[tokio::test]
@@ -36927,6 +37339,7 @@ mod tests {
                 splint_id: handle.splint_id,
                 incarnation: Some(handle.incarnation.value()),
                 scrollback_rows: 16,
+                omit_images: false,
             },
             &state,
             &peer,
@@ -36940,6 +37353,7 @@ mod tests {
         let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
         let (control_tx, _control_rx) = mpsc::channel(8);
         let outputs = SubscriptionOutputs {
+            version: splinterm_protocol::PROTOCOL_VERSION,
             connection_id: 11,
             outbound: outbound_tx,
             control: control_tx,
@@ -37038,6 +37452,7 @@ mod tests {
                 splint_id: handle.splint_id,
                 incarnation: Some(handle.incarnation.value()),
                 scrollback_rows: 16,
+                omit_images: false,
             },
             &state,
             &peer,

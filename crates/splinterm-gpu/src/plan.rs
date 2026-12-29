@@ -249,15 +249,17 @@ pub enum GlyphFormat {
 }
 
 /// Cache key for a rasterized glyph in the GPU atlas, keyed by face, glyph ID,
-/// quantized scale, and font-configuration generation.
+/// output scale, effective raster size and font-configuration generation.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct GlyphKey {
     /// Face index or identifier from the shaping/font cache.
     pub face_id: u32,
     /// Glyph ID (or synthetic codepoint ID for box-drawing glyphs).
     pub glyph_id: u32,
-    /// Quantized scale / DPI / font-size key.
+    /// Quantized output scale.
     pub scale_key: u32,
+    /// Exact effective raster pixel size, stored via `f32::to_bits`.
+    pub raster_size_bits: u32,
     /// Font configuration or atlas invalidation generation.
     pub generation: u64,
 }
@@ -297,6 +299,12 @@ pub struct ImageCacheKey {
     pub image_id: u64,
     /// Content revision / generation counter.
     pub generation: u64,
+    /// Width in pixels of the unscaled texture.
+    pub width: u32,
+    /// Height in pixels of the unscaled texture.
+    pub height: u32,
+    /// Pixel byte order before upload.
+    pub format: PixelFormat32,
 }
 
 /// Pixel byte order of a premultiplied 32-bit image or overlay buffer.
@@ -311,14 +319,8 @@ pub enum PixelFormat32 {
 /// Borrowed terminal image pixels to upload into the bounded LRU texture cache.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageUpload<'a> {
-    /// `(image_id, generation)` LRU cache key.
+    /// Content, dimensions and format of the source texture.
     pub key: ImageCacheKey,
-    /// Image width in pixels.
-    pub width: u32,
-    /// Image height in pixels.
-    pub height: u32,
-    /// Input pixel byte order.
-    pub format: PixelFormat32,
     /// Tightly packed row-major pixel buffer (`width * height * 4` bytes).
     pub pixels: &'a [u8],
 }

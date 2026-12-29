@@ -62,6 +62,7 @@ impl Wait {
                 splint_id: splint,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             })
             .await?
         else {

@@ -349,10 +349,12 @@ impl App {
     /// manager, so no picker, Explorer row, or split placeholder is left
     /// waiting for an answer that never comes.
     pub(super) fn drop_topology_command_for_handoff(&mut self, command: &WindowTopologyCommand) {
-        let command = match command {
-            WindowTopologyCommand::ExplorerContext { command, .. } => command.as_ref(),
-            command => command,
-        };
+        let mut command = command;
+        while let WindowTopologyCommand::ExplorerContext { command: inner, .. }
+        | WindowTopologyCommand::Endpoint { command: inner, .. } = command
+        {
+            command = inner;
+        }
         match command {
             WindowTopologyCommand::Split {
                 target,

@@ -15,7 +15,7 @@ use std::{
 #[cfg(test)]
 use std::os::fd::AsRawFd;
 
-use splinterm_core::SplintId;
+use splinterm_core::{DojoId, SplintId};
 use splinterm_protocol::{
     MAX_HYPERLINKS_PER_SNAPSHOT, TerminalHyperlink, TerminalHyperlinkRun,
     perf_trace::{PerfTraceEvent, emit_perf_trace, perf_trace_enabled},
@@ -828,7 +828,12 @@ impl SparsePublicationFrame {
         }
         self.updates.push(capture.update);
         self.final_revision = capture.final_revision;
-        self.metadata = capture.metadata;
+        let previous = std::mem::replace(&mut self.metadata, capture.metadata);
+        if let SparseHistoryDelta::Append { rows, .. } | SparseHistoryDelta::Replace(rows) =
+            &mut self.history
+        {
+            retain_history_links(previous.hyperlinks, &mut self.metadata.hyperlinks, rows);
+        }
         self.history_policy = self.history_policy.merge(capture.history_policy);
         self.semantic_bytes = sparse_frame_semantic_bytes(
             &self.updates,
@@ -1036,6 +1041,12 @@ fn sparse_capture_semantic_bytes(
             total = total.checked_add(compact_row_nested_bytes(row)?)?;
         }
     }
+    total = total.checked_add(live_metadata_bytes(metadata)?)?;
+    u64::try_from(total).ok()
+}
+
+fn live_metadata_bytes(metadata: &LiveSnapshot) -> Option<usize> {
+    let mut total = 0_usize;
     total = total.checked_add(metadata.title.capacity())?;
     if let Some(cwd) = &metadata.cwd {
         total = total.checked_add(cwd.path.capacity())?;
@@ -1064,7 +1075,7 @@ fn sparse_capture_semantic_bytes(
         metadata.image_placements.capacity(),
         size_of::<ImagePlacement>(),
     )?;
-    u64::try_from(total).ok()
+    Some(total)
 }
 
 fn checked_owned_bytes(total: &mut usize, count: usize, item_size: usize) -> Option<()> {
@@ -1109,34 +1120,7 @@ fn compact_snapshot_semantic_bytes(snapshot: &CompactLiveSnapshot) -> Option<u64
     {
         total = total.checked_add(compact_row_nested_bytes(row)?)?;
     }
-    total = total.checked_add(snapshot.metadata.title.capacity())?;
-    if let Some(cwd) = &snapshot.metadata.cwd {
-        total = total.checked_add(cwd.path.capacity())?;
-        if let Some(host) = &cwd.host {
-            total = total.checked_add(host.capacity())?;
-        }
-    }
-    checked_owned_bytes(
-        &mut total,
-        snapshot.metadata.hyperlinks.capacity(),
-        size_of::<TerminalHyperlink>(),
-    )?;
-    for link in &snapshot.metadata.hyperlinks {
-        total = total.checked_add(link.uri.capacity())?;
-        if let Some(id) = &link.id {
-            total = total.checked_add(id.capacity())?;
-        }
-    }
-    checked_owned_bytes(
-        &mut total,
-        snapshot.metadata.image_contents.capacity(),
-        size_of::<ImageContentMetadata>(),
-    )?;
-    checked_owned_bytes(
-        &mut total,
-        snapshot.metadata.image_placements.capacity(),
-        size_of::<ImagePlacement>(),
-    )?;
+    total = total.checked_add(live_metadata_bytes(&snapshot.metadata)?)?;
     u64::try_from(total).ok()
 }
 
@@ -1230,34 +1214,7 @@ fn sparse_frame_semantic_bytes(
             total = total.checked_add(compact_row_nested_bytes(row)?)?;
         }
     }
-    total = total.checked_add(metadata.title.capacity())?;
-    if let Some(cwd) = &metadata.cwd {
-        total = total.checked_add(cwd.path.capacity())?;
-        if let Some(host) = &cwd.host {
-            total = total.checked_add(host.capacity())?;
-        }
-    }
-    checked_owned_bytes(
-        &mut total,
-        metadata.hyperlinks.capacity(),
-        size_of::<TerminalHyperlink>(),
-    )?;
-    for link in &metadata.hyperlinks {
-        total = total.checked_add(link.uri.capacity())?;
-        if let Some(id) = &link.id {
-            total = total.checked_add(id.capacity())?;
-        }
-    }
-    checked_owned_bytes(
-        &mut total,
-        metadata.image_contents.capacity(),
-        size_of::<ImageContentMetadata>(),
-    )?;
-    checked_owned_bytes(
-        &mut total,
-        metadata.image_placements.capacity(),
-        size_of::<ImagePlacement>(),
-    )?;
+    total = total.checked_add(live_metadata_bytes(metadata)?)?;
     u64::try_from(total).ok()
 }
 
@@ -1341,6 +1298,54 @@ impl CompactMaterializationState {
     }
 }
 
+// A NoHistory capture still describes every visible link, but knows
+// nothing about rows appended by a previous capture in the same batch.
+// Keep only the older entries those retained rows still reference. The
+// collector emits tables sorted by ID. Prefer the newest screen at the cap,
+// and drop runs whose identity is ambiguous rather than changing targets.
+fn retain_history_links(
+    previous: Vec<TerminalHyperlink>,
+    current: &mut Vec<TerminalHyperlink>,
+    history: &mut [CompactLiveRow],
+) {
+    if previous.is_empty() || history.is_empty() {
+        return;
+    }
+    let mut keep = [false; MAX_HYPERLINKS_PER_SNAPSHOT];
+    let mut total = current.len();
+    for row in history.iter_mut().rev() {
+        row.hyperlinks.retain(|run| {
+            let old = previous.binary_search_by_key(&run.hyperlink_id, |link| link.hyperlink_id);
+            if let Ok(new) =
+                current.binary_search_by_key(&run.hyperlink_id, |link| link.hyperlink_id)
+            {
+                return old.is_err() || old.is_ok_and(|index| previous[index] == current[new]);
+            }
+            let Ok(index) = old else {
+                return false;
+            };
+            if !keep[index] {
+                if total >= MAX_HYPERLINKS_PER_SNAPSHOT {
+                    return false;
+                }
+                keep[index] = true;
+                total += 1;
+            }
+            true
+        });
+    }
+    if total > current.len() {
+        ensure_exact_vec_capacity(current, total);
+        current.extend(
+            previous
+                .into_iter()
+                .zip(keep)
+                .filter_map(|(link, retain)| retain.then_some(link)),
+        );
+        current.sort_unstable_by_key(|link| link.hyperlink_id);
+    }
+}
+
 fn merge_materialized_snapshots(
     current: &mut Box<CompactLiveSnapshot>,
     mut next: Box<CompactLiveSnapshot>,
@@ -1367,6 +1372,11 @@ fn merge_materialized_snapshots(
         .scrollback
         .available_rows
         .saturating_sub(history_rows.len());
+    retain_history_links(
+        std::mem::take(&mut current.metadata.hyperlinks),
+        &mut next.metadata.hyperlinks,
+        &mut history_rows,
+    );
     next.scrollback_rows = history_rows;
     next.history_policy = history_policy;
     *current = next;
@@ -1515,7 +1525,7 @@ impl PendingCompactUpdates {
         })?;
         let mut updates = Vec::with_capacity(total_updates);
         let mut history_rows = Vec::new();
-        let mut final_metadata = None;
+        let mut final_metadata: Option<Box<LiveSnapshot>> = None;
         let mut materialized_incarnation = state.incarnation;
         let mut materialized_revision = state.revision;
         let mut materialized_rows = state.visible_rows.clone();
@@ -1552,7 +1562,15 @@ impl PendingCompactUpdates {
                 SparseHistoryDelta::Replace(rows) => history_rows = rows,
             }
             updates.extend(frame.updates);
-            final_metadata = Some(frame.metadata);
+            let mut metadata = frame.metadata;
+            if let Some(previous) = final_metadata {
+                retain_history_links(
+                    previous.hyperlinks,
+                    &mut metadata.hyperlinks,
+                    &mut history_rows,
+                );
+            }
+            final_metadata = Some(metadata);
         }
         if materialized_revision != self.end_revision {
             return None;
@@ -2905,6 +2923,7 @@ impl Drop for CheckpointReservation {
 /// [`PreparedPtyHandoff`] is held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ActorHandoffEvidence {
+    pub workload_dojo_id: Option<DojoId>,
     pub splint_id: SplintId,
     pub incarnation: ProcessIncarnation,
     pub pty_identity: LinuxPtyIdentity,
@@ -3718,6 +3737,7 @@ impl UseLatch {
 
 #[derive(Clone, Debug)]
 pub struct LiveSplintHandle {
+    workload_dojo_id: Option<DojoId>,
     pub splint_id: SplintId,
     pub incarnation: ProcessIncarnation,
     child_pid: u32,
@@ -3737,6 +3757,12 @@ pub struct LiveSplintHandle {
     reason = "all handle operations share the closed actor and operation-specific LiveError cases"
 )]
 impl LiveSplintHandle {
+    /// The systemd slice of this incarnation, independent of its current tab.
+    #[must_use]
+    pub const fn workload_dojo_id(&self) -> Option<DojoId> {
+        self.workload_dojo_id
+    }
+
     #[must_use]
     pub const fn child_pid(&self) -> u32 {
         self.child_pid
@@ -4112,6 +4138,11 @@ impl LiveSplintHandle {
 }
 
 pub trait ProcessPlacement: Send + 'static {
+    /// The original systemd slice follows the process across layout moves.
+    fn workload_dojo_id(&self) -> Option<DojoId> {
+        None
+    }
+
     /// Releases the external placement after the Splint's process ended.
     fn release(self);
 
@@ -4666,6 +4697,7 @@ impl<P: ProcessPlacement> ActorStart<P> {
         let use_latch = Arc::new(use_latch);
         let clipboard = ClipboardOutlet::default();
         let handle = LiveSplintHandle {
+            workload_dojo_id: placement.workload_dojo_id(),
             splint_id,
             incarnation,
             child_pid: session.child_id(),
@@ -4715,6 +4747,7 @@ impl<P: ProcessPlacement> ActorStart<P> {
         } = self;
         tokio::spawn(async move {
             let result = Box::pin(run_actor(
+                placement.workload_dojo_id(),
                 splint_id,
                 incarnation,
                 session,
@@ -5020,6 +5053,7 @@ fn restore_actor_io(session: &LinuxPtySession) -> Result<AsyncFd<std::fs::File>,
     reason = "the actor exclusively owns its runtime state"
 )]
 async fn run_actor(
+    workload_dojo_id: Option<DojoId>,
     splint_id: SplintId,
     incarnation: ProcessIncarnation,
     session: LinuxPtySession,
@@ -5035,6 +5069,7 @@ async fn run_actor(
 ) -> Result<ActorEnd, LiveError> {
     let mut session = Some(session);
     let result = run_actor_body(
+        workload_dojo_id,
         splint_id,
         incarnation,
         &mut session,
@@ -5088,6 +5123,7 @@ enum ActorEnd {
     reason = "the actor loop keeps ownership and serialized readiness transitions together"
 )]
 async fn run_actor_body(
+    workload_dojo_id: Option<DojoId>,
     splint_id: SplintId,
     incarnation: ProcessIncarnation,
     session: &mut Option<LinuxPtySession>,
@@ -5251,6 +5287,7 @@ async fn run_actor_body(
                 continue;
             }
             let evidence = ActorHandoffEvidence {
+                workload_dojo_id,
                 splint_id,
                 incarnation,
                 pty_identity,
@@ -6696,6 +6733,59 @@ fn compact_snapshot_requested_rows(max_rows: usize, history_policy: CompactHisto
     }
 }
 
+// Both the ephemeral snapshot and its sparse capture own their metadata.
+// Count distinct destinations once, and account for the backing allocation of
+// every run vector. No URI or row contents are cloned before admission.
+fn compact_payload_bound(snapshot: &splinterm_terminal::TerminalSnapshot<'_>) -> Option<usize> {
+    let mut total = snapshot.title().len();
+    if let Some(cwd) = snapshot.cwd() {
+        total = total.checked_add(cwd.path.len())?;
+        if let Some(host) = &cwd.host {
+            total = total.checked_add(host.len())?;
+        }
+    }
+    let mut links = std::collections::BTreeSet::new();
+    for row in snapshot.visible_rows().chain(snapshot.scrollback_rows()) {
+        let cells = row.cells();
+        checked_owned_bytes(&mut total, cells.len(), size_of::<CompactLiveCell>())?;
+        let mut previous = None;
+        let mut runs = 0_usize;
+        for cell in cells {
+            if let CellSnapshotContent::Composed(characters) = cell.content() {
+                total = characters
+                    .iter()
+                    .try_fold(total, |bytes, ch| bytes.checked_add(ch.len_utf8()))?;
+            }
+            let id = cell.hyperlink_id();
+            if id != previous
+                && let Some(id) = id
+            {
+                runs = runs.checked_add(1)?;
+                if links.len() < MAX_HYPERLINKS_PER_SNAPSHOT
+                    && let Some(link) = cell.hyperlink()
+                    && links.insert(id.value())
+                {
+                    total = total.checked_add(link.uri.len())?;
+                    if let Some(name) = &link.id {
+                        total = total.checked_add(name.len())?;
+                    }
+                }
+            }
+            previous = id;
+        }
+        if runs > 0 {
+            // A Vec grown by push starts with four entries and doubles.
+            checked_owned_bytes(
+                &mut total,
+                runs.checked_next_power_of_two()?.max(4),
+                size_of::<TerminalHyperlinkRun>(),
+            )?;
+        }
+    }
+    checked_owned_bytes(&mut total, links.len(), size_of::<TerminalHyperlink>())?;
+    Some(total)
+}
+
 fn compact_snapshot_capture_build_bound(
     terminal: &Terminal,
     max_rows: usize,
@@ -6711,21 +6801,7 @@ fn compact_snapshot_capture_build_bound(
     } else {
         snapshot.scrollback().returned_rows
     };
-    let mut nested_rows = 0_usize;
-    for row in snapshot.visible_rows().chain(snapshot.scrollback_rows()) {
-        let cells = row.cells();
-        checked_owned_bytes(&mut nested_rows, cells.len(), size_of::<CompactLiveCell>())?;
-        for cell in cells {
-            if let CellSnapshotContent::Composed(characters) = cell.content() {
-                nested_rows = characters
-                    .iter()
-                    .try_fold(nested_rows, |total, character| {
-                        total.checked_add(character.len_utf8())
-                    })?;
-            }
-        }
-    }
-    let title_bytes = snapshot.title().len();
+    let payload = compact_payload_bound(&snapshot)?;
     let image_contents = snapshot.image_contents().len();
     let image_placements = snapshot.image_placements().len();
 
@@ -6736,9 +6812,7 @@ fn compact_snapshot_capture_build_bound(
         visible_rows.checked_add(history_rows)?,
         size_of::<CompactLiveRow>(),
     )?;
-    snapshot_bytes = snapshot_bytes
-        .checked_add(nested_rows)?
-        .checked_add(title_bytes)?;
+    snapshot_bytes = snapshot_bytes.checked_add(payload)?;
     checked_owned_bytes(
         &mut snapshot_bytes,
         image_contents,
@@ -6770,9 +6844,7 @@ fn compact_snapshot_capture_build_bound(
         history_rows,
         size_of::<CompactLiveRow>(),
     )?;
-    capture_bytes = capture_bytes
-        .checked_add(nested_rows)?
-        .checked_add(title_bytes)?;
+    capture_bytes = capture_bytes.checked_add(payload)?;
     checked_owned_bytes(
         &mut capture_bytes,
         image_contents,
@@ -6991,7 +7063,9 @@ impl HyperlinkCollector {
     }
 
     fn into_vec(self) -> Vec<TerminalHyperlink> {
-        self.entries.into_values().collect()
+        let mut links = Vec::with_capacity(self.entries.len());
+        links.extend(self.entries.into_values());
+        links
     }
 }
 
@@ -7793,6 +7867,100 @@ mod tests {
         assert_eq!(metrics.snapshot().subscriber_queue_events_current, 0);
         assert_eq!(metrics.snapshot().queued_snapshot_events_current, 0);
         assert_eq!(metrics.snapshot().queued_snapshot_events_high_water, 0);
+    }
+
+    #[tokio::test]
+    async fn compact_osc_metadata_survives_full_damage_scroll_and_resize() {
+        for (link, cwd) in [(true, false), (false, true), (true, true)] {
+            let incarnation = ProcessIncarnation::allocate();
+            let id = SplintId::new();
+            let mut terminal = Terminal::new(8, 2, TerminalConfig::default());
+            let metrics = Arc::new(RuntimeMetrics::default());
+            let (subscriber, mut subscription, resnapshot) =
+                test_subscriber_with_rows(&terminal, 8, true, Arc::clone(&metrics), 16);
+            let mut subscribers = vec![subscriber];
+            let mut publication = SynchronizedPublication::new(terminal.revision());
+            if cwd {
+                terminal.advance(b"\x1b]7;file://localhost/tmp/work\x07");
+            }
+            if link {
+                terminal.advance(b"\x1b]8;id=source;https://example.org/path\x07");
+            }
+            terminal.advance(b"x\r\ny\r\nz");
+            for resize in [false, true] {
+                if resize {
+                    terminal.resize(10, 3);
+                }
+                assert_eq!(
+                    publish_updates(
+                        id,
+                        &terminal,
+                        &mut publication,
+                        incarnation,
+                        None,
+                        &mut subscribers,
+                        &metrics
+                    )
+                    .1,
+                    0
+                );
+                assert!(!*resnapshot.borrow());
+                let (SubscriptionReceive::Event(LiveEvent::Update { snapshot, .. }), None) =
+                    subscription.recv_coalesced().await
+                else {
+                    panic!("lost a healthy compact stream");
+                };
+                assert_eq!(snapshot.revision, terminal.revision());
+                assert_eq!(snapshot.cwd.is_some(), cwd);
+                assert_eq!(snapshot.hyperlinks.len(), usize::from(link));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn coalesced_history_keeps_a_link_when_the_next_capture_has_no_history() {
+        let incarnation = ProcessIncarnation::allocate();
+        let id = SplintId::new();
+        let mut terminal = Terminal::new(8, 2, TerminalConfig::default());
+        let metrics = Arc::new(RuntimeMetrics::default());
+        let (subscriber, mut subscription, resnapshot) =
+            test_subscriber_with_rows(&terminal, 8, true, Arc::clone(&metrics), 16);
+        let mut subscribers = vec![subscriber];
+        let mut publication = SynchronizedPublication::new(terminal.revision());
+        for bytes in [
+            b"\x1b]8;;https://example.org/x\x07x\x1b]8;;\x07\r\ny\r\nz".as_slice(),
+            b"!",
+        ] {
+            terminal.advance(bytes);
+            assert_eq!(
+                publish_updates(
+                    id,
+                    &terminal,
+                    &mut publication,
+                    incarnation,
+                    None,
+                    &mut subscribers,
+                    &metrics
+                )
+                .1,
+                0
+            );
+        }
+        let (SubscriptionReceive::Event(LiveEvent::Update { snapshot, .. }), None) =
+            subscription.recv_coalesced().await
+        else {
+            panic!("lost linked history")
+        };
+        let authoritative = owned_snapshot(id, incarnation, &terminal, 16, None);
+        assert!(!*resnapshot.borrow());
+        assert_eq!(snapshot.scrollback_rows, authoritative.scrollback_rows);
+        assert_eq!(snapshot.hyperlinks, authoritative.hyperlinks);
+        assert_eq!(snapshot.hyperlinks.len(), 1);
+        assert_eq!(snapshot.hyperlinks[0].uri, "https://example.org/x");
+        assert_eq!(
+            snapshot.scrollback_rows[0].hyperlinks[0].hyperlink_id,
+            snapshot.hyperlinks[0].hyperlink_id
+        );
     }
 
     #[test]
@@ -9409,7 +9577,7 @@ mod tests {
         let splint_id = SplintId::new();
         let incarnation = ProcessIncarnation::allocate();
         let mut terminal = Terminal::new(8, 2, TerminalConfig::default());
-        terminal.advance(b"one\r\ntwo");
+        terminal.advance(b"\x1b]8;;https://example.org/x\x07one\x1b]8;;\x07\r\ntwo");
 
         terminal.advance(b"\r\nthree");
         let first = compact_snapshot_with_history(
@@ -9442,6 +9610,8 @@ mod tests {
 
         assert_eq!(merged.history_policy, CompactHistoryPolicy::AppendTail(2));
         assert_eq!(merged.scrollback_rows, full.scrollback_rows);
+        assert_eq!(merged.metadata.hyperlinks, full.metadata.hyperlinks);
+        assert_eq!(merged.metadata.hyperlinks.len(), 1);
         assert_eq!(
             merged.metadata.scrollback.returned_rows,
             merged.scrollback_rows.len()

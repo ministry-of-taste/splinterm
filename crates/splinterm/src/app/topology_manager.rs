@@ -90,6 +90,7 @@ pub(super) async fn prepare_pane_for_slot(
             expected_incarnation,
             image_cache,
             claim_initial_control,
+            None,
         ))
         .await
     }
@@ -181,13 +182,9 @@ fn topology_edit_label(command: &WindowTopologyCommand) -> &'static str {
 }
 
 fn command_has_pending_split(command: Option<&WindowTopologyCommand>) -> bool {
-    matches!(
-        command,
-        Some(WindowTopologyCommand::Split {
-            pending: Some(_),
-            ..
-        })
-    )
+    command
+        .and_then(WindowTopologyCommand::pending_split)
+        .is_some()
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -263,10 +260,11 @@ fn refreshed_close_state(
 
 fn captured_dojo_kill_targets(
     root: &LayoutNode,
+    floating: &[FloatingSplint],
     captured: &[(SplintId, u64)],
 ) -> Result<Vec<(SplintId, u64)>> {
     anyhow::ensure!(
-        !captured.is_empty() && captured.len() == root.splint_count(),
+        !captured.is_empty() && captured.len() == root.splint_count() + floating.len(),
         "captured Dojo pane set changed before termination"
     );
     let mut unique = HashSet::with_capacity(captured.len());
@@ -278,6 +276,12 @@ fn captured_dojo_kill_targets(
         );
         let splint = root
             .find_splint(splint_id)
+            .or_else(|| {
+                floating
+                    .iter()
+                    .map(|entry| &entry.splint)
+                    .find(|pane| pane.id == splint_id)
+            })
             .context("captured Dojo pane disappeared before termination")?;
         anyhow::ensure!(
             splint.last_incarnation == Some(incarnation),
@@ -290,16 +294,30 @@ fn captured_dojo_kill_targets(
     Ok(live)
 }
 
+async fn inspect_dojo_kill_targets(
+    connection: &mut Connection,
+    dojo_id: DojoId,
+    captured: &[(SplintId, u64)],
+) -> Result<Option<(TopologyRevision, Vec<(SplintId, u64)>)>> {
+    let snapshot = termination_snapshot(connection).await?;
+    let Some(dojo) = snapshot.topology.find_dojo(dojo_id) else {
+        return Ok(None);
+    };
+    let live =
+        captured_dojo_kill_targets(&dojo.root, snapshot.floating_splints(dojo_id), captured)?;
+    Ok(Some((snapshot.revision, live)))
+}
+
 async fn terminate_dojo(
     connection: &mut Connection,
     dojo_id: DojoId,
     captured: &[(SplintId, u64)],
 ) -> Result<()> {
     for &(splint_id, incarnation) in captured {
-        let (_, Some(root)) = inspect_optional_dojo_state(connection, dojo_id).await? else {
+        let Some((_, live)) = inspect_dojo_kill_targets(connection, dojo_id, captured).await?
+        else {
             return Ok(());
         };
-        let live = captured_dojo_kill_targets(&root, captured)?;
         if !live.contains(&(splint_id, incarnation)) {
             continue;
         }
@@ -319,12 +337,13 @@ async fn terminate_dojo(
         }
     }
 
-    let (mut revision, root) = inspect_optional_dojo_state(connection, dojo_id).await?;
-    let Some(root) = root else {
+    let Some((mut revision, live)) =
+        inspect_dojo_kill_targets(connection, dojo_id, captured).await?
+    else {
         return Ok(());
     };
     anyhow::ensure!(
-        captured_dojo_kill_targets(&root, captured)?.is_empty(),
+        live.is_empty(),
         "captured Dojo retained a live pane after termination"
     );
     for attempt in 0..=MAX_CLOSE_TOPOLOGY_RETRIES {
@@ -344,15 +363,12 @@ async fn terminate_dojo(
                     matches!(failure.code, ErrorCode::NotFound | ErrorCode::StaleTopology)
                 }) =>
             {
-                let (refreshed_revision, refreshed_root) =
-                    inspect_optional_dojo_state(connection, dojo_id).await?;
-                let Some(refreshed_root) = refreshed_root else {
+                let Some((refreshed_revision, live)) =
+                    inspect_dojo_kill_targets(connection, dojo_id, captured).await?
+                else {
                     return Ok(());
                 };
-                anyhow::ensure!(
-                    captured_dojo_kill_targets(&refreshed_root, captured)?.is_empty(),
-                    "captured Dojo changed during closure"
-                );
+                anyhow::ensure!(live.is_empty(), "captured Dojo changed during closure");
                 if attempt == MAX_CLOSE_TOPOLOGY_RETRIES {
                     return Err(error).context("bounded Dojo close retries exhausted");
                 }
@@ -637,6 +653,8 @@ async fn apply_topology_command(
         } => {
             anyhow::ensure!(target_dojo == dojo_id, "swap targeted another Dojo");
             Request::SwapSplints {
+                expected_first_incarnation: None,
+                expected_second_incarnation: None,
                 expected_topology_revision,
                 first_splint_id: first,
                 second_splint_id: second,
@@ -696,6 +714,7 @@ async fn apply_topology_command(
         } => {
             anyhow::ensure!(source_dojo_id == dojo_id, "join targeted another Dojo");
             Request::JoinSplintIntoDojo {
+                expected_target_incarnation: None,
                 expected_incarnation: None,
                 expected_topology_revision,
                 source_splint_id,
@@ -827,6 +846,12 @@ fn topology_command_outcome(
     }
 }
 
+fn replaced_process(old: &splinterm_core::Splint, next: &splinterm_core::Splint) -> bool {
+    next.last_incarnation.is_some()
+        && next.last_incarnation != old.last_incarnation
+        && !matches!(next.state, SplintState::Exited(_))
+}
+
 fn topology_identity_diff(
     previous: &LayoutNode,
     current: &LayoutNode,
@@ -851,9 +876,7 @@ fn topology_identity_diff(
                 .find_splint(*id)
                 .expect("collected previous Splint");
             let next = current.find_splint(*id).expect("collected current Splint");
-            next.last_incarnation.is_some()
-                && next.last_incarnation != old.last_incarnation
-                && !matches!(next.state, SplintState::Exited(_))
+            replaced_process(old, next)
         })
         .collect::<Vec<_>>();
     (
@@ -988,6 +1011,32 @@ async fn reconcile_window_topology(
     Ok(true)
 }
 
+fn floating_identity_diff<'a>(
+    previous: &[FloatingSplint],
+    next: &'a [FloatingSplint],
+) -> (Vec<&'a FloatingSplint>, Vec<SplintId>) {
+    let mut old = previous
+        .iter()
+        .map(|entry| (entry.splint.id, &entry.splint))
+        .collect::<HashMap<_, _>>();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    for entry in next {
+        let splint = &entry.splint;
+        if let Some(before) = old.remove(&splint.id) {
+            if !replaced_process(before, splint) {
+                continue;
+            }
+            removed.push(splint.id);
+        }
+        if !matches!(splint.state, SplintState::Exited(_)) {
+            added.push(entry);
+        }
+    }
+    removed.extend(old.into_keys());
+    (added, removed)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_window_floating(
     factory: &ConnectionFactory,
@@ -1005,16 +1054,7 @@ async fn reconcile_window_floating(
     if *floating == next {
         return Ok(true);
     }
-    let previous_ids: HashSet<SplintId> = floating.iter().map(|entry| entry.splint.id).collect();
-    let next_ids: HashSet<SplintId> = next.iter().map(|entry| entry.splint.id).collect();
-    let removed: Vec<SplintId> = previous_ids.difference(&next_ids).copied().collect();
-    let added_entries: Vec<&FloatingSplint> = next
-        .iter()
-        .filter(|entry| {
-            !previous_ids.contains(&entry.splint.id)
-                && !matches!(entry.splint.state, SplintState::Exited(_))
-        })
-        .collect();
+    let (added_entries, removed) = floating_identity_diff(floating, &next);
     let mut prepared = Vec::new();
     for entry in added_entries {
         match prepare_pane_for_slot(
@@ -1137,7 +1177,9 @@ fn navigation_projection<T>(
                 active_dojo,
                 focused_splint,
                 current_lair: current_lair_id,
-                has_tab_capacity: window_has_tab_capacity(attached_dojos.len()),
+                has_tab_capacity: window_has_tab_capacity(
+                    tabs.map_or(0, WindowTabSet::window_tab_count),
+                ),
             },
             authority: NavigationAuthority {
                 attach: NavigationPermission::Allowed,
@@ -1588,6 +1630,7 @@ async fn create_daily_dojo(
         identity: window_dojo_identity(topology_revision, &lair, &dojo),
         dojo,
         remember: transient_owner.is_none(),
+        activate: true,
         transient_owner,
         requested_focus: None,
     })
@@ -1854,7 +1897,7 @@ fn build_lair_prompt_target(
     }
     let targets = match kind {
         LairPromptKind::Restore => collect_lair_targets(lair, LairTargetState::Exited)?,
-        LairPromptKind::Terminate => collect_lair_targets(lair, LairTargetState::Live)?,
+        LairPromptKind::Terminate => bail!("termination requires the complete topology"),
         LairPromptKind::Rename | LairPromptKind::Preview => Vec::new(),
     };
     if kind == LairPromptKind::Restore {
@@ -1888,6 +1931,15 @@ async fn lair_prompt_target(
     kind: LairPromptKind,
     expected_retention: Option<splinterm_core::LairRetention>,
 ) -> Result<LairPromptTarget> {
+    if kind == LairPromptKind::Terminate {
+        let snapshot = termination_snapshot(connection).await?;
+        let target = lair_termination_capture(&snapshot, lair_id)?;
+        anyhow::ensure!(
+            expected_retention.is_none_or(|expected| expected == target.retention),
+            "captured Lair retention changed"
+        );
+        return Ok(target);
+    }
     let Response::Lairs {
         lairs,
         topology_revision,
@@ -2210,6 +2262,7 @@ struct ManagedWindowOpen {
     dojo: splinterm_core::Dojo,
     transient_owner: Option<Connection>,
     remember: bool,
+    activate: bool,
     requested_focus: Option<(SplintId, Option<u64>)>,
 }
 
@@ -2220,6 +2273,7 @@ impl ManagedWindowOpen {
             dojo,
             transient_owner: None,
             remember: true,
+            activate: true,
             requested_focus: None,
         }
     }
@@ -2265,8 +2319,12 @@ async fn finish_managed_window_open(
             dojo,
             transient_owner,
             remember,
+            activate,
             requested_focus,
         } = target?;
+        if state.tabs.get(dojo.id).is_some() && !activate {
+            return Ok(OpenTabOutcome::ActivatedExisting);
+        }
         if state.tabs.activate(dojo.id) {
             anyhow::ensure!(
                 transient_owner.is_none(),
@@ -2278,7 +2336,7 @@ async fn finish_managed_window_open(
             return Ok(OpenTabOutcome::ActivatedExisting);
         }
         anyhow::ensure!(
-            state.tabs.len() < splinterm::tab::MAX_WINDOW_TABS,
+            state.tabs.window_tab_count() < splinterm::tab::MAX_WINDOW_TABS,
             "a Window may contain at most {} Dojo tabs",
             splinterm::tab::MAX_WINDOW_TABS
         );
@@ -2304,7 +2362,7 @@ async fn finish_managed_window_open(
                     .map_or(prepared.dojo.default_focus, |(splint_id, _)| splint_id),
                 acknowledged,
                 explorer_target,
-                activate: true,
+                activate,
             })
             .await
             .is_err()
@@ -2326,7 +2384,7 @@ async fn finish_managed_window_open(
                 bail!("Wayland dropped Dojo tab acknowledgement");
             }
         }
-        state.tabs.open_or_activate(DojoTab::for_endpoint(
+        let opened = DojoTab::for_endpoint(
             factory.endpoint_id(),
             lair_id,
             dojo_id,
@@ -2338,7 +2396,12 @@ async fn finish_managed_window_open(
                 pane_tasks: prepared.pane_tasks,
                 floating_pane_tasks: prepared.floating_pane_tasks,
             },
-        ))?;
+        );
+        if activate {
+            state.tabs.open_or_activate(opened)?;
+        } else {
+            state.tabs.open_background(opened)?;
+        }
         if let Some(owner) = transient_owner {
             anyhow::ensure!(
                 state.transient_owners.insert(lair_id, owner).is_none(),
@@ -2409,18 +2472,18 @@ async fn remove_frontend_tab(
 }
 
 fn close_other_tab_targets(
-    retain_dojo_id: DojoId,
+    retain: &WindowTabKey,
     retain_present: bool,
-    dojo_ids: Vec<DojoId>,
-) -> Option<Vec<DojoId>> {
-    if !retain_present || dojo_ids.len() > splinterm::tab::MAX_WINDOW_TABS {
+    targets: Vec<WindowTabKey>,
+) -> Option<Vec<WindowTabKey>> {
+    if !retain_present || targets.len() > splinterm::tab::MAX_WINDOW_TABS {
         return None;
     }
     let mut unique = HashSet::new();
     Some(
-        dojo_ids
+        targets
             .into_iter()
-            .filter(|dojo_id| *dojo_id != retain_dojo_id && unique.insert(*dojo_id))
+            .filter(|key| key != retain && unique.insert(key.clone()))
             .collect(),
     )
 }
@@ -2480,36 +2543,100 @@ async fn show_dojo_restore_prompt(
         .map_err(|_| anyhow::anyhow!("Wayland tab update channel closed"))
 }
 
-// TerminateLair requires the entire retained pane set, not only currently live leaves.
-fn validate_explorer_lair_termination_capture(
-    lair: &splinterm_core::Lair,
-    targets: &[MutationTarget],
-) -> Result<()> {
-    anyhow::ensure!(
-        targets.len()
-            == lair
-                .dojos
-                .iter()
-                .map(|dojo| dojo.root.splint_count())
-                .sum::<usize>(),
-        "captured Lair pane set changed"
-    );
-    anyhow::ensure!(
-        targets.iter().all(|target| target.lair_id == lair.id
-            && lair.dojos.iter().any(|dojo| dojo.id == target.dojo_id)),
-        "captured Lair containment changed"
-    );
-    let mut has_live = false;
-    for dojo in &lair.dojos {
-        let captured = targets
-            .iter()
-            .filter(|target| target.dojo_id == dojo.id)
-            .map(|target| (target.splint_id, target.incarnation))
-            .collect::<Vec<_>>();
-        has_live |= !captured_dojo_kill_targets(&dojo.root, &captured)?.is_empty();
+// The catalog omits floating panes. A termination prompt and its confirmation
+// must each use one revision of the full topology, including retained exits.
+async fn termination_snapshot(
+    connection: &mut Connection,
+) -> Result<splinterm_protocol::TopologySnapshot> {
+    let Response::Topology { snapshot } = connection.request(Request::InspectTopology).await?
+    else {
+        bail!("splinterd did not return topology");
+    };
+    snapshot
+        .validate()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok(snapshot)
+}
+
+fn lair_termination_capture(
+    snapshot: &splinterm_protocol::TopologySnapshot,
+    lair_id: LairId,
+) -> Result<LairPromptTarget> {
+    termination_capture(snapshot, lair_id, None)
+}
+
+fn termination_capture(
+    snapshot: &splinterm_protocol::TopologySnapshot,
+    lair_id: LairId,
+    dojo_id: Option<DojoId>,
+) -> Result<LairPromptTarget> {
+    let lair = snapshot
+        .topology
+        .find_lair(lair_id)
+        .filter(|lair| lair.lifetime.is_persistent())
+        .context("captured persistent Lair is absent")?;
+    let mut targets = collect_scoped_lair_targets(lair, LairTargetState::All, dojo_id)?;
+    for dojo in lair
+        .dojos
+        .iter()
+        .filter(|dojo| dojo_id.is_none_or(|id| dojo.id == id))
+    {
+        for floating in snapshot.floating_splints(dojo.id) {
+            targets.push(MutationTarget {
+                lair_id,
+                dojo_id: dojo.id,
+                splint_id: floating.splint.id,
+                incarnation: floating
+                    .splint
+                    .last_incarnation
+                    .context("captured floating pane has no process incarnation")?,
+            });
+        }
     }
-    anyhow::ensure!(has_live, "Lair has no live panes to terminate");
-    Ok(())
+    anyhow::ensure!(
+        targets.iter().any(
+            |target| snapshot
+                .topology
+                .find_splint(target.splint_id)
+                .is_some_and(|pane| matches!(
+                    pane.state,
+                    SplintState::Running | SplintState::Starting
+                ))
+        ),
+        "Lair has no live panes to terminate"
+    );
+    let lairs = snapshot.topology.lairs().cloned().collect::<Vec<_>>();
+    Ok(LairPromptTarget {
+        topology_revision: snapshot.revision,
+        lair_id,
+        dojo_id,
+        name: if let Some(id) = dojo_id {
+            dojo_prompt_label(lair, id).context("captured Dojo is absent")?
+        } else {
+            lair_prompt_label(&lairs, lair)
+        },
+        retention: lair.retention,
+        preview: saved_layout_preview(&lairs, lair, None, preview_home().as_deref()),
+        targets,
+    })
+}
+
+fn validate_explorer_snapshot(
+    target: ExplorerContextTarget,
+    command: &WindowTopologyCommand,
+    snapshot: &splinterm_protocol::TopologySnapshot,
+) -> Result<()> {
+    if let WindowTopologyCommand::TerminateLair { lair_id, targets } = command {
+        anyhow::ensure!(
+            target.topology_revision == snapshot.revision
+                && target.node == NavigationNodeId::Lair(*lair_id)
+                && lair_termination_capture(snapshot, *lair_id)?.targets == *targets,
+            "captured Lair pane set changed"
+        );
+        return Ok(());
+    }
+    let lairs = snapshot.topology.lairs().cloned().collect::<Vec<_>>();
+    validate_explorer_context(target, command, snapshot.revision, &lairs)
 }
 
 #[allow(
@@ -2566,9 +2693,6 @@ fn validate_explorer_context(
             | WindowTopologyCommand::SetLairRetention { lair_id, .. }
             | WindowTopologyCommand::PickerNewDojo { lair_id, .. },
         ) => id == *lair_id,
-        (NavigationNodeId::Lair(id), WindowTopologyCommand::TerminateLair { lair_id, targets }) => {
-            id == *lair_id && validate_explorer_lair_termination_capture(lair, targets).is_ok()
-        }
         (
             NavigationNodeId::Dojo { dojo_id, .. },
             WindowTopologyCommand::RequestDojoPrompt { dojo_id: id, .. }
@@ -2651,6 +2775,19 @@ async fn explorer_prompt(
     guard: ExplorerContextTarget,
     kind: LairPromptKind,
 ) -> Result<LairPromptTarget> {
+    if kind == LairPromptKind::Terminate {
+        let (lair_id, dojo_id) = match guard.node {
+            NavigationNodeId::Lair(id) => (id, None),
+            NavigationNodeId::Dojo { lair_id, dojo_id } => (lair_id, Some(dojo_id)),
+            NavigationNodeId::Splint { .. } => bail!("Splint cannot open a management prompt"),
+        };
+        let snapshot = termination_snapshot(connection).await?;
+        anyhow::ensure!(
+            snapshot.revision == guard.topology_revision,
+            "Explorer prompt target is stale"
+        );
+        return termination_capture(&snapshot, lair_id, dojo_id);
+    }
     let Response::Lairs {
         lairs,
         topology_revision,
@@ -2749,23 +2886,15 @@ pub(super) fn explorer_prompt_from_catalog(
             );
         }
     }
-    if kind == LairPromptKind::Restore || (kind == LairPromptKind::Terminate && dojo_id.is_none()) {
-        target.targets = collect_scoped_lair_targets(
-            lair,
-            if kind == LairPromptKind::Restore {
-                LairTargetState::Exited
-            } else {
-                LairTargetState::All
-            },
-            dojo_id,
-        )?;
+    if kind == LairPromptKind::Restore {
+        target.targets = collect_scoped_lair_targets(lair, LairTargetState::Exited, dojo_id)?;
         anyhow::ensure!(
             !target.targets.is_empty(),
             "captured target has no applicable panes"
         );
     }
     if kind == LairPromptKind::Terminate && dojo_id.is_none() {
-        validate_explorer_lair_termination_capture(lair, &target.targets)?;
+        bail!("termination requires the complete topology");
     }
     target.preview = saved_layout_preview(
         lairs,
@@ -2817,6 +2946,10 @@ async fn handle_session_manager_command_with_pool(
     let (guard, command) = match command {
         WindowTopologyCommand::ExplorerContext { target, command } => {
             let result = async {
+                if matches!(*command, WindowTopologyCommand::TerminateLair { .. }) {
+                    let snapshot = termination_snapshot(connection).await?;
+                    return validate_explorer_snapshot(target, &command, &snapshot);
+                }
                 let Response::Lairs {
                     lairs,
                     topology_revision,
@@ -2828,6 +2961,15 @@ async fn handle_session_manager_command_with_pool(
             }
             .await;
             if let Err(error) = result {
+                if let Some((dojo_id, target, pending)) = command.pending_split() {
+                    let _ = updates
+                        .send(WindowTopologyUpdate::SplitCancelled {
+                            dojo_id,
+                            target,
+                            pending,
+                        })
+                        .await;
+                }
                 let _ = updates
                     .send(WindowTopologyUpdate::TabFailed {
                         explorer_target: match command.as_ref() {
@@ -3131,7 +3273,7 @@ async fn handle_session_manager_command_with_pool(
                 } => (source_splint_id, Some(topology_revision)),
                 _ => unreachable!("new Lair command classification changed"),
             };
-            if !window_has_tab_capacity(state.tabs.len()) {
+            if !window_has_tab_capacity(state.tabs.window_tab_count()) {
                 let _ = updates
                     .send(WindowTopologyUpdate::TabFailed {
                         explorer_target: None,
@@ -3178,7 +3320,8 @@ async fn handle_session_manager_command_with_pool(
                 return TopologyManagerCommandOutcome::Continue;
             }
             if dojos.is_empty()
-                || state.tabs.len().saturating_add(dojos.len()) > splinterm::tab::MAX_WINDOW_TABS
+                || state.tabs.window_tab_count().saturating_add(dojos.len())
+                    > splinterm::tab::MAX_WINDOW_TABS
             {
                 let _ = updates
                     .send(WindowTopologyUpdate::TabFailed {
@@ -3275,7 +3418,7 @@ async fn handle_session_manager_command_with_pool(
                 } => (lair_id, source_splint_id, Some(topology_revision)),
                 _ => unreachable!("new Dojo command classification changed"),
             };
-            if !window_has_tab_capacity(state.tabs.len()) {
+            if !window_has_tab_capacity(state.tabs.window_tab_count()) {
                 let _ = updates
                     .send(WindowTopologyUpdate::TabFailed {
                         explorer_target: None,
@@ -3325,6 +3468,7 @@ async fn handle_session_manager_command_with_pool(
                     dojo,
                     transient_owner: None,
                     remember: !transient_owned || promoted,
+                    activate: true,
                     requested_focus: None,
                 }
             });
@@ -3447,7 +3591,7 @@ async fn handle_session_manager_command_with_pool(
                     .context("no stopped panes to restore")?;
                 anyhow::ensure!(
                     state.tabs.get(first.dojo_id).is_some()
-                        || window_has_tab_capacity(state.tabs.len()),
+                        || window_has_tab_capacity(state.tabs.window_tab_count()),
                     "close a tab before restoring another Dojo"
                 );
                 restore_and_select(connection, &preview).await
@@ -3575,10 +3719,6 @@ async fn handle_session_manager_command_with_pool(
                     }
                 }
             }
-            if state.tabs.is_empty() {
-                let _ = updates.send(WindowTopologyUpdate::Closed).await;
-                return TopologyManagerCommandOutcome::Stop;
-            }
             TopologyManagerCommandOutcome::Continue
         }
         WindowTopologyCommand::RenameDojo { dojo_id, name } => {
@@ -3652,10 +3792,6 @@ async fn handle_session_manager_command_with_pool(
                         if !acknowledged {
                             return TopologyManagerCommandOutcome::Stop;
                         }
-                        if state.tabs.is_empty() {
-                            let _ = updates.send(WindowTopologyUpdate::Closed).await;
-                            return TopologyManagerCommandOutcome::Stop;
-                        }
                     }
                 }
                 Err(error) => {
@@ -3690,36 +3826,6 @@ async fn handle_session_manager_command_with_pool(
                 release_managed_tab(connection, config, state, removed).await;
                 if !acknowledged {
                     return TopologyManagerCommandOutcome::Stop;
-                }
-                if state.tabs.is_empty() {
-                    let _ = updates.send(WindowTopologyUpdate::Closed).await;
-                    return TopologyManagerCommandOutcome::Stop;
-                }
-            }
-            TopologyManagerCommandOutcome::Continue
-        }
-        WindowTopologyCommand::CloseTabs {
-            retain_dojo_id,
-            dojo_ids,
-        } => {
-            let Some(dojo_ids) = close_other_tab_targets(
-                retain_dojo_id,
-                state.tabs.get(retain_dojo_id).is_some(),
-                dojo_ids,
-            ) else {
-                return TopologyManagerCommandOutcome::Continue;
-            };
-            for dojo_id in dojo_ids {
-                if let Some(removed) = state.tabs.close(dojo_id) {
-                    let acknowledged = remove_frontend_tab(updates, dojo_id).await;
-                    release_managed_tab(connection, config, state, removed).await;
-                    if !acknowledged {
-                        return TopologyManagerCommandOutcome::Stop;
-                    }
-                    if state.tabs.is_empty() {
-                        let _ = updates.send(WindowTopologyUpdate::Closed).await;
-                        return TopologyManagerCommandOutcome::Stop;
-                    }
                 }
             }
             TopologyManagerCommandOutcome::Continue
@@ -3779,7 +3885,9 @@ async fn handle_session_manager_command_with_pool(
                 TopologyManagerCommandOutcome::Continue
             }
         }
-        WindowTopologyCommand::RequestDojoPrompt { .. }
+        // These commands are handled by the registry or Explorer before routing.
+        WindowTopologyCommand::CloseTabs { .. }
+        | WindowTopologyCommand::RequestDojoPrompt { .. }
         | WindowTopologyCommand::ExplorerContext { .. } => TopologyManagerCommandOutcome::Continue,
         command => TopologyManagerCommandOutcome::Edit(match guard {
             Some(guard) => guard.command(command),
@@ -3862,7 +3970,7 @@ async fn reconcile_managed_topology(
         let (added, _) = topology_identity_diff(&managed.root, &root);
         let (focused, placeholder, consumed) =
             pending_focus_for_observation(managed.pending_focus, snapshot.revision, &added);
-        match reconcile_window_topology(
+        let tiled_applied = match reconcile_window_topology(
             factory,
             observation_pool,
             config,
@@ -3878,7 +3986,7 @@ async fn reconcile_managed_topology(
         )
         .await
         {
-            Ok(true) => {}
+            Ok(true) => true,
             Ok(false) => return Ok(false),
             Err(error) => {
                 let _ = updates
@@ -3888,8 +3996,9 @@ async fn reconcile_managed_topology(
                         message: format!("{error:#}"),
                     })
                     .await;
+                false
             }
-        }
+        };
         let floating_focused = managed
             .pending_focus
             .filter(|pending| {
@@ -3899,7 +4008,7 @@ async fn reconcile_managed_topology(
                         .any(|entry| entry.splint.id == pending.splint_id)
             })
             .map(|pending| pending.splint_id);
-        match reconcile_window_floating(
+        let floating_applied = match reconcile_window_floating(
             factory,
             observation_pool,
             config,
@@ -3914,7 +4023,7 @@ async fn reconcile_managed_topology(
         )
         .await
         {
-            Ok(true) => {}
+            Ok(true) => true,
             Ok(false) => return Ok(false),
             Err(error) => {
                 let _ = updates
@@ -3924,16 +4033,20 @@ async fn reconcile_managed_topology(
                         message: format!("{error:#}"),
                     })
                     .await;
+                false
             }
-        }
-        if consumed || floating_focused.is_some() {
+        };
+        let focus_applied = if floating_focused.is_some() {
+            floating_applied
+        } else {
+            tiled_applied
+        };
+        if consumed && focus_applied {
             managed.pending_focus = None;
         }
     }
-    if state.tabs.is_empty() {
-        let _ = updates.send(WindowTopologyUpdate::Closed).await;
-        return Ok(false);
-    }
+    // The registry, which also sees other endpoints and pending tabs,
+    // owns the decision to close the Window.
     Ok(true)
 }
 
@@ -4113,7 +4226,7 @@ const ABANDONED_FOR_RECONNECT: &str = "not run: splinterd was upgrading; try aga
 /// activation waiting for an answer is released.
 fn abandoned_command_updates(
     command: WindowTopologyCommand,
-    state: &TopologyManagerState,
+    state: Option<&TopologyManagerState>,
 ) -> Vec<WindowTopologyUpdate> {
     let command = match command {
         WindowTopologyCommand::ExplorerContext { command, .. } => *command,
@@ -4124,22 +4237,25 @@ fn abandoned_command_updates(
         return updates;
     }
     let mut updates = Vec::with_capacity(2);
-    if let WindowTopologyCommand::Split {
-        dojo_id,
-        target,
-        pending: Some(pending),
-        ..
-    } = &command
-        && let Some(tab) = state.tabs.get(*dojo_id)
-    {
-        updates.push(WindowTopologyUpdate::Apply {
-            topology_revision: tab.value.identity.topology_revision,
-            dojo_id: *dojo_id,
-            layout: tab.value.root.clone(),
-            added: Vec::new(),
-            removed: vec![*pending],
-            focused: Some(*target),
-        });
+    if let Some((dojo_id, target, pending)) = command.pending_split() {
+        updates.push(
+            if let Some(tab) = state.and_then(|state| state.tabs.get(dojo_id)) {
+                WindowTopologyUpdate::Apply {
+                    topology_revision: tab.value.identity.topology_revision,
+                    dojo_id,
+                    layout: tab.value.root.clone(),
+                    added: Vec::new(),
+                    removed: vec![pending],
+                    focused: Some(target),
+                }
+            } else {
+                WindowTopologyUpdate::SplitCancelled {
+                    dojo_id,
+                    target,
+                    pending,
+                }
+            },
+        );
     }
     let explorer_target = match &command {
         WindowTopologyCommand::OpenDojo {
@@ -4170,12 +4286,33 @@ fn abandon_queued_commands(
         .into_iter()
         .chain(std::iter::from_fn(|| commands.try_recv().ok()))
     {
+        // This state belongs to the local handoff. Queued actions still
+        // have their endpoint envelopes, including actions for other tabs
+        // whose Dojo IDs can coincide with local IDs.
+        let (endpoint, command) = command.unwrap_endpoint();
+        if let Some(remote) = endpoint.filter(splinterm::endpoint::EndpointId::is_remote) {
+            let updates = match command {
+                WindowTopologyCommand::ActivateTab { dojo_id } => {
+                    vec![WindowTopologyUpdate::ActivateTab {
+                        dojo_id,
+                        explorer_target: None,
+                    }]
+                }
+                other => abandoned_command_updates(other, None),
+            };
+            pending.extend(
+                updates
+                    .into_iter()
+                    .map(|update| update.with_endpoint(remote.clone())),
+            );
+            continue;
+        }
         match command {
             WindowTopologyCommand::CloseWindow => close_window = true,
             WindowTopologyCommand::ActivateTab { dojo_id } => {
                 pending.extend(tab_switch_update(state, dojo_id));
             }
-            command => pending.extend(abandoned_command_updates(command, state)),
+            command => pending.extend(abandoned_command_updates(command, Some(state))),
         }
     }
     (pending, close_window)
@@ -4313,6 +4450,7 @@ async fn restore_window_tabs(
                     transient_owner: None,
                     // The Window shows these again; the recent list is unchanged.
                     remember: false,
+                    activate: false,
                     requested_focus,
                 });
                 let primary = registry.primary_slot_mut();
@@ -4348,8 +4486,11 @@ async fn restore_window_tabs(
                     })
                     .await;
                 registry.record_pending_remote_tab(
-                    profile,
+                    profile.clone(),
                     PendingRemoteTab {
+                        active: restore.active.endpoint
+                            == splinterm::endpoint::EndpointId::Remote(profile.clone())
+                            && restore.active.dojo_id == dojo_id,
                         lair_id,
                         dojo_id,
                         focus,
@@ -4358,22 +4499,36 @@ async fn restore_window_tabs(
             }
         }
     }
-    if restore.active.endpoint == registry.primary
-        && registry
+    if restore.active.endpoint == registry.primary {
+        registry
             .primary_slot_mut()
             .state
             .tabs
-            .activate(restore.active.dojo_id)
-    {
+            .activate_key(&restore.active);
+    }
+    registry.auto_reconnect_pending_remotes(config, settings, image_cache, updates);
+}
+
+async fn reject_unavailable_command(
+    updates: &mpsc::Sender<WindowTopologyUpdate>,
+    endpoint: &splinterm::endpoint::EndpointId,
+    command: &WindowTopologyCommand,
+) {
+    if let Some((dojo_id, target, pending)) = command.pending_split() {
         let _ = updates
-            .send(WindowTopologyUpdate::ActivateTab {
-                dojo_id: restore.active.dojo_id,
-                explorer_target: None,
+            .send(WindowTopologyUpdate::SplitCancelled {
+                dojo_id,
+                target,
+                pending,
             })
             .await;
     }
-    registry
-        .auto_reconnect_pending_remotes(config, settings, image_cache, updates)
+    let _ = updates
+        .send(WindowTopologyUpdate::TabFailed {
+            explorer_target: None,
+            dojo_id: edit_command_dojo_id(command),
+            message: format!("endpoint {endpoint} is currently disconnected"),
+        })
         .await;
 }
 
@@ -4417,6 +4572,8 @@ pub(in crate::app) async fn run_topology_manager(
     pane_tasks: HashMap<SplintId, PaneTask>,
     initial_transient_owner: Option<Connection>,
     restore: Option<TopologyRestore>,
+    notifications: DesktopNotificationHub,
+    remote_consent: Option<tokio::task::JoinHandle<()>>,
 ) -> Result<()> {
     let connection = factory.connect().await?;
     let mut poll = tokio::time::interval(std::time::Duration::from_millis(250));
@@ -4446,16 +4603,14 @@ pub(in crate::app) async fn run_topology_manager(
         transient_owners,
         agent_status_republish: false,
     };
-    let notifications = Some(DesktopNotificationHub::spawn(std::sync::Arc::new(
-        std::sync::atomic::AtomicBool::new(false),
-    )));
+    let notifications = Some(notifications);
     let primary_slot = EndpointSlot::new_connected(
         factory,
         connection,
         initial_state,
         image_cache.clone(),
         notifications.clone(),
-        None,
+        remote_consent,
     );
     let mut registry = EndpointRegistry::new(primary_slot, notifications);
     if let Some(restore) = restore {
@@ -4472,6 +4627,14 @@ pub(in crate::app) async fn run_topology_manager(
     let mut window_closing = false;
     let mut lost = false;
     loop {
+        registry
+            .service_remote_recovery(&config, &settings, &image_cache, &updates)
+            .await?;
+        registry.retire_empty_slots();
+        if !registry.has_any_tabs() {
+            let _ = updates.send(WindowTopologyUpdate::Closed).await;
+            break;
+        }
         let command =
             match next_topology_manager_wake(&mut commands, &mut poll, &mut poll_priority).await {
                 TopologyManagerWake::Command(WindowTopologyCommand::CloseWindow) => {
@@ -4509,17 +4672,14 @@ pub(in crate::app) async fn run_topology_manager(
                 profile,
                 interactive,
             }) => {
-                if let Err(error) = registry
-                    .reconnect_remote_profile(
-                        &profile,
-                        interactive,
-                        &config,
-                        &settings,
-                        &image_cache,
-                        &updates,
-                    )
-                    .await
-                {
+                if let Err(error) = registry.start_remote_recovery(
+                    &profile,
+                    interactive,
+                    &config,
+                    &settings,
+                    &image_cache,
+                    &updates,
+                ) {
                     let _ = updates
                         .send(WindowTopologyUpdate::TabFailed {
                             explorer_target: None,
@@ -4532,11 +4692,19 @@ pub(in crate::app) async fn run_topology_manager(
             }
             Some(WindowTopologyCommand::OpenScrollbackInEditor {
                 endpoint,
-                dojo_id: _,
+                dojo_id,
                 splint_id,
+                incarnation,
             }) => {
                 if let Err(error) = registry
-                    .open_scrollback_in_editor(&endpoint, splint_id, &config)
+                    .open_scrollback_in_editor(
+                        WindowTabKey::new(endpoint, dojo_id),
+                        splint_id,
+                        incarnation,
+                        &config,
+                        &image_cache,
+                        &updates,
+                    )
                     .await
                 {
                     let _ = updates
@@ -4547,127 +4715,49 @@ pub(in crate::app) async fn run_topology_manager(
                 }
                 continue;
             }
-            Some(WindowTopologyCommand::RequestLairExplorer { focused_splint })
-                if registry.slots.len() > 1 =>
-            {
-                let update = match registry.collect_explorer_view(focused_splint).await {
-                    Ok(view) => WindowTopologyUpdate::ShowLairExplorer { view },
-                    Err(error) => WindowTopologyUpdate::LairExplorerFailed(format!("{error:#}")),
-                };
-                if updates.send(update).await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            Some(WindowTopologyCommand::Endpoint { endpoint, command })
-                if endpoint != registry.primary =>
-            {
-                let inner = *command;
-                let primary_id = registry.primary.clone();
-                let slot_updates = endpoint_update_sender(&updates, &primary_id, &endpoint);
-                let Some(slot) = registry.slot_mut(&endpoint) else {
-                    let _ = updates
-                        .send(WindowTopologyUpdate::TabFailed {
-                            explorer_target: None,
-                            dojo_id: None,
-                            message: format!("endpoint {endpoint} is not connected"),
-                        })
-                        .await;
-                    continue;
-                };
-                let Some(connection) = slot.connection.as_mut() else {
-                    let _ = updates
-                        .send(WindowTopologyUpdate::TabFailed {
-                            explorer_target: None,
-                            dojo_id: None,
-                            message: format!("endpoint {endpoint} is currently disconnected"),
-                        })
-                        .await;
-                    continue;
-                };
-                if let WindowTopologyCommand::Access(access_cmd) = inner {
-                    let _ = slot
-                        .access
-                        .handle(access_cmd, connection, &slot_updates)
-                        .await;
-                    continue;
-                }
-                match handle_session_manager_command_with_pool(
-                    &slot.factory,
-                    Some(&slot.observation_pool),
-                    inner,
-                    connection,
-                    &config,
-                    &image_cache,
-                    &slot_updates,
-                    &mut slot.state,
-                )
-                .await
-                {
-                    TopologyManagerCommandOutcome::Continue => {}
-                    TopologyManagerCommandOutcome::Stop => {
-                        if !slot.has_tabs() {
-                            registry.slots.remove(&endpoint);
-                        }
-                    }
-                    TopologyManagerCommandOutcome::Edit(edit_command) => {
-                        if let Ok(snapshot) = inspect_managed_topology(connection).await
-                            && let Some(dojo_id) = edit_command_dojo_id(&edit_command)
-                            && let Some(managed) =
-                                topology_edit_target(&mut slot.state.tabs, dojo_id)
-                        {
-                            let operation = topology_edit_label(&edit_command);
-                            match apply_topology_command(
-                                &slot.factory,
-                                connection,
-                                &config,
-                                dojo_id,
-                                &managed.root,
-                                &managed.floating,
-                                snapshot.revision,
-                                edit_command,
-                            )
-                            .await
-                            {
-                                Ok(TopologyCommandOutcome::Updated { pending_focus }) => {
-                                    managed.pending_focus = pending_focus;
-                                }
-                                Ok(TopologyCommandOutcome::WindowClosed) => {
-                                    if let Some(removed) = slot.state.tabs.close(dojo_id) {
-                                        let _ = remove_frontend_tab(&slot_updates, dojo_id).await;
-                                        retire_pane_tasks(removed.value.pane_tasks);
-                                        retire_pane_tasks(removed.value.floating_pane_tasks);
-                                    }
-                                    if !slot.has_tabs() {
-                                        registry.slots.remove(&endpoint);
-                                    }
-                                }
-                                Err(error) => {
-                                    let _ = slot_updates
-                                        .send(WindowTopologyUpdate::TabFailed {
-                                            explorer_target: None,
-                                            dojo_id: Some(dojo_id),
-                                            message: format!("{operation} failed: {error:#}"),
-                                        })
-                                        .await;
-                                }
-                            }
-                        }
-                    }
-                }
-                if !registry.has_any_tabs() {
-                    let _ = updates.send(WindowTopologyUpdate::Closed).await;
-                    break;
-                }
-                continue;
-            }
-            Some(WindowTopologyCommand::Endpoint { command, .. }) => Some(*command),
             other => other,
         };
+        let (endpoint, command) = match command.map(WindowTopologyCommand::unwrap_endpoint) {
+            Some((target, command)) => (
+                target.unwrap_or_else(|| registry.primary.clone()),
+                Some(command),
+            ),
+            None => (registry.primary.clone(), None),
+        };
 
+        if let Some(WindowTopologyCommand::RequestLairExplorer { focused_splint }) = command {
+            let update = match registry
+                .collect_explorer_view(&endpoint, focused_splint)
+                .await
+            {
+                Ok(view) => WindowTopologyUpdate::ShowLairExplorer { view },
+                Err(error) => WindowTopologyUpdate::LairExplorerFailed(format!("{error:#}")),
+            };
+            if updates.send(update).await.is_err() {
+                break;
+            }
+            continue;
+        }
+        if let Some(WindowTopologyCommand::CloseTabs {
+            retain_dojo_id,
+            targets,
+        }) = command
+        {
+            if !registry
+                .close_other_tabs(
+                    &WindowTabKey::new(endpoint, retain_dojo_id),
+                    targets,
+                    &config,
+                    &updates,
+                )
+                .await
+            {
+                break;
+            }
+            continue;
+        }
         // Poll any secondary slots on idle poll ticks.
         if command.is_none()
-            && registry.slots.len() > 1
             && !registry
                 .poll_secondary_slots(&config, &image_cache, &updates)
                 .await
@@ -4675,7 +4765,35 @@ pub(in crate::app) async fn run_topology_manager(
             break;
         }
 
-        let primary = registry.primary_slot_mut();
+        // Use one mutation, validation and rollback path for every endpoint.
+        let updates = endpoint_update_sender(&updates, &registry.primary, &endpoint);
+        if let Some(WindowTopologyCommand::ActivateTab { dojo_id }) = &command {
+            if let Some(update) = registry.activate_tab(&endpoint, *dojo_id)
+                && updates.send(update).await.is_err()
+            {
+                break;
+            }
+            continue;
+        }
+        if let Some(WindowTopologyCommand::CloseTab { dojo_id }) = &command
+            && registry.remove_offline_tab(&endpoint, *dojo_id)
+        {
+            if !remove_frontend_tab(&updates, *dojo_id).await {
+                break;
+            }
+            continue;
+        }
+        let Some(slot) = registry.slot_mut(&endpoint) else {
+            if let Some(command) = command {
+                reject_unavailable_command(&updates, &endpoint, &command).await;
+            }
+            continue;
+        };
+        // An empty launch slot must never close the other endpoints if its
+        // idle daemon disappears. Explicit operations can still reopen it.
+        if command.is_none() && !slot.has_tabs() {
+            continue;
+        }
         // The Window takes part in a handoff and waits for its outcome
         // (M3.14): nothing reaches the daemon, whose connections are about to
         // be replaced. Commands are settled as during a reconnection: tab
@@ -4683,9 +4801,9 @@ pub(in crate::app) async fn run_topology_manager(
         // or rollback relaunches the Window; a cancelled attempt ends the
         // wait and the loop resumes, reconnecting first if a connection was
         // lost meanwhile.
-        if primary.factory.handoff_status().continuing() {
+        if endpoint.is_local() && slot.factory.handoff_status().continuing() {
             let (pending, close_window) =
-                abandon_queued_commands(command, &mut commands, &mut primary.state);
+                abandon_queued_commands(command, &mut commands, &mut slot.state);
             send_topology_updates(pending, &updates).await;
             if close_window {
                 window_closing = true;
@@ -4695,21 +4813,19 @@ pub(in crate::app) async fn run_topology_manager(
         }
         // A pane lost its daemon connection during a handoff: the whole
         // Window reconnects and resnapshots before anything else runs.
-        let pending_reconnect = primary
+        let pending_reconnect = slot
             .factory
             .handoff_status()
             .reconnect_pending()
-            .filter(|epoch| primary.answered_reconnect != Some(*epoch));
-        if pending_reconnect.is_some() {
-            let daemon = primary
-                .daemon
-                .expect("primary slot daemon identity initialized");
+            .filter(|epoch| slot.answered_reconnect != Some(*epoch));
+        if endpoint.is_local() && pending_reconnect.is_some() {
+            let daemon = slot.daemon.expect("slot daemon identity initialized");
             let outcome = reconnect_and_abandon(
-                &primary.factory,
-                Some(&primary.observation_pool),
+                &slot.factory,
+                Some(&slot.observation_pool),
                 &config,
                 &image_cache,
-                &mut primary.state,
+                &mut slot.state,
                 &updates,
                 &mut commands,
                 command,
@@ -4723,13 +4839,13 @@ pub(in crate::app) async fn run_topology_manager(
                     epoch,
                     close_window,
                 } => {
-                    primary.connection = Some(*next);
-                    primary.daemon = Some(serving);
-                    primary.answered_reconnect = Some(epoch);
-                    primary.explorer_observation = ExplorerObservation::default();
-                    primary.agent_status_observation = AgentStatusObservation::default();
-                    primary.presentation_offers = PresentationOfferTracker::default();
-                    primary.access.reset();
+                    slot.connection = Some(*next);
+                    slot.daemon = Some(serving);
+                    slot.answered_reconnect = Some(epoch);
+                    slot.explorer_observation = ExplorerObservation::default();
+                    slot.agent_status_observation = AgentStatusObservation::default();
+                    slot.presentation_offers = PresentationOfferTracker::default();
+                    slot.access.reset();
                     if close_window {
                         window_closing = true;
                         break;
@@ -4737,20 +4853,23 @@ pub(in crate::app) async fn run_topology_manager(
                     continue;
                 }
                 ReconnectOutcome::Lost => {
-                    primary.lost = true;
+                    slot.lost = true;
                     lost = true;
                     break;
                 }
                 ReconnectOutcome::WindowGone => break,
             }
         }
-        let Some(connection) = primary.connection.as_mut() else {
+        let Some(connection) = slot.connection.as_mut() else {
+            if let Some(command) = command {
+                reject_unavailable_command(&updates, &endpoint, &command).await;
+            }
             continue;
         };
         // The access list and its revokes (ADR 0014) never edit topology.
         let command = match command {
             Some(WindowTopologyCommand::Access(command)) => {
-                if !primary.access.handle(command, connection, &updates).await {
+                if !slot.access.handle(command, connection, &updates).await {
                     break;
                 }
                 continue;
@@ -4759,14 +4878,14 @@ pub(in crate::app) async fn run_topology_manager(
         };
         let command = if let Some(command) = command {
             match handle_session_manager_command_with_pool(
-                &primary.factory,
-                Some(&primary.observation_pool),
+                &slot.factory,
+                Some(&slot.observation_pool),
                 command,
                 connection,
                 &config,
                 &image_cache,
                 &updates,
-                &mut primary.state,
+                &mut slot.state,
             )
             .await
             {
@@ -4779,18 +4898,25 @@ pub(in crate::app) async fn run_topology_manager(
         };
         let snapshot = match inspect_managed_topology(connection).await {
             Ok(snapshot) => snapshot,
+            Err(_) if endpoint.is_remote() => {
+                slot.connection = None;
+                if let Some(command) = command {
+                    reject_unavailable_command(&updates, &endpoint, &command).await;
+                }
+                continue;
+            }
             // This manager's own connection was lost while a handoff was
             // preparing or fenced: it reconnects the Window.
             Err(error)
                 if is_connection_loss(&error)
-                    && primary.factory.handoff_status().begin_reconnect() =>
+                    && slot.factory.handoff_status().begin_reconnect() =>
             {
-                if primary.factory.handoff_status().continuing() {
+                if slot.factory.handoff_status().continuing() {
                     // The Window takes part in that handoff (M3.14): the hub
                     // remembered the loss, and the loop waits at its top for
                     // the outcome instead of reconnecting now.
                     let (pending, close_window) =
-                        abandon_queued_commands(command, &mut commands, &mut primary.state);
+                        abandon_queued_commands(command, &mut commands, &mut slot.state);
                     send_topology_updates(pending, &updates).await;
                     if close_window {
                         window_closing = true;
@@ -4798,15 +4924,13 @@ pub(in crate::app) async fn run_topology_manager(
                     }
                     continue;
                 }
-                let daemon = primary
-                    .daemon
-                    .expect("primary slot daemon identity initialized");
+                let daemon = slot.daemon.expect("slot daemon identity initialized");
                 let outcome = reconnect_and_abandon(
-                    &primary.factory,
-                    Some(&primary.observation_pool),
+                    &slot.factory,
+                    Some(&slot.observation_pool),
                     &config,
                     &image_cache,
-                    &mut primary.state,
+                    &mut slot.state,
                     &updates,
                     &mut commands,
                     command,
@@ -4820,13 +4944,13 @@ pub(in crate::app) async fn run_topology_manager(
                         epoch,
                         close_window,
                     } => {
-                        primary.connection = Some(*next);
-                        primary.daemon = Some(serving);
-                        primary.answered_reconnect = Some(epoch);
-                        primary.explorer_observation = ExplorerObservation::default();
-                        primary.agent_status_observation = AgentStatusObservation::default();
-                        primary.presentation_offers = PresentationOfferTracker::default();
-                        primary.access.reset();
+                        slot.connection = Some(*next);
+                        slot.daemon = Some(serving);
+                        slot.answered_reconnect = Some(epoch);
+                        slot.explorer_observation = ExplorerObservation::default();
+                        slot.agent_status_observation = AgentStatusObservation::default();
+                        slot.presentation_offers = PresentationOfferTracker::default();
+                        slot.access.reset();
                         if close_window {
                             window_closing = true;
                             break;
@@ -4834,7 +4958,7 @@ pub(in crate::app) async fn run_topology_manager(
                         continue;
                     }
                     ReconnectOutcome::Lost => {
-                        primary.lost = true;
+                        slot.lost = true;
                         lost = true;
                         break;
                     }
@@ -4848,11 +4972,11 @@ pub(in crate::app) async fn run_topology_manager(
                 return Err(error);
             }
         };
-        if std::mem::take(&mut primary.state.agent_status_republish) {
-            primary.explorer_observation = ExplorerObservation::default();
-            primary.agent_status_observation = AgentStatusObservation::default();
+        if std::mem::take(&mut slot.state.agent_status_republish) {
+            slot.explorer_observation = ExplorerObservation::default();
+            slot.agent_status_observation = AgentStatusObservation::default();
         }
-        if primary.explorer_observation.observe(&snapshot)
+        if slot.explorer_observation.observe(&snapshot)
             && updates
                 .send(WindowTopologyUpdate::LairExplorerInvalidated)
                 .await
@@ -4860,9 +4984,9 @@ pub(in crate::app) async fn run_topology_manager(
         {
             break;
         }
-        if let Some(status) = primary
+        if let Some(status) = slot
             .agent_status_observation
-            .observe(&snapshot, &primary.state.tabs)
+            .observe(&snapshot, &slot.state.tabs)
             && updates
                 .send(WindowTopologyUpdate::AgentStatus(status))
                 .await
@@ -4870,8 +4994,8 @@ pub(in crate::app) async fn run_topology_manager(
         {
             break;
         }
-        if primary.access.due(std::time::Instant::now())
-            && !primary.access.poll(connection, &updates).await
+        if slot.access.due(std::time::Instant::now())
+            && !slot.access.poll(connection, &updates).await
         {
             break;
         }
@@ -4880,11 +5004,11 @@ pub(in crate::app) async fn run_topology_manager(
         // reconcile together with the split, not against the placeholder alone.
         if !command_has_pending_split(command.as_ref())
             && !reconcile_managed_topology(
-                &primary.factory,
-                Some(&primary.observation_pool),
+                &slot.factory,
+                Some(&slot.observation_pool),
                 &config,
                 &image_cache,
-                &mut primary.state,
+                &mut slot.state,
                 &snapshot,
                 &updates,
             )
@@ -4896,15 +5020,15 @@ pub(in crate::app) async fn run_topology_manager(
             // Plan 0067 M3: on a poll, open an agent's new Dojo as a
             // background tab when this Window is the one to show it.
             if !claim_presentation_offers(
-                &primary.factory,
-                Some(&primary.observation_pool),
+                &slot.factory,
+                Some(&slot.observation_pool),
                 connection,
                 &config,
                 &image_cache,
                 &updates,
-                &mut primary.state,
+                &mut slot.state,
                 &snapshot,
-                &mut primary.presentation_offers,
+                &mut slot.presentation_offers,
             )
             .await
             {
@@ -4914,10 +5038,16 @@ pub(in crate::app) async fn run_topology_manager(
         };
         let command = match command {
             WindowTopologyCommand::ExplorerContext { target, command } => {
-                let lairs = snapshot.topology.lairs().cloned().collect::<Vec<_>>();
-                if let Err(error) =
-                    validate_explorer_context(target, &command, snapshot.revision, &lairs)
-                {
+                if let Err(error) = validate_explorer_snapshot(target, &command, &snapshot) {
+                    if let Some((dojo_id, target, pending)) = command.pending_split() {
+                        let _ = updates
+                            .send(WindowTopologyUpdate::SplitCancelled {
+                                dojo_id,
+                                target,
+                                pending,
+                            })
+                            .await;
+                    }
                     let _ = updates
                         .send(WindowTopologyUpdate::TabFailed {
                             explorer_target: None,
@@ -4935,19 +5065,21 @@ pub(in crate::app) async fn run_topology_manager(
             unreachable!("session command escaped manager dispatch");
         };
         let operation = topology_edit_label(&command);
-        let pending_split = match &command {
-            WindowTopologyCommand::Split {
-                target,
-                pending: Some(pending),
-                ..
-            } => Some((*target, *pending)),
-            _ => None,
-        };
-        let Some(managed) = topology_edit_target(&mut primary.state.tabs, dojo_id) else {
+        let pending_split = command.pending_split();
+        let Some(managed) = topology_edit_target(&mut slot.state.tabs, dojo_id) else {
+            if let Some((dojo_id, target, pending)) = pending_split {
+                let _ = updates
+                    .send(WindowTopologyUpdate::SplitCancelled {
+                        dojo_id,
+                        target,
+                        pending,
+                    })
+                    .await;
+            }
             continue;
         };
         match apply_topology_command(
-            &primary.factory,
+            &slot.factory,
             connection,
             &config,
             dojo_id,
@@ -4962,20 +5094,16 @@ pub(in crate::app) async fn run_topology_manager(
                 managed.pending_focus = pending_focus;
             }
             Ok(TopologyCommandOutcome::WindowClosed) => {
-                let removed = primary
-                    .state
-                    .tabs
-                    .close(dojo_id)
-                    .expect("edited tab remains");
+                let removed = slot.state.tabs.close(dojo_id).expect("edited tab remains");
                 let acknowledged = remove_frontend_tab(&updates, dojo_id).await;
                 retire_pane_tasks(removed.value.pane_tasks);
                 retire_pane_tasks(removed.value.floating_pane_tasks);
-                if !acknowledged || !registry.has_any_tabs() {
+                if !acknowledged {
                     break;
                 }
             }
             Err(error) => {
-                if let Some((target, pending)) = pending_split {
+                if let Some((_, target, pending)) = pending_split {
                     let _ = updates
                         .send(WindowTopologyUpdate::Apply {
                             topology_revision: snapshot.revision,
@@ -5005,13 +5133,15 @@ pub(in crate::app) async fn run_topology_manager(
         // closed. Nothing here talks to the daemon again; its terminals may
         // still be running there.
         while let Some(command) = commands.recv().await {
+            let (endpoint, command) = command.unwrap_endpoint();
+            let endpoint = endpoint.unwrap_or_else(|| registry.primary.clone());
             match command {
                 WindowTopologyCommand::CloseWindow => break,
                 // Visual tab switching keeps working (operator decision 1).
                 WindowTopologyCommand::ActivateTab { dojo_id } => {
-                    if let Some(update) =
-                        tab_switch_update(&mut registry.primary_slot_mut().state, dojo_id)
-                        && updates.send(update).await.is_err()
+                    if let Some(slot) = registry.slot_mut(&endpoint)
+                        && let Some(update) = tab_switch_update(&mut slot.state, dojo_id)
+                        && updates.send(update.with_endpoint(endpoint)).await.is_err()
                     {
                         break;
                     }
@@ -5658,12 +5788,12 @@ mod tests {
             second: Box::new(LayoutNode::Leaf(exited)),
         };
         assert_eq!(
-            captured_dojo_kill_targets(&root, &[(live_id, 7), (exited_id, 8)]).unwrap(),
+            captured_dojo_kill_targets(&root, &[], &[(live_id, 7), (exited_id, 8)]).unwrap(),
             vec![(live_id, 7)]
         );
-        assert!(captured_dojo_kill_targets(&root, &[(live_id, 7)]).is_err());
-        assert!(captured_dojo_kill_targets(&root, &[(live_id, 9), (exited_id, 8)]).is_err());
-        assert!(captured_dojo_kill_targets(&root, &[(live_id, 7), (live_id, 7)]).is_err());
+        assert!(captured_dojo_kill_targets(&root, &[], &[(live_id, 7)]).is_err());
+        assert!(captured_dojo_kill_targets(&root, &[], &[(live_id, 9), (exited_id, 8)]).is_err());
+        assert!(captured_dojo_kill_targets(&root, &[], &[(live_id, 7), (live_id, 7)]).is_err());
     }
 
     #[test]
@@ -5845,21 +5975,31 @@ mod tests {
 
     #[test]
     fn close_other_tabs_is_bounded_deduplicated_and_retains_exact_target() {
-        let retained = DojoId::new();
-        let first = DojoId::new();
-        let second = DojoId::new();
+        use splinterm::tab::WindowTabKey;
+        let retained = WindowTabKey::local(DojoId::new());
+        let first = WindowTabKey::remote("alpha", retained.dojo_id).unwrap();
+        let second = WindowTabKey::local(DojoId::new());
         assert_eq!(
             close_other_tab_targets(
-                retained,
+                &retained,
                 true,
-                vec![first, retained, second, first, retained]
+                vec![
+                    first.clone(),
+                    retained.clone(),
+                    second.clone(),
+                    first.clone(),
+                    retained.clone()
+                ]
             ),
-            Some(vec![first, second])
+            Some(vec![first.clone(), second])
         );
-        assert_eq!(close_other_tab_targets(retained, false, vec![first]), None);
+        assert_eq!(
+            close_other_tab_targets(&retained, false, vec![first.clone()]),
+            None
+        );
         assert_eq!(
             close_other_tab_targets(
-                retained,
+                &retained,
                 true,
                 vec![first; splinterm::tab::MAX_WINDOW_TABS + 1]
             ),
@@ -5977,6 +6117,23 @@ mod tests {
             let mut restored = old.clone();
             restored.state = state;
             restored.last_incarnation = Some(8);
+            let float = |pane| {
+                splinterm_core::FloatingSplint::new(
+                    pane,
+                    false,
+                    splinterm_core::FloatingRect::default(),
+                )
+            };
+            let before = [float(old.clone())];
+            let after = [float(restored.clone())];
+            assert_eq!(
+                super::floating_identity_diff(&before, &after),
+                (vec![&after[0]], vec![id])
+            );
+            assert_eq!(
+                super::floating_identity_diff(&after, &after),
+                (vec![], vec![])
+            );
             let next = LayoutNode::Leaf(restored);
             assert_eq!(
                 topology_identity_diff(&previous, &next),
@@ -6259,6 +6416,47 @@ mod reconnect_abandon_tests {
         assert_eq!(failures, 3, "split, picker request, and Dojo opening");
         assert_eq!(updates.len(), 4);
         assert_eq!(state.tabs.get(first).unwrap().value.root, root_before);
+    }
+
+    #[test]
+    fn local_handoff_unwraps_queued_tabs_and_cancels_foreign_splits_in_the_right_slot() {
+        use splinterm::endpoint::EndpointId;
+        let target = SplintId::new();
+        let (mut state, first, second) = two_tabs(target);
+        let pending = SplintId::new();
+        let remote = EndpointId::remote("build").unwrap();
+        let (tx, mut commands) = mpsc::channel(4);
+        for command in [
+            WindowTopologyCommand::ActivateTab { dojo_id: second }.with_endpoint(EndpointId::Local),
+            WindowTopologyCommand::Split {
+                dojo_id: first,
+                target,
+                axis: Axis::Horizontal,
+                pending: Some(pending),
+            }
+            .with_endpoint(remote.clone()),
+            WindowTopologyCommand::ActivateTab { dojo_id: first }.with_endpoint(remote.clone()),
+        ] {
+            tx.try_send(command).unwrap();
+        }
+        let (updates, close_window) = abandon_queued_commands(None, &mut commands, &mut state);
+        assert!(!close_window);
+        assert_eq!(state.tabs.active().unwrap().dojo_id, second);
+        let mut updates = updates
+            .into_iter()
+            .map(|update| update.from_stream(&EndpointId::Local));
+        assert!(
+            matches!(updates.next(), Some((EndpointId::Local, WindowTopologyUpdate::ActivateTab {dojo_id, ..})) if dojo_id == second)
+        );
+        assert!(
+            matches!(updates.next(), Some((endpoint, WindowTopologyUpdate::SplitCancelled {dojo_id, pending: id, ..})) if endpoint == remote && dojo_id == first && id == pending)
+        );
+        assert!(
+            matches!(updates.next(), Some((endpoint, WindowTopologyUpdate::TabFailed {..})) if endpoint == remote)
+        );
+        assert!(
+            matches!(updates.next(), Some((endpoint, WindowTopologyUpdate::ActivateTab {dojo_id, ..})) if endpoint == remote && dojo_id == first)
+        );
     }
 
     #[test]

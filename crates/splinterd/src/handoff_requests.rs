@@ -465,17 +465,15 @@ fn report_from(
 /// `support` is [`live_handoff_support`] for the report's build, evaluated
 /// by the caller at `Execute` time and not read back from the report. Unit
 /// tests that drive the gate pass `Ok(())`. A refusal for unsupported live
-/// handoff names its cause (Nix, an unknown provenance, or missing window
+/// handoff names its cause (unknown provenance or missing window
 /// continuity) in the message, and its reasons always include
 /// `Unsupported`. Since Plan 0061 M3.11b,
 /// `Unsupported` refuses like every other reason: no part of the gate runs
 /// (no forward preparation, fence, capture, or runtime stop) while live
 /// handoff is unavailable.
 ///
-/// `rollback` is this daemon's rollback authority. An adopted or rollback
-/// daemon ([`RollbackAuthority::SpentByHandoff`]) always refuses, because its
-/// report names a rollback reason, and the message also says that a restart
-/// is needed first (Plan 0061 D8).
+/// A fresh or adopted daemon must have verified rollback authority. Both
+/// report the reason that prevents them from retaining a usable pair.
 ///
 /// # Errors
 /// Returns `HandoffUnavailable` naming every reason the report names.

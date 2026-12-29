@@ -1235,6 +1235,7 @@ fn manifest_splint(
     Ok(ManifestSplint {
         lair_id,
         dojo_id,
+        workload_dojo_id: evidence.workload_dojo_id.filter(|id| *id != dojo_id),
         splint_id,
         incarnation: evidence.incarnation.value(),
         pty: ManifestPtyIdentity {
@@ -1273,6 +1274,7 @@ fn manifest_excluded_splint(
     Some(ManifestExcludedSplint {
         lair_id,
         dojo_id,
+        workload_dojo_id: handle.workload_dojo_id().filter(|id| *id != dojo_id),
         splint_id: handle.splint_id,
         incarnation: handle.incarnation.value(),
         child_pid: handle.child_pid(),
@@ -1387,7 +1389,7 @@ pub(crate) mod tests {
         handle.prepare_pty_handoff_within(&budget).await
     }
 
-    /// Real PTY Splints, each the default focus of its own Lair.
+    /// Real PTY Splints and the topology the daemon persists before exec.
     struct Fleet {
         topology: Topology,
         runtimes: Vec<LiveSplintRuntime>,
@@ -1415,6 +1417,84 @@ pub(crate) mod tests {
                         .unwrap(),
                 );
             }
+            Self { topology, runtimes }
+        }
+
+        async fn with_floating_splints(config: &LiveSplintConfig) -> Self {
+            use splinterm_core::{FloatingRect, Splint, SplintState};
+            let mut fleet = Self::spawn_with(&[CAT], config).await;
+            let dojo = fleet.topology.lairs().next().unwrap().dojos[0].id;
+            let mut live = Splint::shell("/tmp".into());
+            let id = live.id;
+            live.state = SplintState::Running;
+            let command = PtyCommand::new("/bin/sh", "/tmp").args(["-c", CAT]);
+            fleet.runtimes.push(
+                LiveSplintRuntime::spawn(id, backend(), command, config.clone())
+                    .await
+                    .unwrap(),
+            );
+            // The newest recorded incarnation belongs to a process that
+            // exited before the handoff and has no descriptor to carry.
+            let mut exited = Splint::shell("/tmp".into());
+            exited.state = SplintState::Exited(0);
+            exited.last_incarnation = Some(crate::ProcessIncarnation::allocate().value() + 1024);
+            for pane in [live, exited] {
+                fleet
+                    .topology
+                    .add_floating_splint_at(
+                        fleet.topology.revision(),
+                        dojo,
+                        pane,
+                        false,
+                        FloatingRect::default(),
+                    )
+                    .unwrap();
+            }
+            fleet
+        }
+
+        async fn moved_in_systemd(
+            units: &crate::cgroup::WorkloadUnitManager,
+            config: &LiveSplintConfig,
+        ) -> Self {
+            use splinterm_core::{Axis, Splint, SplitRatio, SplitSide};
+            let mut topology = Topology::new();
+            let dojo = &topology
+                .create_lair("movement", "/tmp".into())
+                .unwrap()
+                .dojos[0];
+            let launch = dojo.id;
+            let witness = dojo.default_focus;
+            let second = Splint::shell("/tmp".into());
+            let moving = second.id;
+            topology
+                .split_splint(
+                    witness,
+                    second,
+                    Axis::Vertical,
+                    SplitSide::Second,
+                    SplitRatio::new(500).unwrap(),
+                )
+                .unwrap();
+            let mut runtimes = Vec::new();
+            for id in [witness, moving] {
+                let incarnation = crate::ProcessIncarnation::allocate();
+                let prepared = units.prepare(launch, id, incarnation.value()).unwrap();
+                let runtime = LiveSplintRuntime::spawn_with_placement(
+                    id,
+                    incarnation,
+                    backend(),
+                    PtyCommand::new("/bin/sh", "/tmp").args(["-c", CAT]),
+                    config.clone(),
+                    move |identity| prepared.place(identity),
+                )
+                .await
+                .unwrap();
+                runtimes.push(runtime);
+            }
+            topology
+                .break_splint_to_dojo_at(topology.revision(), moving, None)
+                .unwrap();
             Self { topology, runtimes }
         }
 
@@ -2308,6 +2388,7 @@ pub(crate) mod tests {
         let recorded = ManifestExcludedSplint {
             lair_id,
             dojo_id,
+            workload_dojo_id: None,
             splint_id: exited,
             incarnation: handle.incarnation.value(),
             child_pid: handle.child_pid(),
@@ -2666,13 +2747,19 @@ pub(crate) mod tests {
         _fixture: AuthorityFixture,
     }
 
+    pub(crate) enum TestFleet<'a> {
+        Scripts(&'a [&'a str]),
+        Floating,
+        MovedInSystemd(&'a crate::cgroup::WorkloadUnitManager),
+    }
+
     /// Spawns one real PTY Splint per script with the daemon's shared budgets,
     /// which a handoff checkpoint records ([`ADOPTION_BUDGET_BYTES`] each),
     /// waits until each printed `ready`, captures them all, builds the
     /// manifests as daemon generation 1 naming `listeners`, and ends every
     /// actor for handoff.
     pub(crate) async fn hand_off_fleet(
-        scripts: &[&str],
+        source: TestFleet<'_>,
         listeners: ListenerDescriptors,
     ) -> OldSideHandoff {
         let mut adoptable = config();
@@ -2682,7 +2769,11 @@ pub(crate) mod tests {
         adoptable.terminal.shared_kitty_upload_budget = Some(
             splinterm_terminal::SharedKittyUploadBudget::new(ADOPTION_BUDGET_BYTES),
         );
-        let mut fleet = Fleet::spawn_with(scripts, &adoptable).await;
+        let mut fleet = match source {
+            TestFleet::Scripts(scripts) => Fleet::spawn_with(scripts, &adoptable).await,
+            TestFleet::Floating => Fleet::with_floating_splints(&adoptable).await,
+            TestFleet::MovedInSystemd(units) => Fleet::moved_in_systemd(units, &adoptable).await,
+        };
         for handle in fleet.handles() {
             // The daemon records each spawned incarnation in the Topology.
             assert!(

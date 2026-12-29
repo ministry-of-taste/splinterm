@@ -288,7 +288,11 @@ pub(crate) struct LairExplorerUi {
     view: Option<NavigationExplorerView>,
     load_state: ExplorerLoadState,
     notice: Option<String>,
-    context_pressed: Option<(NavigationNodeId, splinterm_core::TopologyRevision)>,
+    context_pressed: Option<(
+        NavigationNodeId,
+        EndpointId,
+        splinterm_core::TopologyRevision,
+    )>,
     agent_status_enabled: bool,
     agent_glyphs: AgentGlyphs,
     /// The working spinner's frame, stepped by the Window.
@@ -365,7 +369,8 @@ impl LairExplorerUi {
             .and_then(|node| {
                 self.view
                     .as_ref()
-                    .map(|view| (node, view.topology_revision))
+                    .and_then(|view| view.action_origin(node))
+                    .map(|(endpoint, revision)| (node, endpoint.clone(), revision))
             });
     }
 
@@ -375,15 +380,14 @@ impl LairExplorerUi {
     ) -> Option<NavigationNodeId> {
         self.context_pressed
             .take()
-            .filter(|(node, revision)| {
+            .filter(|(node, endpoint, revision)| {
                 Some(*node) == target
                     && self.can_context(*node)
-                    && self
-                        .view
-                        .as_ref()
-                        .is_some_and(|view| view.topology_revision == *revision)
+                    && self.view.as_ref().is_some_and(|view| {
+                        view.action_origin(*node) == Some((endpoint, *revision))
+                    })
             })
-            .map(|(node, _)| node)
+            .map(|(node, _, _)| node)
     }
 
     pub(crate) const fn context_press_pending(&self) -> bool {
@@ -601,6 +605,7 @@ impl LairExplorerUi {
     /// Applies one status change to the matching live incarnation only.
     pub(crate) fn apply_agent_status(
         &mut self,
+        endpoint: &EndpointId,
         splint_id: SplintId,
         incarnation: u64,
         status: Option<NavigationAgentStatus>,
@@ -608,7 +613,7 @@ impl LairExplorerUi {
         let changed = self
             .view
             .as_mut()
-            .is_some_and(|view| view.apply_agent_status(splint_id, incarnation, status));
+            .is_some_and(|view| view.apply_agent_status(endpoint, splint_id, incarnation, status));
         if changed {
             self.ensure_selection_visible();
         }
@@ -1108,12 +1113,14 @@ impl LairExplorerUi {
             .collect()
     }
 
-    /// Resolves the [`EndpointId`] owning `node` in the current view.
-    #[allow(dead_code, reason = "consumed by Wave 4 wayland-ui explorer routing")]
-    pub(crate) fn endpoint_for_node(&self, node: NavigationNodeId) -> EndpointId {
-        self.view
-            .as_ref()
-            .map_or(EndpointId::Local, |view| view.endpoint_for_node(node))
+    pub(crate) fn decision_endpoint(&self, decision: LairExplorerDecision) -> Option<EndpointId> {
+        let pending = LairExplorerPending::from_decision(decision)?;
+        let (endpoint, revision) = self.view.as_ref()?.action_origin(pending.id())?;
+        let expected = match pending {
+            LairExplorerPending::Dojo(target) => target.topology_revision,
+            LairExplorerPending::Splint(target) => target.topology_revision,
+        };
+        (expected == revision).then(|| endpoint.clone())
     }
 
     /// The rows in view: the tree, or, while collapsed to the rail, one row
@@ -3550,9 +3557,19 @@ pub(super) mod tests {
         let splint_id = explorer.view().unwrap().lairs[0].dojos[0].splints[0]
             .target
             .splint_id;
-        assert!(!explorer.apply_agent_status(splint_id, 4, None));
+        assert!(!explorer.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            4,
+            None
+        ));
         assert!(expanded_rows(&mut explorer)[2].agent_column.is_some());
-        assert!(explorer.apply_agent_status(splint_id, 3, None));
+        assert!(explorer.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            3,
+            None
+        ));
         assert!(explorer.rows().iter().all(|row| row.agent_column.is_none()));
     }
 
@@ -4092,7 +4109,12 @@ pub(super) mod tests {
         assert_eq!(target.splint_id, shell_splint(shell));
         // A status that clears takes the row away; the row now in its place
         // takes the selection.
-        assert!(explorer.apply_agent_status(shell_splint(shell), 3, None));
+        assert!(explorer.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            shell_splint(shell),
+            3,
+            None
+        ));
         assert_eq!(explorer.agent_selected(), Some(agents[0]));
         // Collapsing to the rail leaves the section.
         explorer.set_collapsed(true);
@@ -4132,7 +4154,12 @@ pub(super) mod tests {
         assert_eq!(agent_labels(&explorer), ["scribe", "shell", "agent"]);
         // The next row moves up into the place left.
         assert!(explorer.select_agent(shell));
-        assert!(explorer.apply_agent_status(shell_splint(shell), 3, None));
+        assert!(explorer.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            shell_splint(shell),
+            3,
+            None
+        ));
         assert_eq!(explorer.agent_selected(), Some(second));
         // A Splint that goes from the view entirely: the place is clamped
         // to the section's last row.

@@ -7,7 +7,14 @@
 //! `MAX_LOGICAL_CHANNELS` while keeping every pane's controller lease on its
 //! own isolated connection.
 
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+};
 
 use anyhow::{Context, Result, bail};
 use splinterm::{
@@ -28,6 +35,8 @@ use tokio::sync::{
     oneshot,
 };
 
+use tokio_util::sync::PollSender;
+
 use super::{
     notifications::DesktopNotificationHub,
     pane_bridge::{
@@ -38,7 +47,6 @@ use super::{
 };
 
 const POOL_COMMAND_QUEUE: usize = 64;
-const RESYNC_SNAPSHOT_SEND_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Initial snapshot and lease returned when attaching a pane to a shared
 /// observation pool.
@@ -74,6 +82,9 @@ struct PooledPaneSink {
     incarnation: u64,
     last_revision: u64,
     updates: mpsc::Sender<WindowUpdate>,
+    // One final notice must be deliverable even if a hidden pane has a full
+    // queue. Awaiting capacity here would suspend every other subscription.
+    final_notice: mpsc::OwnedPermit<WindowUpdate>,
 }
 
 /// Bidirectional registry mapping stable pool-local handle IDs to the current
@@ -84,15 +95,16 @@ struct PooledSinkTable {
     handle_to_sub: HashMap<u64, u64>,
     sub_to_handle: HashMap<u64, u64>,
     sinks: HashMap<u64, PooledPaneSink>,
+    // Keep a single capacity waiter per pane across cancellations of the
+    // router select. No task per pane, no timeout and no unbounded retries.
+    resyncs: HashMap<u64, PollSender<WindowUpdate>>,
 }
 
 impl PooledSinkTable {
     fn new() -> Self {
         Self {
             next_handle_id: 1,
-            handle_to_sub: HashMap::new(),
-            sub_to_handle: HashMap::new(),
-            sinks: HashMap::new(),
+            ..Self::default()
         }
     }
 
@@ -121,9 +133,58 @@ impl PooledSinkTable {
         self.sinks.get_mut(&handle_id)
     }
 
+    fn queue_resync(&mut self, handle_id: u64) {
+        if let Some(sink) = self.sinks.get(&handle_id) {
+            self.resyncs
+                .entry(handle_id)
+                .or_insert_with(|| PollSender::new(sink.updates.clone()));
+        }
+    }
+
+    async fn ready_resync(&mut self) -> (u64, PollSender<WindowUpdate>) {
+        let handle = std::future::poll_fn(|cx| {
+            for (&id, sender) in &mut self.resyncs {
+                if sender.poll_reserve(cx).is_ready() {
+                    return Poll::Ready(id);
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        (
+            handle,
+            self.resyncs.remove(&handle).expect("polled queued handle"),
+        )
+    }
+
+    fn deliver_resync(
+        &mut self,
+        handle_id: u64,
+        subscription_id: u64,
+        mut permit: PollSender<WindowUpdate>,
+        snapshot: TerminalSnapshot,
+        image_sources: ImageContentLeaseSet,
+    ) -> bool {
+        let revision = snapshot.revision;
+        if permit
+            .send_item(WindowUpdate::Snapshot {
+                snapshot,
+                image_sources,
+                authoritative: true,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        // Only a queued authoritative snapshot establishes the next delta's base.
+        self.rebind_subscription(handle_id, subscription_id, revision);
+        true
+    }
+
     fn remove_by_handle(&mut self, handle_id: u64) -> Option<(u64, PooledPaneSink)> {
         let sub_id = self.handle_to_sub.remove(&handle_id)?;
         self.sub_to_handle.remove(&sub_id);
+        self.resyncs.remove(&handle_id);
         let sink = self.sinks.remove(&handle_id)?;
         Some((sub_id, sink))
     }
@@ -131,6 +192,7 @@ impl PooledSinkTable {
     fn remove_by_subscription(&mut self, subscription_id: u64) -> Option<(u64, PooledPaneSink)> {
         let handle_id = self.sub_to_handle.remove(&subscription_id)?;
         self.handle_to_sub.remove(&handle_id);
+        self.resyncs.remove(&handle_id);
         let sink = self.sinks.remove(&handle_id)?;
         Some((handle_id, sink))
     }
@@ -155,10 +217,10 @@ impl PooledSinkTable {
     fn clear_and_notify_lost(&mut self) {
         self.handle_to_sub.clear();
         self.sub_to_handle.clear();
+        self.resyncs.clear();
         for (_, sink) in self.sinks.drain() {
-            let _ = sink
-                .updates
-                .try_send(WindowUpdate::StreamLost { reconnecting: true });
+            sink.final_notice
+                .send(WindowUpdate::StreamLost { reconnecting: true });
         }
     }
 }
@@ -228,6 +290,8 @@ fn deliver_pooled_snapshot(
 #[derive(Clone)]
 pub(in crate::app) struct EndpointObservationPool {
     commands: mpsc::Sender<PoolCommand>,
+    lost: Arc<AtomicBool>,
+    pub(super) notifications: Option<DesktopNotificationHub>,
 }
 
 impl EndpointObservationPool {
@@ -239,13 +303,25 @@ impl EndpointObservationPool {
         notifications: Option<DesktopNotificationHub>,
     ) -> Self {
         let (commands, receiver) = mpsc::channel(POOL_COMMAND_QUEUE);
+        let lost = Arc::new(AtomicBool::new(false));
         tokio::spawn(run_observation_pool(
             factory,
             image_cache,
-            notifications,
+            notifications.clone(),
             receiver,
+            Arc::clone(&lost),
         ));
-        Self { commands }
+        Self {
+            commands,
+            lost,
+            notifications,
+        }
+    }
+
+    /// A healthy topology socket cannot replace subscriptions lost on the separate
+    /// observation socket. Only a new pool and a full reattach clear this flag.
+    pub(super) fn lost_streams(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
     }
 
     /// Attaches one pane's observation stream onto the shared connection.
@@ -284,17 +360,20 @@ impl EndpointObservationPool {
     }
 
     /// Requests a fresh snapshot for one pooled pane subscription.
-    pub(in crate::app) fn request_resync(
+    pub(in crate::app) async fn request_resync(
         &self,
         handle_id: u64,
         splint_id: SplintId,
         incarnation: u64,
     ) {
-        let _ = self.commands.try_send(PoolCommand::Resync {
-            handle_id,
-            splint_id,
-            incarnation,
-        });
+        let _ = self
+            .commands
+            .send(PoolCommand::Resync {
+                handle_id,
+                splint_id,
+                incarnation,
+            })
+            .await;
     }
 }
 
@@ -307,17 +386,18 @@ async fn run_observation_pool(
     image_cache: SharedImageContentCache,
     notifications: Option<DesktopNotificationHub>,
     mut commands: mpsc::Receiver<PoolCommand>,
+    lost: Arc<AtomicBool>,
 ) {
     let mut connection: Option<Connection> = None;
     let mut pool = PooledObservation::new();
     let mut table = PooledSinkTable::new();
     let endpoint = factory.endpoint_id();
     let image_transport = factory.capabilities().image_transport;
-    let handoff = factory.handoff_status().source();
+    let mut handoff = factory.handoff_status().source();
 
     loop {
         if let Some(conn) = connection.as_mut()
-            && !pool.is_empty()
+            && (!pool.is_empty() || !table.resyncs.is_empty())
         {
             tokio::select! {
                 biased;
@@ -335,11 +415,23 @@ async fn run_observation_pool(
                             &mut connection,
                             &mut pool,
                             &mut table,
-                            factory.handoff_status(),
+                            factory.handoff_status(), &mut handoff,
+                            &lost,
                         );
                     }
                 }
-                event = pool.next_event(conn) => {
+                (handle_id, permit) = table.ready_resync() => {
+                    if resync_pooled_handle(handle_id, permit, &factory, &image_cache, conn, &mut pool, &mut table).await.is_err() {
+                        reset_pool_on_loss(&mut connection, &mut pool, &mut table, factory.handoff_status(), &mut handoff, &lost);
+                    }
+                }
+                frame = conn.next_server_frame(), if !pool.is_empty() => {
+                    // Once an event is selected the terminal Detach transaction
+                    // must finish before a select branch can cancel the read.
+                    let event = match frame {
+                        Ok(frame) => pool.route_and_release(conn, frame).await,
+                        Err(error) => Err(error),
+                    };
                     match event {
                         Ok(routed) => {
                             let outcome = dispatch_pooled_event(
@@ -355,29 +447,7 @@ async fn run_observation_pool(
                             ).await;
                             match outcome {
                                 Ok(PooledEventOutcome::None) => {}
-                                Ok(PooledEventOutcome::ResyncHandle(handle_id)) => {
-                                    if let Some(sink) = table.get_by_handle(handle_id) {
-                                        let splint_id = sink.splint_id;
-                                        let incarnation = sink.incarnation;
-                                        if resync_pooled_handle(
-                                            handle_id,
-                                            splint_id,
-                                            incarnation,
-                                            &factory,
-                                            &image_cache,
-                                            conn,
-                                            &mut pool,
-                                            &mut table,
-                                        ).await.is_err() {
-                                            reset_pool_on_loss(
-                                                &mut connection,
-                                                &mut pool,
-                                                &mut table,
-                                                factory.handoff_status(),
-                                            );
-                                        }
-                                    }
-                                }
+                                Ok(PooledEventOutcome::ResyncHandle(handle_id)) => table.queue_resync(handle_id),
                                 Ok(PooledEventOutcome::DetachHandle(handle_id)) => {
                                     if let Some((sub_id, _)) = table.remove_by_handle(handle_id)
                                         && pool.contains_subscription(sub_id)
@@ -390,7 +460,8 @@ async fn run_observation_pool(
                                         &mut connection,
                                         &mut pool,
                                         &mut table,
-                                        factory.handoff_status(),
+                                        factory.handoff_status(), &mut handoff,
+                                        &lost,
                                     );
                                 }
                             }
@@ -400,7 +471,8 @@ async fn run_observation_pool(
                                 &mut connection,
                                 &mut pool,
                                 &mut table,
-                                factory.handoff_status(),
+                                factory.handoff_status(), &mut handoff,
+                                &lost,
                             );
                         }
                     }
@@ -426,6 +498,8 @@ async fn run_observation_pool(
                     &mut pool,
                     &mut table,
                     factory.handoff_status(),
+                    &mut handoff,
+                    &lost,
                 );
             }
         }
@@ -458,7 +532,12 @@ async fn handle_pool_command(
                 updates,
             )
             .await;
-            let _ = reply.send(result);
+            if let Err(Ok(attachment)) = reply.send(result)
+                && let Some((sub_id, _)) = table.remove_by_handle(attachment.handle_id)
+                && let Some(conn) = connection.as_mut()
+            {
+                pool.detach(conn, sub_id).await?;
+            }
             Ok(())
         }
         PoolCommand::Detach { handle_id, reply } => {
@@ -466,7 +545,7 @@ async fn handle_pool_command(
                 && let Some(conn) = connection.as_mut()
                 && pool.contains_subscription(sub_id)
             {
-                let _ = pool.detach(conn, sub_id).await;
+                pool.detach(conn, sub_id).await?;
             }
             let _ = reply.send(());
             Ok(())
@@ -476,32 +555,20 @@ async fn handle_pool_command(
             splint_id,
             incarnation,
         } => {
-            let Some(conn) = connection.as_mut() else {
-                return Ok(());
-            };
-            resync_pooled_handle(
-                handle_id,
-                splint_id,
-                incarnation,
-                factory,
-                image_cache,
-                conn,
-                pool,
-                table,
-            )
-            .await
+            if table
+                .get_by_handle(handle_id)
+                .is_some_and(|sink| sink.splint_id == splint_id && sink.incarnation == incarnation)
+            {
+                table.queue_resync(handle_id);
+            }
+            Ok(())
         }
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "resync detaches the old daemon subscription, re-attaches, leases images, and rebinds the stable handle"
-)]
 async fn resync_pooled_handle(
     handle_id: u64,
-    splint_id: SplintId,
-    incarnation: u64,
+    permit: PollSender<WindowUpdate>,
     factory: &ConnectionFactory,
     image_cache: &SharedImageContentCache,
     conn: &mut Connection,
@@ -512,18 +579,42 @@ async fn resync_pooled_handle(
         return Ok(());
     };
     if pool.contains_subscription(old_sub_id) {
-        let _ = pool.detach(conn, old_sub_id).await;
+        pool.detach(conn, old_sub_id).await?;
     }
-    let (new_sub_id, _provenance, snapshot) = pool
+    let Some(sink) = table.get_by_handle(handle_id) else {
+        return Ok(());
+    };
+    if permit.is_closed() || sink.updates.is_closed() {
+        table.remove_by_handle(handle_id);
+        return Ok(());
+    }
+    let (splint_id, incarnation) = (sink.splint_id, sink.incarnation);
+    let (new_sub_id, _provenance, snapshot) = match pool
         .attach(
             conn,
             splint_id,
             Some(incarnation),
             splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
         )
-        .await?;
-    let revision = snapshot.revision;
-    table.rebind_subscription(handle_id, new_sub_id, revision);
+        .await
+    {
+        Ok(attached) => attached,
+        Err(error) => {
+            use splinterm_protocol::ErrorCode;
+            let notice =
+                match splinterm::automation::protocol_error(&error).map(|failure| &failure.code) {
+                    Some(ErrorCode::Unauthorized) => WindowUpdate::Shutdown,
+                    Some(ErrorCode::NotFound | ErrorCode::StaleIncarnation) => {
+                        WindowUpdate::Exited { splint_id }
+                    }
+                    _ => return Err(error),
+                };
+            if let Some((_, sink)) = table.remove_by_handle(handle_id) {
+                sink.final_notice.send(notice);
+            }
+            return Ok(());
+        }
+    };
     resolve_image_contents_for_endpoint(
         factory.capabilities().image_transport,
         Some(factory),
@@ -533,35 +624,13 @@ async fn resync_pooled_handle(
     )
     .await?;
     let image_sources = lease_snapshot_images(image_cache, &snapshot)?;
-    let Some(updates) = table
-        .get_by_handle(handle_id)
-        .map(|sink| sink.updates.clone())
-    else {
-        return Ok(());
-    };
-    match tokio::time::timeout(
-        RESYNC_SNAPSHOT_SEND_TIMEOUT,
-        updates.send(WindowUpdate::Snapshot {
-            snapshot,
-            image_sources,
-            authoritative: true,
-        }),
-    )
-    .await
+    if !table.deliver_resync(handle_id, new_sub_id, permit, snapshot, image_sources)
+        || table
+            .get_by_handle(handle_id)
+            .is_none_or(|sink| sink.updates.is_closed())
     {
-        Ok(Ok(())) => {}
-        Ok(Err(_)) => {
-            // Pane receiver dropped; detach immediately so the daemon subscription does not leak.
-            if let Some((sub_id, _)) = table.remove_by_handle(handle_id)
-                && pool.contains_subscription(sub_id)
-            {
-                let _ = pool.detach(conn, sub_id).await;
-            }
-        }
-        Err(_) => {
-            // Receiver stayed full past the bounded wait; signal stream loss rather than stalling sibling panes.
-            let _ = updates.try_send(WindowUpdate::StreamLost { reconnecting: true });
-        }
+        table.remove_by_handle(handle_id);
+        pool.detach(conn, new_sub_id).await?;
     }
     Ok(())
 }
@@ -580,17 +649,34 @@ async fn attach_into_pool(
     expected_incarnation: Option<u64>,
     updates: mpsc::Sender<WindowUpdate>,
 ) -> Result<PooledPaneAttachment> {
+    let final_notice = updates
+        .clone()
+        .try_reserve_owned()
+        .map_err(|_| anyhow::anyhow!("cannot reserve a pooled pane's final update"))?;
     if connection.is_none() {
         *connection = Some(factory.connect().await?);
     }
     let conn = connection
         .as_mut()
         .context("observation pool connection unavailable")?;
+    // A terminal ResyncRequired has already released the wire subscription.
+    // Its stable handle still owns this slot until it is rebound or detached.
+    anyhow::ensure!(
+        table.sinks.len() < conn.max_subscriptions(),
+        "observation pool is full"
+    );
     let limits = terminal_grid_limits(conn.limits());
     let incarnation = conn.live_incarnation(splint_id).await?;
     anyhow::ensure!(
         expected_incarnation.is_none_or(|expected| expected == incarnation),
         "selected Splint incarnation changed before pooled attachment"
+    );
+    anyhow::ensure!(
+        !table
+            .sinks
+            .values()
+            .any(|sink| sink.splint_id == splint_id && sink.incarnation == incarnation),
+        "Splint incarnation is already subscribed in this observation pool"
     );
     if !matches!(
         conn.request(Request::RequestAccess {
@@ -639,6 +725,7 @@ async fn attach_into_pool(
             incarnation,
             last_revision: revision,
             updates,
+            final_notice,
         },
     );
     Ok(PooledPaneAttachment {
@@ -667,6 +754,15 @@ async fn dispatch_pooled_event(
     table: &mut PooledSinkTable,
 ) -> Result<PooledEventOutcome> {
     let sub_id = routed.subscription_id;
+    if matches!(
+        &routed.event,
+        SubscriptionEvent::Update { .. } | SubscriptionEvent::Snapshot { .. }
+    ) && table
+        .handle_for_subscription(sub_id)
+        .is_some_and(|id| table.resyncs.contains_key(&id))
+    {
+        return Ok(PooledEventOutcome::None);
+    }
     match routed.event {
         SubscriptionEvent::HandoffStatus {
             daemon_generation,
@@ -676,17 +772,14 @@ async fn dispatch_pooled_event(
         }
         SubscriptionEvent::Exited { .. } => {
             if let Some((_, sink)) = table.remove_by_subscription(sub_id) {
-                let _ = sink
-                    .updates
-                    .send(WindowUpdate::Exited {
-                        splint_id: sink.splint_id,
-                    })
-                    .await;
+                sink.final_notice.send(WindowUpdate::Exited {
+                    splint_id: sink.splint_id,
+                });
             }
         }
         SubscriptionEvent::AccessRevoked { .. } => {
             if let Some((_, sink)) = table.remove_by_subscription(sub_id) {
-                let _ = sink.updates.send(WindowUpdate::Shutdown).await;
+                sink.final_notice.send(WindowUpdate::Shutdown);
             }
         }
         SubscriptionEvent::Snapshot { snapshot } => {
@@ -789,10 +882,17 @@ fn reset_pool_on_loss(
     pool: &mut PooledObservation,
     table: &mut PooledSinkTable,
     handoff: &splinterm::handoff_status::HandoffStatusHub,
+    source: &mut splinterm::handoff_status::HandoffStatusSource,
+    lost: &AtomicBool,
 ) {
+    if !table.sinks.is_empty() {
+        lost.store(true, Ordering::Release);
+    }
     *connection = None;
     *pool = PooledObservation::new();
-    handoff.source().connection_lost();
+    // Withdraw the actual report from the lost connection. A synthetic
+    // source would leave its stale Fenced status alive at the same generation.
+    std::mem::replace(source, handoff.source()).connection_lost();
     table.clear_and_notify_lost();
 }
 
@@ -868,6 +968,75 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn stalled_resync_waits_for_capacity_while_a_sibling_keeps_advancing() {
+        let mut table = PooledSinkTable::new();
+        let mut add = |sub| {
+            let (updates, rx) = mpsc::channel(2);
+            let handle = table.insert(
+                sub,
+                PooledPaneSink {
+                    splint_id: SplintId::new(),
+                    incarnation: 1,
+                    last_revision: 10,
+                    final_notice: updates.clone().try_reserve_owned().unwrap(),
+                    updates,
+                },
+            );
+            (handle, rx)
+        };
+        let (slow, mut rx) = add(1);
+        let (sibling, mut other) = add(2);
+        let sink = table.get_by_handle(slow).unwrap();
+        let id = sink.splint_id;
+        sink.updates.try_send(WindowUpdate::Control(true)).unwrap();
+        table.queue_resync(slow);
+        table.queue_resync(slow);
+        assert_eq!(table.resyncs.len(), 1);
+        // Cancellation by unrelated traffic must preserve the reservation.
+        tokio::select! {
+            biased;
+            _ = table.ready_resync() => panic!("full pane became ready"),
+            () = std::future::ready(()) => {}
+        }
+        assert_eq!(table.get_by_handle(slow).unwrap().last_revision, 10);
+        assert_eq!(
+            deliver_pooled_update(
+                table.get_mut_by_handle(sibling).unwrap(),
+                sample_update(10, 11),
+                None
+            ),
+            PooledDelivery::Delivered
+        );
+        assert!(matches!(other.try_recv(), Ok(WindowUpdate::Update { .. })));
+        assert!(matches!(rx.try_recv(), Ok(WindowUpdate::Control(true))));
+        let (ready, permit) = table.ready_resync().await;
+        assert_eq!(ready, slow);
+        assert!(table.deliver_resync(
+            ready,
+            3,
+            permit,
+            sample_snapshot(id, 20),
+            ImageContentLeaseSet::default()
+        ));
+        assert_eq!(table.subscription_for_handle(slow), Some(3));
+        assert!(
+            matches!(rx.try_recv(), Ok(WindowUpdate::Snapshot { snapshot, authoritative: true, .. }) if snapshot.revision == 20)
+        );
+        assert_eq!(
+            deliver_pooled_update(
+                table.get_mut_by_handle(slow).unwrap(),
+                sample_update(20, 21),
+                None
+            ),
+            PooledDelivery::Delivered
+        );
+        table.queue_resync(slow);
+        table.remove_by_subscription(3).unwrap();
+        assert!(table.resyncs.is_empty());
+        assert_eq!(table.get_by_handle(sibling).unwrap().last_revision, 11);
+    }
+
     #[test]
     fn stable_handle_survives_multiple_resync_rebinds_and_detaches_latest_subscription() {
         let splint_id = SplintId::new();
@@ -879,6 +1048,7 @@ mod tests {
                 splint_id,
                 incarnation: 1,
                 last_revision: 5,
+                final_notice: tx.clone().try_reserve_owned().unwrap(),
                 updates: tx,
             },
         );
@@ -906,10 +1076,33 @@ mod tests {
     }
 
     #[test]
+    fn a_full_queue_still_receives_its_final_notice_without_blocking_siblings() {
+        let mut table = PooledSinkTable::new();
+        let (updates, mut rx) = mpsc::channel(2);
+        let sink = PooledPaneSink {
+            splint_id: SplintId::new(),
+            incarnation: 1,
+            last_revision: 5,
+            final_notice: updates.clone().try_reserve_owned().unwrap(),
+            updates,
+        };
+        sink.updates.try_send(WindowUpdate::Control(true)).unwrap();
+        assert_eq!(sink.updates.capacity(), 0);
+        table.insert(10, sink);
+        table.clear_and_notify_lost();
+        assert!(matches!(rx.try_recv(), Ok(WindowUpdate::Control(true))));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(WindowUpdate::StreamLost { reconnecting: true })
+        ));
+    }
+
+    #[test]
     fn revision_gap_and_full_queue_trigger_resync_without_advancing_last_revision() {
         let splint_id = SplintId::new();
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = mpsc::channel(2);
         let mut sink = PooledPaneSink {
+            final_notice: tx.clone().try_reserve_owned().unwrap(),
             splint_id,
             incarnation: 1,
             last_revision: 10,

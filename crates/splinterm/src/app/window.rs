@@ -32,6 +32,7 @@ use tokio::sync::{mpsc, watch};
 
 use super::{
     font_watch::{FontUpdateSink, watch_font},
+    notifications::DesktopNotificationHub,
     pane_bridge::{
         Attachment, ControllerOutputs, ControllerStart, ControllerState, EventAction,
         UNTRUSTED_AFTER_UPGRADE, WINDOW_COMMAND_QUEUE, WINDOW_UPDATE_QUEUE, attach,
@@ -708,6 +709,10 @@ async fn run_live_multipane_window_inner(
     if let Some(diagnostics) = splinterm::diagnostics::global() {
         diagnostics.ensure_window(Some(dojo_model.id), Some(dojo_model.default_focus));
     }
+    let restore_active_tab = resume
+        .as_ref()
+        .map(|resume| resume.active.clone())
+        .filter(|key| key.endpoint != factory.endpoint_id() || key.dojo_id != dojo_model.id);
     let restore = resume.map(|resume| TopologyRestore {
         tabs: resume.tabs,
         active: resume.active,
@@ -751,6 +756,8 @@ async fn run_live_multipane_window_inner(
     layout_splint_ids(&dojo_model.root, &mut ids);
     let image_cache =
         SharedImageContentCache::with_maximum_bytes(MAX_RENDERER_IMAGE_RESIDENT_BYTES)?;
+    let notification_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let notifications = DesktopNotificationHub::spawn(Arc::clone(&notification_focus));
     let prepared = while_parked(parked_close(surface.as_ref()), deadline, async {
         let mut prepared = Vec::with_capacity(ids.len());
         for splint_id in ids {
@@ -765,6 +772,7 @@ async fn run_live_multipane_window_inner(
                         .and_then(|pane| pane.last_incarnation),
                     image_cache.clone(),
                     pane_claims_initial_control(splint_id, dojo_model.default_focus),
+                    Some(notifications.clone()),
                 )
                 .await?,
             );
@@ -787,8 +795,7 @@ async fn run_live_multipane_window_inner(
         &factory,
         remote_display_identity.as_ref(),
         topology_settings_receiver.clone(),
-    )
-    .map(AbortOnDropTask::new);
+    );
     let local_endpoint = factory.is_local();
     let endpoint_id = factory.endpoint_id();
     let osc52_policies = config.osc52_policies();
@@ -796,7 +803,10 @@ async fn run_live_multipane_window_inner(
         .effective_renderer_backend()
         .unwrap_or(config.renderer_backend);
     let floating_splints = Vec::new();
-    let handoff_status = factory.handoff_status().clone();
+    // Only a local upgrade can relaunch the entire Window. SSH handoffs
+    // are gated by that endpoint's controllers and RemoteStatus, including
+    // when the original launch profile becomes a background tab.
+    let handoff_status = local_endpoint.then(|| factory.handoff_status().clone());
     let osc52 = factory.osc52().clone();
     let (layout_ledger, _window_anchor) = spawn_window_anchor(&factory, app_id.clone());
     let (forced_control_transfer, follows_remote_prompts) = forced_control_offer(
@@ -848,6 +858,8 @@ async fn run_live_multipane_window_inner(
         tasks,
         initial_transient_owner,
         restore,
+        notifications,
+        remote_consent,
     ));
     let result = tokio::task::spawn_blocking(move || {
         // The terminal binds a staged Window's surface for good.
@@ -861,12 +873,14 @@ async fn run_live_multipane_window_inner(
                 topology_updates: Some(topology_updates),
                 topology_commands: Some(topology_commands),
                 topology_settings: Some(topology_settings),
+                notification_focus: Some(notification_focus),
                 graphical_focus,
                 forced_control_transfer,
                 forced_control_follows_remote_prompts: follows_remote_prompts,
                 remote_display_identity,
                 optimistic_remote_splits,
                 local_endpoint,
+                restore_active_tab,
                 endpoint: endpoint_id,
                 osc52_policies,
                 floating_splints,
@@ -902,7 +916,7 @@ async fn run_live_multipane_window_inner(
                 explorer_current_marker: window_config.explorer_current_marker,
                 keymap: window_config.keymap,
                 prefix_timeout_ms: window_config.prefix_timeout_ms,
-                handoff_status: Some(handoff_status),
+                handoff_status,
                 osc52: Some(osc52),
                 layout_ledger,
                 ..WindowOptions::default()
@@ -999,6 +1013,8 @@ pub(super) async fn run_live_window(
     if let Some(controller_id) = controller_id {
         println!("Controller lease {controller_id} granted for live Splint");
     }
+    let notification_focus = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let notifications = DesktopNotificationHub::spawn(Arc::clone(&notification_focus));
     let (updates, receiver) = mpsc::channel(WINDOW_UPDATE_QUEUE);
     let _theme_watcher = AbortOnDropTask::new(tokio::spawn(watch_theme(
         config.theme_source(),
@@ -1064,6 +1080,7 @@ pub(super) async fn run_live_window(
             commands: Some(command_sender),
             authority,
             controlled: controller_id.is_some(),
+            notification_focus: Some(notification_focus),
             graphical_focus,
             forced_control_transfer,
             remote_display_identity,
@@ -1215,15 +1232,8 @@ pub(super) async fn run_live_window(
                             if let Some(sanitized) = splinterm_protocol::sanitize_terminal_notification(
                                 &notification.title,
                                 &notification.body,
-                            ) && updates
-                                .send(WindowUpdate::TerminalNotification(sanitized))
-                                .await
-                                .is_err()
-                            {
-                                let window_result =
-                                    window.await.context("Wayland window task failed")?;
-                                finish_controller(controller).await?;
-                                return window_result;
+                            ) {
+                                notifications.notify(&factory.endpoint_id(), splint_id, &sanitized);
                             }
                             last_sequence = sequence;
                         }

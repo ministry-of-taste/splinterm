@@ -55,6 +55,10 @@ pub enum GpuError {
         limit_bytes: usize,
     },
 
+    /// A draw would refer to a missing glyph, image or overlay.
+    #[error("GPU frame missing {0}")]
+    IncompleteFrame(&'static str),
+
     /// The swapchain surface was lost and must be abandoned or recreated.
     #[error("GPU surface was lost")]
     SurfaceLost,
@@ -104,6 +108,7 @@ impl GpuError {
                 | Self::NoHardwareAdapter
                 | Self::DeviceRequest(_)
                 | Self::UnsupportedSurfaceFormat
+                | Self::IncompleteFrame(_)
                 | Self::SurfaceLost
                 | Self::OutOfMemory
                 | Self::SurfaceOther(_)

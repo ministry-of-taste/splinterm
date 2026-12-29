@@ -552,9 +552,12 @@ The built-in application controls are:
 - **Synchronize-panes broadcast (`Ctrl+Shift+I`):** Strictly Window-local and
   scoped to the active Dojo tab. When enabled, keyboard input broadcasts
   **only** to visible tiled panes in that tab for which this Window **already**
-  holds the controller lease (it never silently acquires, reclaims, or forces
-  control). A persistent high-contrast warning banner and pane border tint
-  remain visible while active; broadcast automatically disengages on tab
+  holds the controller lease. Each pane receives keys and IME commits in its
+  own keyboard mode. Mouse reports, scrolling and pastes stay with the target
+  pane. When you turn broadcast off, background applications that requested
+  key releases receive them for held keys. A warning banner and border tint
+  identify the affected panes while broadcast is on.
+  Broadcast automatically disengages on tab
   switch, modal/copy/search open, handoff pause, or when one or fewer
   controlled panes remain.
 - **Compositor decorations:** On compositors that decline
@@ -738,7 +741,10 @@ queries are not injected into the terminal.
   under `$XDG_RUNTIME_DIR/splinterm/capture/`, opens the configured
   `[scrollback] editor` (or `$VISUAL`/`$EDITOR`, direct-argv validated, never
   `sh -c`) in a **local floating scratchpad pane**, and removes the temporary
-  file when the pane exits.
+  file when the pane exits. Local captures open in their originating Dojo.
+  For a remote capture the Window opens a fresh client-bound local workspace
+  and confirms its tab before creating the file. Existing local tabs stay
+  separate.
 
 The search box sits at the bottom left of the terminal area. Its frame holds
 the current match and the count (*2/17*), and its bottom edge its keys. The
@@ -1107,14 +1113,17 @@ cancelled" and resumes. A local Window that cannot take part is listed before
 the upgrade starts, and proceeding closes it; its terminals keep running and
 reopen from the Recent Dojos picker.
 
-A remote Window connected to the upgraded daemon shows "Reconnecting…" and
-reattaches every pane within about 30 seconds (see [Remote](remote.md)). If it
-cannot, it keeps its last screen, stays paused, and says "Lost connection to
-splinterd — reopen from the launcher"; its terminals may still be running. A
-local Window that has to reconnect this way, but whose client the package
-upgrade replaced, gives up at once: a fresh client must match the installed
-`splinterm` (or the client snapshot a live-upgraded daemon pinned), which a
-Window reopened from the launcher runs.
+After an SSH connection drops or the remote daemon upgrades, the affected
+tabs show **Reconnecting…**. Splinterm tries to reattach without prompting.
+If that fails, choose **Reconnect** in the affected tab or press Enter or
+`r` there. If the tab is still waiting for its first screen after a local
+upgrade, select **Reconnect PROFILE** in the tab strip. Other profiles remain
+usable. Input from before the disconnect is never replayed.
+
+If a local Window loses its connection after an upgrade replaced its
+executable and it cannot resume, reopen it from the launcher. A fresh
+client must match the installed `splinterm` or the client snapshot pinned
+by the upgraded daemon.
 
 ## Remote human use
 
@@ -1144,9 +1153,11 @@ as a pop-up and opens the chosen one in exactly one new Window.
 
 OpenSSH authenticates the human account. The graphical relay does not create a
 public daemon listener, and machine automation remains separately policy-scoped.
-Remote images are intentionally unavailable; forced takeover confirms in the
-remote Window itself.
-See [Remote access](remote.md).
+To open a profile as a tab in this Window, press `Ctrl+Shift+H`. Check the
+profile label before typing. The Window limit of 32 tabs includes local,
+remote, and reconnecting tabs. Remote images use the v2 graphical relay.
+For text-only sessions, set `images = no` under `[remote]`. Forced takeover
+requires confirmation in the remote Window. See [Remote access](remote.md).
 
 ## Configuration and troubleshooting
 

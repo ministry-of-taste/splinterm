@@ -252,8 +252,8 @@ use staged::{key_repeat_reaches_phase, phase_end_parks};
 #[cfg(test)]
 use tabs::DEFAULT_TAB_STRIP_LOGICAL_HEIGHT;
 use tabs::{
-    DojoTabView, TabKeyHitTarget, TabsState, tab_context_target, tab_strip_hit_test,
-    tab_strip_hit_test_key, tab_strip_logical_height, tab_text_maximum_cell_height,
+    DojoTabView, TabKeyHitTarget, TabsState, tab_strip_hit_test_key, tab_strip_logical_height,
+    tab_text_maximum_cell_height,
 };
 #[cfg(test)]
 use terminal_state::snapshot_is_newer;
@@ -605,15 +605,18 @@ fn pane_stream_has_terminal_notice(updates: &[WindowUpdate]) -> bool {
 /// false only when the topology queue closed.
 fn enqueue_exited_splints_unless_paused(
     handoff_paused: bool,
+    endpoint: &crate::endpoint::EndpointId,
     dojo_id: DojoId,
     lair_retention: LairRetention,
     pending: &mut HashSet<SplintId>,
     commands: &Sender<WindowTopologyCommand>,
 ) -> bool {
-    handoff_paused || enqueue_pending_exited_splints(dojo_id, lair_retention, pending, commands)
+    handoff_paused
+        || enqueue_pending_exited_splints(endpoint, dojo_id, lair_retention, pending, commands)
 }
 
 fn enqueue_pending_exited_splints(
+    endpoint: &crate::endpoint::EndpointId,
     dojo_id: DojoId,
     lair_retention: LairRetention,
     pending: &mut HashSet<SplintId>,
@@ -625,7 +628,9 @@ fn enqueue_pending_exited_splints(
     }
     let targets = pending.iter().copied().collect::<Vec<_>>();
     for target in targets {
-        match commands.try_send(WindowTopologyCommand::Close { dojo_id, target }) {
+        match commands.try_send(
+            WindowTopologyCommand::Close { dojo_id, target }.with_endpoint(endpoint.clone()),
+        ) {
             Ok(()) => {
                 pending.remove(&target);
             }
@@ -932,8 +937,7 @@ impl WaylandSession {
             options.renderer_backend,
             short_lived_dialog,
             options.capture.is_some(),
-            &self.connection,
-            window.wl_surface(),
+            &window,
             initial_width,
             initial_height,
         );
@@ -982,12 +986,12 @@ impl WaylandSession {
             background_effect_reconcile_schedule: BackgroundEffectReconcileSchedule::default(),
             background_effect_capabilities_received: false,
             background_effect_trace,
+            backend,
             window,
             pool,
             buffers: Vec::new(),
             backing: Vec::new(),
             gpu_overlay: Vec::new(),
-            backend,
             csd: csd::CsdState::default(),
             logical_width: initial_width,
             logical_height: initial_height,
@@ -1024,6 +1028,7 @@ impl WaylandSession {
             app.apply_clipboard_image_events();
             app.tick_cursor_blink(queue_handle)?;
             app.tick_agent_spinner(queue_handle)?;
+            app.tick_progress(queue_handle)?;
             app.tick_trusted_countdown(queue_handle);
             app.tick_reclaimed_notices(queue_handle)?;
             let Some(dispatch_timeout) = app.event_loop_dispatch_timeout() else {
@@ -1184,6 +1189,7 @@ fn assemble_app(
             status_bar: options.status_bar,
             hints_config: options.hints,
             progress_started_at: Instant::now(),
+            last_progress_tick: Instant::now(),
             painted_search_panel: None,
             painted_control_notices: Vec::new(),
             painted_floating_bounds: Vec::new(),
@@ -1203,6 +1209,7 @@ fn assemble_app(
             ime: ImeState::default(),
             reduced_motion: reduced_motion_requested(),
             keyboard_focused: false,
+            notification_focus: options.notification_focus,
             graphical_focus: options.graphical_focus,
             forced_control_transfer: options.forced_control_transfer,
             forced_control_follows_remote_prompts: options.forced_control_follows_remote_prompts,
@@ -1247,7 +1254,6 @@ fn assemble_app(
             osc52_policy: options.osc52_policy,
             osc52_policies: options.osc52_policies,
             osc52: options.osc52.take(),
-            local_endpoint: options.local_endpoint,
             image_request: None,
             palette_image_target: None,
             clipboard_tx,
@@ -1320,6 +1326,8 @@ fn assemble_app(
                 initial_dojo_id,
                 None,
             )),
+            primary_endpoint: options.endpoint.clone(),
+            restore_active_tab: options.restore_active_tab,
             active_endpoint: options.endpoint,
             active_identity: initial_identity,
             managed_tabs,
@@ -1363,6 +1371,7 @@ fn assemble_app(
             command_palette_reconcile_pending: false,
             dojo_prompt: None,
             dojo_prompt_explorer_target: None,
+            dojo_prompt_endpoint: None,
             dojo_prompt_layout: None,
             dojo_prompt_pressed: None,
             dojo_prompt_text_cache: SessionPickerTextCache::default(),
@@ -2287,9 +2296,9 @@ impl PaneView {
         }
     }
 
-    fn apply_background_pages(
+    fn apply_history_pages(
         &mut self,
-        pages: Vec<splinterm_protocol::ScrollbackPage>,
+        mut pages: Vec<splinterm_protocol::ScrollbackPage>,
     ) -> Result<bool> {
         self.history_page_pending = false;
         let pinned = self
@@ -2317,6 +2326,10 @@ impl PaneView {
             .first()
             .filter(|page| page.terminal_revision == snapshot.revision)
             .map(|page| (page.oldest_available_row_id, page.newest_available_row_id));
+        let links = pages
+            .iter_mut()
+            .flat_map(|page| std::mem::take(&mut page.hyperlinks))
+            .collect::<Vec<_>>();
         let mut older = pages
             .into_iter()
             .rev()
@@ -2340,6 +2353,7 @@ impl PaneView {
             return Ok(false);
         };
         snapshot.scrollback_rows = older;
+        snapshot.merge_retained_hyperlinks(links, self.scrollback_viewport.held_screen());
         snapshot.omitted_oldest_scrollback_rows = omitted_rows_before_cache(
             snapshot.oldest_available_scrollback_row_id,
             &snapshot.scrollback_rows,
@@ -2602,7 +2616,7 @@ impl PaneView {
                 self.clear_local_content_state();
                 Ok(BackgroundUpdateImpact::VISUAL)
             }
-            WindowUpdate::ScrollbackPages(pages) => Ok(if self.apply_background_pages(pages)? {
+            WindowUpdate::ScrollbackPages(pages) => Ok(if self.apply_history_pages(pages)? {
                 BackgroundUpdateImpact::FRAME
             } else {
                 BackgroundUpdateImpact::NONE
@@ -2819,14 +2833,15 @@ struct SurfaceState {
     background_effect_reconcile_schedule: BackgroundEffectReconcileSchedule,
     background_effect_capabilities_received: bool,
     background_effect_trace: bool,
+    // Tear down presentation before SCTK destroys the underlying surface.
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    backend: gpu::SurfaceBackend,
     window: Window,
     pool: SlotPool,
     buffers: Vec<ShmFrameBuffer>,
     backing: Vec<u8>,
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     gpu_overlay: Vec<u8>,
-    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
-    backend: gpu::SurfaceBackend,
     csd: csd::CsdState,
     logical_width: u32,
     logical_height: u32,
@@ -2915,6 +2930,7 @@ struct PresentationState {
     status_bar: crate::config::StatusBarConfig,
     hints_config: crate::hints::HintScannerConfig,
     progress_started_at: Instant,
+    last_progress_tick: Instant,
     /// Where the last committed frame drew the terminal search strip and its
     /// shadow, in buffer pixels; the next frame damages it if the strip
     /// closes or moves.
@@ -2970,6 +2986,7 @@ struct InputState {
     ime: ImeState,
     reduced_motion: bool,
     keyboard_focused: bool,
+    notification_focus: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     graphical_focus: Option<tokio::sync::watch::Sender<Option<SplintId>>>,
     forced_control_transfer: bool,
     forced_control_follows_remote_prompts: bool,
@@ -3019,7 +3036,6 @@ struct ClipboardState {
     /// The OSC 52 requests of this Window's panes, when its client routes
     /// them here.
     osc52: Option<Osc52Hub>,
-    local_endpoint: bool,
     image_request: Option<clipboard_image::ImageRequest>,
     palette_image_target: Option<FileDropTarget>,
     data_device: Option<DataDevice>,
@@ -3067,6 +3083,7 @@ struct ModalState {
     command_palette_reconcile_pending: bool,
     dojo_prompt: Option<DojoPromptUi>,
     dojo_prompt_explorer_target: Option<crate::ExplorerContextTarget>,
+    dojo_prompt_endpoint: Option<crate::endpoint::EndpointId>,
     dojo_prompt_layout: Option<DojoPromptLayout>,
     dojo_prompt_pressed: Option<TerminationDecision>,
     dojo_prompt_text_cache: SessionPickerTextCache,
@@ -3589,19 +3606,12 @@ fn try_topology_command_with_rollback(
     command: WindowTopologyCommand,
     rollback: impl FnOnce(SplintId, SplintId) -> Result<()>,
 ) -> Result<()> {
-    let pending_split = match &command {
-        WindowTopologyCommand::Split {
-            target,
-            pending: Some(pending),
-            ..
-        } => Some((*target, *pending)),
-        _ => None,
-    };
+    let pending_split = command.pending_split();
     let result = commands
         .context("topology command queue is unavailable")
         .and_then(|commands| try_topology_command(commands, command));
     if let Err(error) = result {
-        if let Some((target, pending)) = pending_split {
+        if let Some((_, target, pending)) = pending_split {
             rollback(target, pending)
                 .context("failed to roll back unsent remote split placeholder")?;
         }
@@ -3961,6 +3971,8 @@ fn restart_cursor_blink(
 fn cursor_blink_enabled(reduced_motion: bool, focused: bool, modes: TerminalInputModes) -> bool {
     !reduced_motion && focused && modes.cursor_visible && modes.cursor_blink
 }
+
+const PROGRESS_TICK_INTERVAL: Duration = Duration::from_millis(50);
 
 fn event_loop_timeout(
     exiting: bool,
@@ -4619,12 +4631,35 @@ fn is_pending_remote_splint(pending: &HashMap<SplintId, SplintId>, splint_id: Sp
     pending.values().any(|candidate| *candidate == splint_id)
 }
 
+fn captured_tab_splints(
+    pane: &PaneView,
+    inactive: &[PaneView],
+    floating: &[splinterm_core::FloatingSplint],
+) -> Vec<(SplintId, u64)> {
+    std::iter::once(pane)
+        .chain(inactive)
+        .filter_map(|pane| {
+            let snapshot = pane.snapshot.as_ref()?;
+            (!floating
+                .iter()
+                .any(|entry| entry.splint.id == snapshot.splint_id))
+            .then_some((snapshot.splint_id, snapshot.incarnation))
+        })
+        .chain(
+            floating
+                .iter()
+                .filter_map(|entry| Some((entry.splint.id, entry.splint.last_incarnation?))),
+        )
+        .collect()
+}
+
 /// The Splint and axis a command would split, looking through an Explorer
 /// context wrapper, so every split path can be admitted the same way.
 fn split_request(command: &WindowTopologyCommand) -> Option<(SplintId, Axis)> {
     match command {
         WindowTopologyCommand::Split { target, axis, .. } => Some((*target, *axis)),
-        WindowTopologyCommand::ExplorerContext { command, .. } => split_request(command),
+        WindowTopologyCommand::ExplorerContext { command, .. }
+        | WindowTopologyCommand::Endpoint { command, .. } => split_request(command),
         _ => None,
     }
 }
@@ -5208,6 +5243,9 @@ impl App {
     fn remove_tab_locally_key(&mut self, key: &crate::tab::WindowTabKey) -> Result<bool> {
         let mut changed = false;
         self.tab_state.pending_remote_tabs.remove(key);
+        if self.tab_state.restore_active_tab.as_ref() == Some(key) {
+            self.tab_state.restore_active_tab = None;
+        }
         if self.tab_state.active_tab_key() == *key {
             if let Some(selected) = self.tab_after_close_key(key) {
                 changed |= self.activate_tab_key(&selected)?;
@@ -5216,6 +5254,15 @@ impl App {
             }
         }
         let mut removed = self.tab_state.tabs.close_key(key);
+        if !self
+            .tab_state
+            .tabs
+            .iter()
+            .any(|tab| tab.endpoint == key.endpoint)
+        {
+            self.tab_state.agent.remove_endpoint(&key.endpoint);
+            self.tab_state.remote_statuses.remove(&key.endpoint);
+        }
         let removal_action = final_tab_removal_action(
             removed.is_some(),
             self.tab_state.tabs.len(),
@@ -5266,22 +5313,6 @@ impl App {
             .iter()
             .find(|tab| tab.key() != *key && tab.value.is_some())
             .map(crate::tab::DojoTab::key)
-    }
-
-    fn activate_tab(&mut self, dojo_id: DojoId) -> Result<bool> {
-        let key = self
-            .tab_state
-            .tabs
-            .get_by_key(&crate::tab::WindowTabKey::new(
-                self.tab_state.active_endpoint.clone(),
-                dojo_id,
-            ))
-            .or_else(|| self.tab_state.tabs.get(dojo_id))
-            .map_or_else(
-                || crate::tab::WindowTabKey::new(self.tab_state.active_endpoint.clone(), dojo_id),
-                crate::tab::DojoTab::key,
-            );
-        self.activate_tab_key(&key)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -5338,11 +5369,11 @@ impl App {
                 next.dirty_inactive_panes,
             ),
         };
-        self.tab_state
-            .tabs
-            .get_by_key_mut(&previous_key)
-            .context("previous Dojo tab disappeared")?
-            .value = Some(previous);
+        // Only pending SSH placeholders may have remained when the previous
+        // tab was closed. In that case its stale view is no longer a tab.
+        if let Some(tab) = self.tab_state.tabs.get_by_key_mut(&previous_key) {
+            tab.value = Some(previous);
+        }
         anyhow::ensure!(
             self.tab_state.tabs.activate_key(key),
             "activated Dojo tab is absent"
@@ -6415,7 +6446,7 @@ impl App {
         for _ in 0..count {
             batch.extend_from_slice(&report);
         }
-        self.send_command(WindowCommand::Input(batch));
+        self.send_input(batch);
         Ok(WheelOutcome::Application {
             reports: count,
             bytes,
@@ -6965,7 +6996,16 @@ impl App {
         terminal_input_blocked(
             self.modal.input_modal_open(),
             self.modal.trusted_consent.is_some(),
-            self.handoff_paused(),
+            self.handoff_paused()
+                || self
+                    .tab_state
+                    .endpoint_reconnecting(&self.tab_state.active_endpoint)
+                || (self.tab_state.managed_tabs
+                    && self
+                        .tab_state
+                        .tabs
+                        .get_by_key(&self.tab_state.active_tab_key())
+                        .is_none()),
         )
     }
 
@@ -7315,7 +7355,7 @@ impl App {
                             return;
                         }
                         let key = image_paste_key(self.panes.input_modes());
-                        self.send_command(WindowCommand::Input(key));
+                        self.send_input(key);
                         return;
                     }
                     PasteOffer::NoText => {
@@ -7539,7 +7579,7 @@ impl App {
                     sgr,
                 )
             {
-                self.send_command(WindowCommand::Input(report));
+                self.send_input(report);
             }
         }
         if self.panes.pane.selecting {
@@ -7629,34 +7669,32 @@ impl App {
             .tab_state
             .tabs
             .iter()
-            .position(|tab| tab.dojo_id == active_dojo_id)
+            .position(|tab| tab.key() == self.tab_state.active_tab_key())
             .context("active Dojo is missing from the Window tab set")?;
         self.clipboard.palette_image_target = self.clipboard_image_target().ok();
+        let dojo_splints = captured_tab_splints(
+            &self.panes.pane,
+            &self.panes.inactive_panes,
+            &self.panes.floating,
+        );
         self.modal.command_palette = Some(CommandPaletteUi::new(CommandPaletteContext {
             lair_id: self.tab_state.active_identity.lair_id,
             lair_retention: self.tab_state.active_identity.lair_retention,
             dojo_id: active_dojo_id,
             dojo_name: self.tab_state.active_identity.dojo_name.clone(),
-            pane_count: 1_usize.saturating_add(self.panes.inactive_panes.len()),
+            pane_count: dojo_splints.len(),
             splint_id,
-            dojo_splints: std::iter::once(&self.panes.pane)
-                .chain(self.panes.inactive_panes.iter())
-                .filter_map(|pane| {
-                    pane.snapshot
-                        .as_ref()
-                        .map(|snapshot| (snapshot.splint_id, snapshot.incarnation))
-                })
-                .collect(),
-            other_dojo_ids: self
+            dojo_splints,
+            other_tabs: self
                 .tab_state
                 .tabs
-                .iter()
-                .filter_map(|tab| (tab.dojo_id != active_dojo_id).then_some(tab.dojo_id))
-                .collect(),
-            previous_dojo_id: multiple_tabs
-                .then(|| self.tab_state.tabs.previous())
+                .other_keys(&self.tab_state.active_tab_key()),
+            previous_tab: multiple_tabs
+                .then(|| self.tab_state.tabs.previous_key())
                 .flatten(),
-            next_dojo_id: multiple_tabs.then(|| self.tab_state.tabs.next()).flatten(),
+            next_tab: multiple_tabs
+                .then(|| self.tab_state.tabs.next_key())
+                .flatten(),
             tab_move: CommandTabMoveAvailability::from_edges(
                 active_tab_index > 0,
                 active_tab_index + 1 < self.tab_state.tabs.len(),
@@ -7678,7 +7716,10 @@ impl App {
             revoke_all_available: self.access.revoke_all_available(),
             access_waiting: self.access.waiting(),
             pending_transfer_id: self.panes.pane.pending_control_transfer,
-            agent_status_incarnation: self.tab_state.agent.clearable_incarnation(splint_id),
+            agent_status_incarnation: self
+                .tab_state
+                .agent
+                .clearable_incarnation(&self.tab_state.active_endpoint, splint_id),
         }));
         let paused = self.handoff_paused();
         if let Some(palette) = self.modal.command_palette.as_mut() {
@@ -8002,6 +8043,14 @@ impl App {
             self.presentation.full_redraw = true;
             return true;
         }
+        let Some(endpoint) = self.explorer.decision_endpoint(decision) else {
+            self.explorer.set_notice(
+                "The selected workspace is ambiguous or stale. Refresh or use the profile's tab.",
+            );
+            self.presentation.full_redraw = true;
+            return true;
+        };
+        let command = command.with_endpoint(endpoint);
         if !returns_focus || !self.begin_lair_explorer_action(decision) {
             return false;
         }
@@ -8324,6 +8373,7 @@ impl App {
             return None;
         }
         let view = self.explorer.view()?;
+        let (endpoint, _) = view.action_origin(node)?;
         let pane_controlled = match node {
             NavigationNodeId::Splint {
                 dojo_id, splint_id, ..
@@ -8343,14 +8393,15 @@ impl App {
                                 && Some(snapshot.incarnation) == incarnation
                         })
                 };
-                if self.tab_state.active_dojo_id() == dojo_id {
+                let key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
+                if self.tab_state.active_tab_key() == key {
                     std::iter::once(&self.panes.pane)
                         .chain(self.panes.inactive_panes.iter())
                         .any(controlled)
                 } else {
                     self.tab_state
                         .tabs
-                        .get(dojo_id)
+                        .get_by_key(&key)
                         .and_then(|tab| tab.value.as_ref())
                         .is_some_and(|view| {
                             std::iter::once(&view.pane)
@@ -8361,10 +8412,20 @@ impl App {
             }
             _ => false,
         };
+        let source = if *endpoint == self.tab_state.active_endpoint {
+            self.focused_cwd_source().ok()
+        } else {
+            self.tab_state
+                .tabs
+                .iter()
+                .filter(|tab| tab.endpoint == *endpoint)
+                .filter_map(|tab| tab.value.as_ref())
+                .find_map(|view| view.layout.as_ref().map(LayoutNode::first_splint_id))
+        };
         TabContextMenuUi::for_explorer(
             view,
             node,
-            self.focused_cwd_source().ok(),
+            source,
             pane_controlled,
             self.tab_state.tabs.len() < crate::tab::MAX_WINDOW_TABS,
         )
@@ -8375,62 +8436,69 @@ impl App {
         node: NavigationNodeId,
         anchor: (f64, f64),
     ) -> Result<()> {
-        let menu = self
-            .explorer_context_menu(node)
-            .context("Explorer menu target is unavailable")?;
+        let Some(menu) = self.explorer_context_menu(node) else {
+            self.explorer
+                .set_notice("This row is unavailable or ambiguous. Use the tab for this profile.");
+            self.presentation.full_redraw = true;
+            return Ok(());
+        };
         self.show_context_menu(menu, anchor)
     }
 
-    fn show_tab_context_menu(&mut self, dojo_id: DojoId, anchor: (f64, f64)) -> Result<()> {
+    fn show_tab_context_menu(
+        &mut self,
+        key: &crate::tab::WindowTabKey,
+        anchor: (f64, f64),
+    ) -> Result<()> {
         let identity = self
             .tab_state
-            .tab_identity(dojo_id)
+            .tab_identity_by_key(key)
             .cloned()
             .context("tab menu target is unavailable")?;
-        let active = self.tab_state.active_dojo_id() == dojo_id;
-        let splints = if active {
-            std::iter::once(&self.panes.pane)
-                .chain(self.panes.inactive_panes.iter())
-                .filter_map(|pane| {
-                    pane.snapshot
-                        .as_ref()
-                        .map(|snapshot| (snapshot.splint_id, snapshot.incarnation))
-                })
-                .collect::<Vec<_>>()
+        let active = self.tab_state.active_tab_key() == *key;
+        let (pane, inactive, floats, layout) = if active {
+            (
+                &self.panes.pane,
+                &self.panes.inactive_panes,
+                &self.panes.floating,
+                &self.panes.layout,
+            )
         } else {
-            self.tab_state
+            let view = self
+                .tab_state
                 .tabs
-                .get(dojo_id)
+                .get_by_key(key)
                 .and_then(|tab| tab.value.as_ref())
-                .map_or_else(Vec::new, |view| {
-                    std::iter::once(&view.pane)
-                        .chain(view.inactive_panes.iter())
-                        .filter_map(|pane| {
-                            pane.snapshot
-                                .as_ref()
-                                .map(|snapshot| (snapshot.splint_id, snapshot.incarnation))
-                        })
-                        .collect()
-                })
+                .context("tab menu view is unavailable")?;
+            (
+                &view.pane,
+                &view.inactive_panes,
+                &view.floating,
+                &view.layout,
+            )
         };
-        let pane_count = splints.len();
-        let other_dojo_ids = self
-            .tab_state
-            .tabs
-            .iter()
-            .filter_map(|tab| (tab.dojo_id != dojo_id).then_some(tab.dojo_id))
-            .collect();
+        let layout = layout.as_ref().context("tab menu has no layout")?;
+        let source_splint_id = pane
+            .snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.splint_id)
+            .filter(|id| layout.find_splint(*id).is_some())
+            .unwrap_or_else(|| layout.first_splint_id());
+        let splints = captured_tab_splints(pane, inactive, floats);
         self.show_context_menu(
-            TabContextMenuUi::new(TabMenuContext {
-                lair_id: identity.lair_id,
-                source_splint_id: self.focused_cwd_source()?,
-                dojo_id,
-                dojo_name: identity.dojo_name,
-                pane_count,
-                splints,
-                active,
-                other_dojo_ids,
-            }),
+            TabContextMenuUi::new(
+                key.endpoint.clone(),
+                TabMenuContext {
+                    lair_id: identity.lair_id,
+                    source_splint_id,
+                    dojo_id: key.dojo_id,
+                    dojo_name: identity.dojo_name,
+                    pane_count: splints.len(),
+                    splints,
+                    active,
+                    other_tabs: self.tab_state.tabs.other_keys(key),
+                },
+            ),
             anchor,
         )
     }
@@ -8513,98 +8581,52 @@ impl App {
     }
 
     fn execute_tab_context_menu(&mut self, action: TabMenuActionId) {
-        if let Some(target) = self
-            .modal
-            .tab_context_menu
-            .as_ref()
-            .and_then(TabContextMenuUi::explorer_target)
-            && !self.explorer_context_menu(target.node).is_some_and(|menu| {
-                menu.explorer_target() == Some(target) && menu.action_enabled(action)
-            })
+        let Some(menu) = self.modal.tab_context_menu.as_ref() else {
+            return;
+        };
+        let endpoint = menu.endpoint.clone();
+        if let Some(target) = menu.explorer_target()
+            && !self
+                .explorer_context_menu(target.node)
+                .is_some_and(|current| {
+                    current.endpoint == endpoint
+                        && current.explorer_target() == Some(target)
+                        && current.action_enabled(action)
+                })
         {
             self.close_tab_context_menu();
             self.explorer
                 .set_notice("Menu target changed; reopen its menu and try again");
             return;
         }
-        let Some(dispatch) = self
-            .modal
-            .tab_context_menu
-            .as_ref()
-            .and_then(|menu| menu.dispatch(action))
-        else {
+        let Some(dispatch) = menu.dispatch(action) else {
             return;
         };
         self.close_tab_context_menu();
         let result = match dispatch {
-            TabMenuDispatch::Topology(mut command) => {
-                if let Some((target, axis)) = split_request(&command)
-                    && !self.admit_split(target, axis)
-                {
-                    self.explorer
-                        .set_notice("Split refused: the new pane would not fit in this Window");
-                    return;
-                }
-                let mut navigates = false;
-                if let WindowTopologyCommand::ExplorerContext { target, command } = &mut command
-                    && matches!(
-                        command.as_ref(),
-                        WindowTopologyCommand::OpenDojo { .. }
-                            | WindowTopologyCommand::FocusSplint { .. }
-                    )
-                {
-                    let Some(decision) = self.explorer.activation_decision(target.node) else {
-                        return;
-                    };
-                    if !self.begin_lair_explorer_action(decision) {
-                        return;
-                    }
-                    // The selection and the footer's status follow the row
-                    // the menu acted on, as a click or Enter on it does.
-                    self.explorer.select_activated(target.node);
-                    navigates = true;
-                    if let WindowTopologyCommand::OpenDojo {
-                        target,
-                        explorer_target,
-                    } = command.as_mut()
-                    {
-                        *explorer_target = Some(crate::LairExplorerActivationTarget::Dojo(*target));
-                    }
-                }
-                let requests_prompt = matches!(
-                    &command,
-                    WindowTopologyCommand::RequestLairPrompt { .. }
-                ) || matches!(&command, WindowTopologyCommand::ExplorerContext { command, .. } if matches!(command.as_ref(), WindowTopologyCommand::RequestLairPrompt { .. } | WindowTopologyCommand::RequestDojoPrompt { .. }));
-                if requests_prompt {
-                    self.modal.session_picker_requested = true;
-                    self.modal.session_picker_retry_command = None;
-                }
-                self.send_topology_command(command).inspect_err(|_| {
-                    if requests_prompt {
-                        self.modal.session_picker_requested = false;
-                    }
-                    if navigates {
-                        self.tab_state.session_switch_pending = false;
-                        self.explorer.mark_disconnected();
-                    }
-                })
-            }
+            TabMenuDispatch::Topology(command) => self.send_tab_menu_command(endpoint, command),
             TabMenuDispatch::Rename(target) => {
-                self.show_dojo_prompt(DojoPromptUi::rename(
-                    target.dojo_id,
-                    target.name,
-                    target.pane_count,
-                    target.splints,
-                ));
+                self.show_dojo_prompt_for(
+                    endpoint,
+                    DojoPromptUi::rename(
+                        target.dojo_id,
+                        target.name,
+                        target.pane_count,
+                        target.splints,
+                    ),
+                );
                 Ok(())
             }
             TabMenuDispatch::ConfirmTermination(target) => {
-                self.show_dojo_prompt(DojoPromptUi::terminate(
-                    target.dojo_id,
-                    target.name,
-                    target.pane_count,
-                    target.splints,
-                ));
+                self.show_dojo_prompt_for(
+                    endpoint,
+                    DojoPromptUi::terminate(
+                        target.dojo_id,
+                        target.name,
+                        target.pane_count,
+                        target.splints,
+                    ),
+                );
                 Ok(())
             }
         };
@@ -8615,16 +8637,76 @@ impl App {
         }
     }
 
+    fn send_tab_menu_command(
+        &mut self,
+        endpoint: crate::endpoint::EndpointId,
+        mut command: WindowTopologyCommand,
+    ) -> Result<()> {
+        if endpoint == self.tab_state.active_endpoint
+            && let Some((target, axis)) = split_request(&command)
+            && !self.admit_split(target, axis)
+        {
+            self.explorer
+                .set_notice("Split refused: the new pane would not fit in this Window");
+            return Ok(());
+        }
+        let mut navigates = false;
+        if let WindowTopologyCommand::ExplorerContext { target, command } = &mut command
+            && matches!(
+                command.as_ref(),
+                WindowTopologyCommand::OpenDojo { .. } | WindowTopologyCommand::FocusSplint { .. }
+            )
+        {
+            let Some(decision) = self.explorer.activation_decision(target.node) else {
+                return Ok(());
+            };
+            if !self.begin_lair_explorer_action(decision) {
+                return Ok(());
+            }
+            // The selection and the footer's status follow the row
+            // the menu acted on, as a click or Enter on it does.
+            self.explorer.select_activated(target.node);
+            navigates = true;
+            if let WindowTopologyCommand::OpenDojo {
+                target,
+                explorer_target,
+            } = command.as_mut()
+            {
+                *explorer_target = Some(crate::LairExplorerActivationTarget::Dojo(*target));
+            }
+        }
+        let action = match &command {
+            WindowTopologyCommand::ExplorerContext { command, .. } => command.as_ref(),
+            other => other,
+        };
+        let requests_prompt = matches!(
+            action,
+            WindowTopologyCommand::RequestLairPrompt { .. }
+                | WindowTopologyCommand::RequestDojoPrompt { .. }
+        );
+        if requests_prompt {
+            self.modal.session_picker_requested = true;
+            self.modal.session_picker_retry_command = None;
+        }
+        self.send_topology_command(command.with_endpoint(endpoint))
+            .inspect_err(|_| {
+                if requests_prompt {
+                    self.modal.session_picker_requested = false;
+                }
+                if navigates {
+                    self.tab_state.session_switch_pending = false;
+                    self.explorer.mark_disconnected();
+                }
+            })
+    }
+
     fn show_current_dojo_prompt(&mut self, terminate: bool) {
         let dojo_id = self.tab_state.active_dojo_id();
-        let splints = std::iter::once(&self.panes.pane)
-            .chain(self.panes.inactive_panes.iter())
-            .filter_map(|pane| {
-                pane.snapshot
-                    .as_ref()
-                    .map(|snapshot| (snapshot.splint_id, snapshot.incarnation))
-            })
-            .collect::<Vec<_>>();
+        let splints = captured_tab_splints(
+            &self.panes.pane,
+            &self.panes.inactive_panes,
+            &self.panes.floating,
+        );
         let name = self.tab_state.active_identity.dojo_name.clone();
         let pane_count = splints.len();
         let prompt = if terminate {
@@ -8636,6 +8718,15 @@ impl App {
     }
 
     fn show_dojo_prompt(&mut self, prompt: DojoPromptUi) {
+        self.show_dojo_prompt_for(self.tab_state.active_endpoint.clone(), prompt);
+    }
+
+    fn show_dojo_prompt_for(
+        &mut self,
+        endpoint: crate::endpoint::EndpointId,
+        prompt: DojoPromptUi,
+    ) {
+        self.modal.dojo_prompt_endpoint = Some(endpoint);
         self.modal.dojo_prompt_explorer_target = None;
         self.input.prefix_state.clear();
         self.input.input_generation = self.input.input_generation.saturating_add(1);
@@ -8659,6 +8750,7 @@ impl App {
     }
 
     fn close_dojo_prompt(&mut self) -> bool {
+        self.modal.dojo_prompt_endpoint = None;
         self.modal.dojo_prompt_explorer_target = None;
         if self.modal.dojo_prompt.take().is_none() {
             return false;
@@ -8716,6 +8808,9 @@ impl App {
         {
             return;
         }
+        let Some(endpoint) = self.modal.dojo_prompt_endpoint.clone() else {
+            return;
+        };
         let restoring = matches!(command, Some(WindowTopologyCommand::RestoreLayout(_)));
         let command = command.map(|command| match self.modal.dojo_prompt_explorer_target {
             Some(target) => target.command(command),
@@ -8759,7 +8854,10 @@ impl App {
                         .get_or_insert(WindowTopologyCommand::RequestSessionPicker);
                 }
             }
-            if self.send_topology_command(command).is_err() {
+            if self
+                .send_topology_command(command.with_endpoint(endpoint))
+                .is_err()
+            {
                 if restoring {
                     self.tab_state.session_switch_pending = false;
                     if self.explorer.visible() {
@@ -8895,6 +8993,7 @@ impl App {
         }
         self.modal.session_picker = None;
         self.modal.remote_profiles = None;
+        self.modal.remote_profile_open_in_tab = false;
         self.modal.selector_kind = None;
         self.modal.session_picker_targets.clear();
         self.modal.session_picker_creation_target = None;
@@ -8909,6 +9008,25 @@ impl App {
     }
 
     fn send_topology_command(&mut self, command: WindowTopologyCommand) -> Result<()> {
+        // Pending restores have no frontend to swap in. Remember this user's
+        // selection and let a failed tab's Reconnect label start a manual retry.
+        if let WindowTopologyCommand::Endpoint {
+            endpoint,
+            command: inner,
+        } = &command
+            && let WindowTopologyCommand::ActivateTab { dojo_id } = inner.as_ref()
+        {
+            let key = crate::tab::WindowTabKey::new(endpoint.clone(), *dojo_id);
+            if self.tab_state.pending_remote_tabs.contains_key(&key) {
+                if let Some(retry) =
+                    tabs::pending_tab_action(&key, self.tab_state.remote_status(endpoint))
+                {
+                    self.send_topology_command(retry)?;
+                }
+                self.tab_state.restore_active_tab = Some(key);
+                return Ok(());
+            }
+        }
         // The final gate for every entry point, since a menu, picker, or
         // prompt opened before the pause can still dispatch.
         if self.handoff_paused() && command.paused_during_handoff() {
@@ -8925,16 +9043,23 @@ impl App {
             // Visual tab switching needs no daemon and keeps working
             // (operator decision 1): it happens here at once, and the
             // topology manager's tab order follows once it listens again.
-            if let Some(dojo_id) = handoff::tab_switch_while_disconnected(&command) {
-                if self.activate_tab(dojo_id)? && self.surface.configured {
+            let (requested, inner) = command.unwrap_endpoint();
+            let endpoint = requested.unwrap_or_else(|| self.tab_state.active_endpoint.clone());
+            if let Some(dojo_id) = handoff::tab_switch_while_disconnected(&inner) {
+                let key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
+                if self.tab_state.tab_identity_by_key(&key).is_none() {
+                    return Ok(());
+                }
+                self.tab_state.restore_active_tab = None;
+                if self.activate_tab_key(&key)? && self.surface.configured {
                     self.scheduling.redraw_pending = true;
                 }
                 if let Some(commands) = &self.tab_state.topology_commands {
-                    let _ = commands.try_send(command);
+                    let _ = commands.try_send(inner.with_endpoint(endpoint));
                 }
                 return Ok(());
             }
-            self.drop_topology_command_for_handoff(&command);
+            self.drop_topology_command_for_handoff(&inner);
             return Ok(());
         }
         self.cancel_clipboard_image();
@@ -8943,6 +9068,8 @@ impl App {
         if let Some(request) = session_picker_retry_request(&command) {
             self.modal.session_picker_retry_command = Some(request);
         }
+        let changes_selection = command.changes_tab_selection();
+        let command = command.for_active_endpoint(&self.tab_state.active_endpoint);
         let commands = self.tab_state.topology_commands.clone();
         let sent =
             try_topology_command_with_rollback(commands.as_ref(), command, |target, pending| {
@@ -8955,31 +9082,13 @@ impl App {
         {
             self.scheduling.note_busy(error);
         }
+        if sent.is_ok() && changes_selection {
+            self.tab_state.restore_active_tab = None;
+        }
         sent
     }
 
     fn send_command(&mut self, command: WindowCommand) {
-        if let WindowCommand::Input(bytes) = command {
-            // Keys and IME commits reach the PTY through here; pastes go
-            // through `send_input` and file drops through the drop target
-            // check. All three share `pty_input_blocked`.
-            if !self.pty_input_blocked() {
-                self.reconcile_sync_input();
-                if self.input.sync_input.is_active() {
-                    let targets = self.sync_broadcast_targets();
-                    if targets.len() >= 2 {
-                        for (_, commands) in targets {
-                            self.queue_terminal_input_for(Some(&commands), bytes.clone());
-                        }
-                        return;
-                    }
-                    self.input.sync_input.disengage();
-                    self.presentation.full_redraw = true;
-                }
-                self.queue_terminal_input(bytes);
-            }
-            return;
-        }
         let Some(commands) = &self.panes.pane.commands else {
             return;
         };
@@ -9092,7 +9201,8 @@ impl App {
     fn sync_graphical_focus(&self) {
         update_graphical_focus_watch(
             self.input.graphical_focus.as_ref(),
-            self.input.keyboard_focused,
+            self.input.keyboard_focused
+                && self.tab_state.active_endpoint == self.tab_state.primary_endpoint,
             self.panes.focused_splint(),
         );
     }
@@ -9104,6 +9214,9 @@ impl App {
             self.cancel_pane_reclaims();
         }
         self.input.keyboard_focused = focused;
+        if let Some(signal) = &self.input.notification_focus {
+            signal.store(focused, std::sync::atomic::Ordering::Release);
+        }
         self.input.ime.focused = focused;
         self.sync_graphical_focus();
         if !focused && self.input.ime.entered {
@@ -9727,7 +9840,7 @@ impl App {
                         (button, pressed_target.clone())
                     {
                         return Ok(consume_context_menu_request(|| {
-                            self.show_tab_context_menu(key.dojo_id, event.position)
+                            self.show_tab_context_menu(&key, event.position)
                         }));
                     }
                     let command = match (button, pressed_target) {
@@ -9930,15 +10043,15 @@ impl App {
             .tab_state
             .tab_strip_layout
             .as_ref()
-            .and_then(|layout| tab_strip_hit_test(layout, position))
-            .and_then(tab_context_target);
+            .and_then(|layout| tab_strip_hit_test_key(layout, position))
+            .and_then(TabKeyHitTarget::context_target);
         let explorer_target = self
             .presentation
             .explorer_layout
             .as_ref()
             .and_then(|layout| lair_explorer_hit_test(layout, position))
             .and_then(|node| self.explorer_context_menu(node))
-            .and_then(|menu| menu.explorer_target());
+            .and_then(|menu| menu.explorer_target().map(|target| (menu.endpoint, target)));
         tab_menu_right_press(tab_target, explorer_target)
     }
 
@@ -9973,7 +10086,7 @@ impl App {
                 target @ (TabMenuRightPress::Retarget(_)
                 | TabMenuRightPress::RetargetExplorer(_)) => {
                     self.modal.tab_context_menu_pressed = None;
-                    if self.modal.tab_context_menu_retarget != Some(target) {
+                    if self.modal.tab_context_menu_retarget.as_ref() != Some(&target) {
                         self.modal.tab_context_menu_retarget = Some(target);
                         changed = true;
                     }
@@ -10027,10 +10140,10 @@ impl App {
         }
         if let Some(target) = retarget {
             let result = match target {
-                TabMenuRightPress::Retarget(dojo_id) => {
-                    self.show_tab_context_menu(dojo_id, event.position)
+                TabMenuRightPress::Retarget(key) => {
+                    self.show_tab_context_menu(&key, event.position)
                 }
-                TabMenuRightPress::RetargetExplorer(target) => {
+                TabMenuRightPress::RetargetExplorer((_, target)) => {
                     self.show_explorer_context_menu(target.node, event.position)
                 }
                 TabMenuRightPress::Dismiss => unreachable!("dismissal does not retain a press"),
@@ -10845,7 +10958,7 @@ impl App {
                 .as_deref()
                 .or(Some(&snapshot.title)),
             self.panes.pane.controller_active && self.presentation.title.controller_label,
-            self.clipboard.local_endpoint,
+            self.tab_state.active_endpoint.is_local(),
             &self.panes.pane.authority,
             // It names the bound keys, as the pane's notice does.
             control_transfer.as_deref(),
@@ -11506,22 +11619,6 @@ impl App {
     }
 
     fn terminal_key(&mut self, event: &KeyEvent, kind: input::kitty::Kind) {
-        if self.pty_input_blocked()
-            || self.consent_or_picker_open()
-            || self.explorer.focused()
-            || self.panes.pane.search.input.is_some()
-            || self.scheduling.parked.is_some()
-        {
-            return;
-        }
-        let Some(commands) = self.panes.pane.commands.as_ref() else {
-            return;
-        };
-        let target = input::terminal_keys::Target {
-            commands,
-            generation: self.input.input_generation,
-            modes: self.panes.input_modes(),
-        };
         let composing =
             self.input.ime.composing() && !self.input.modifiers.ctrl && !self.input.modifiers.alt;
         // SCTK supplies text on its repeat timer but omits it on a
@@ -11537,14 +11634,65 @@ impl App {
         } else {
             event.utf8.as_deref()
         };
+        self.dispatch_keyboard_input(input::terminal_keys::KeyboardInput::Key(event, kind, utf8));
+    }
+
+    fn dispatch_keyboard_input(&mut self, input: input::terminal_keys::KeyboardInput<'_>) {
+        if self.pty_input_blocked()
+            || self.consent_or_picker_open()
+            || self.explorer.focused()
+            || self.panes.pane.search.input.is_some()
+            || self.scheduling.parked.is_some()
+        {
+            return;
+        }
+        if self.input.sync_input.is_active() {
+            self.reconcile_sync_input();
+            let panes = self.sync_broadcast_targets();
+            if panes.len() >= 2 {
+                let targets: Vec<_> = panes
+                    .iter()
+                    .map(|(_, commands, modes)| input::terminal_keys::Target {
+                        commands,
+                        generation: self.input.input_generation,
+                        modes: *modes,
+                    })
+                    .collect();
+                // Earlier single-pane input must precede this broadcast.
+                let ready =
+                    try_flush_pending_terminal_input(&mut self.input.pending_terminal_input);
+                if !ready
+                    || !input.broadcast(
+                        &mut self.input.terminal_keys,
+                        self.input.modifiers,
+                        &targets,
+                    )
+                {
+                    input.forget(&mut self.input.terminal_keys);
+                    self.window_notice(INPUT_DROPPED_NOTICE);
+                }
+                return;
+            }
+            self.input.sync_input.disengage();
+            self.presentation.full_redraw = true;
+            input.forget(&mut self.input.terminal_keys);
+            self.window_notice(INPUT_DROPPED_NOTICE);
+            return;
+        }
+        let Some(commands) = self.panes.pane.commands.as_ref() else {
+            return;
+        };
+        let target = input::terminal_keys::Target {
+            commands,
+            generation: self.input.input_generation,
+            modes: self.panes.input_modes(),
+        };
         if let Some(bytes) =
-            self.input
-                .terminal_keys
-                .encode(event, kind, utf8, self.input.modifiers, &target)
+            input.encode(&mut self.input.terminal_keys, self.input.modifiers, &target)
         {
             self.queue_terminal_input(bytes);
             if self.input.terminal_input_saturated {
-                self.input.terminal_keys.forget(event.raw_code);
+                input.forget(&mut self.input.terminal_keys);
             }
         }
     }
@@ -11944,7 +12092,7 @@ impl App {
             !self.modal.inline_picker_open(),
             "topology replacement arrived while the Dojo picker was open"
         );
-        let removed = removed.into_iter().collect::<HashSet<_>>();
+        let removed = tabs::retired_tiles(&layout, removed, &self.panes.pending_remote_splits);
         let mut prepared = Vec::with_capacity(added.len());
         for mut pane in added {
             apply_theme(&mut pane.snapshot, self.presentation.theme);
@@ -11954,34 +12102,15 @@ impl App {
                 &self.presentation.render_context,
             )?);
         }
-        let prepared_ids = prepared
-            .iter()
-            .filter_map(|pane| pane.snapshot.as_ref().map(|snapshot| snapshot.splint_id));
-        let mut identities = std::iter::once(&self.panes.pane)
-            .chain(self.panes.inactive_panes.iter())
-            .filter_map(|pane| pane.snapshot.as_ref().map(|snapshot| snapshot.splint_id))
-            .filter(|splint_id| !removed.contains(splint_id))
-            .chain(prepared_ids)
-            .collect::<HashSet<_>>();
-        anyhow::ensure!(
-            identities.len() == layout.splint_count()
-                && identities
-                    .iter()
-                    .all(|splint_id| layout.find_splint(*splint_id).is_some()),
-            "topology update pane identities do not match its layout"
-        );
-        let next_focus = focused
-            .or_else(|| {
-                self.panes
-                    .focused_splint()
-                    .filter(|splint_id| identities.contains(splint_id))
-            })
-            .unwrap_or_else(|| layout.first_splint_id());
-        anyhow::ensure!(
-            identities.remove(&next_focus),
-            "topology update focus is absent"
-        );
-
+        let next_focus = tabs::tiled_update_focus(
+            &layout,
+            &self.panes.pane,
+            &self.panes.inactive_panes,
+            &self.panes.floating,
+            &removed,
+            &prepared,
+            focused,
+        )?;
         self.panes
             .pending_exited_splints
             .retain(|splint_id| !removed.contains(splint_id));
@@ -12078,15 +12207,7 @@ impl App {
             // A reconnection's resnapshot must land before input resumes, and
             // a picker opened before it shows stale state: it closes the
             // picker and applies every deferred update in order first.
-            let reconnected = matches!(
-                &raw_update,
-                WindowTopologyUpdate::Reconnected { .. }
-                    | WindowTopologyUpdate::Endpoint { .. }
-                        if matches!(
-                            &raw_update,
-                            WindowTopologyUpdate::Reconnected { .. }
-                        )
-            );
+            let reconnected = raw_update.completes_reconnection();
             let defer_for_picker = self.modal.inline_picker_open()
                 && (reconnected || raw_update.defers_for_inline_picker());
             if defer_for_picker {
@@ -12108,9 +12229,30 @@ impl App {
                 changed = true;
                 continue;
             }
-            let (endpoint, update) = match raw_update {
-                WindowTopologyUpdate::Endpoint { endpoint, update } => (endpoint, *update),
-                other => (crate::endpoint::EndpointId::Local, other),
+            let (endpoint, update) = raw_update.from_stream(&self.tab_state.primary_endpoint);
+            // Activation can arrive after an independent close or resnapshot.
+            // Fail this selection without dismissing the entire Window.
+            let update = match update {
+                WindowTopologyUpdate::ActivateTab {
+                    dojo_id,
+                    explorer_target,
+                }
+                | WindowTopologyUpdate::ActivateSplint {
+                    dojo_id,
+                    explorer_target,
+                    ..
+                } if self
+                    .tab_state
+                    .tab_identity_by_key(&crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id))
+                    .is_none() =>
+                {
+                    WindowTopologyUpdate::TabFailed {
+                        dojo_id: Some(dojo_id),
+                        explorer_target,
+                        message: "This tab is no longer available".to_owned(),
+                    }
+                }
+                other => other,
             };
             let refresh_explorer = self.explorer.visible()
                 && matches!(
@@ -12205,7 +12347,17 @@ impl App {
                         }
                     };
                     self.tab_state.pending_remote_tabs.remove(&tab_key);
-                    if !activate {
+                    let ready = self
+                        .tab_state
+                        .tabs
+                        .get_by_key(&self.tab_state.active_tab_key())
+                        .is_some();
+                    if !tabs::activate_arriving_tab(
+                        &mut self.tab_state.restore_active_tab,
+                        &tab_key,
+                        activate,
+                        ready,
+                    ) {
                         // Plan 0067 M3: an agent's Dojo joins the strip behind
                         // the active tab, which keeps its history and keyboard
                         // focus; popups and tabs never take focus.
@@ -12243,17 +12395,14 @@ impl App {
                     if let Some(existing) = self.tab_state.tabs.get_by_key_mut(&tab_key) {
                         existing.value = Some(view);
                     } else {
-                        self.tab_state
-                            .tabs
-                            .open_or_activate(DojoTab::for_endpoint(
-                                endpoint.clone(),
-                                lair_id,
-                                dojo_id,
-                                Some(view),
-                            ))
-                            .map_err(anyhow::Error::from)?;
+                        if let Err(error) = self.tab_state.tabs.open_or_activate(
+                            DojoTab::for_endpoint(endpoint.clone(), lair_id, dojo_id, Some(view)),
+                        ) {
+                            let _ = acknowledged.send(Err(error.to_string()));
+                            continue;
+                        }
                         anyhow::ensure!(
-                            self.tab_state.tabs.activate_key(&previous_key),
+                            !ready || self.tab_state.tabs.activate_key(&previous_key),
                             "active Dojo tab disappeared while opening another"
                         );
                     }
@@ -12343,6 +12492,37 @@ impl App {
                     self.presentation.full_redraw = true;
                     changed = true;
                 }
+                WindowTopologyUpdate::SplitCancelled {
+                    dojo_id,
+                    target,
+                    pending,
+                } => {
+                    let key = crate::tab::WindowTabKey::new(endpoint, dojo_id);
+                    if key == self.tab_state.active_tab_key() {
+                        if self.panes.pending_remote_splits.get(&target) == Some(&pending) {
+                            self.rollback_pending_remote_split(target, pending)?;
+                            changed = true;
+                        }
+                    } else if let Some(view) = self
+                        .tab_state
+                        .tabs
+                        .get_by_key_mut(&key)
+                        .and_then(|tab| tab.value.as_mut())
+                        && view.pending_remote_splits.get(&target) == Some(&pending)
+                        && let Some(layout) = view.layout.clone()
+                        && let (Some(layout), true) = remove_pending_split(layout, pending)
+                    {
+                        view.apply_topology(
+                            layout,
+                            Vec::new(),
+                            vec![pending],
+                            Some(target),
+                            self.presentation.theme,
+                            self.surface.scale_120,
+                            &self.presentation.render_context,
+                        )?;
+                    }
+                }
                 WindowTopologyUpdate::TabFailed {
                     dojo_id,
                     message,
@@ -12424,9 +12604,19 @@ impl App {
                     endpoint: status_endpoint,
                     status,
                 } => {
+                    if status_endpoint == self.tab_state.active_endpoint
+                        && !matches!(
+                            status,
+                            crate::remote_session::RemoteSessionStatus::Connected { .. }
+                        )
+                    {
+                        self.input.input_generation = self.input.input_generation.saturating_add(1);
+                        self.input.sync_input.disengage();
+                        self.cancel_clipboard_image();
+                    }
                     self.tab_state
                         .remote_statuses
-                        .insert(status_endpoint.clone(), status);
+                        .insert(status_endpoint, status);
                     self.presentation.full_redraw = true;
                     changed = true;
                 }
@@ -12434,14 +12624,14 @@ impl App {
                     endpoint: pending_endpoint,
                     lair_id,
                     dojo_id,
-                    focus: _,
+                    focus,
                     status,
                 } => {
                     let key = crate::tab::WindowTabKey::new(pending_endpoint.clone(), dojo_id);
                     self.tab_state
                         .remote_statuses
-                        .insert(pending_endpoint.clone(), status.clone());
-                    self.tab_state.pending_remote_tabs.insert(key, status);
+                        .insert(pending_endpoint.clone(), status);
+                    self.tab_state.pending_remote_tabs.insert(key, focus);
                     let _ = self.tab_state.tabs.open_background(DojoTab::for_endpoint(
                         pending_endpoint,
                         lair_id,
@@ -12462,7 +12652,7 @@ impl App {
                     }
                 }
                 WindowTopologyUpdate::AgentStatus(status) => {
-                    if self.apply_window_agent_status(status) {
+                    if self.apply_window_agent_status(&endpoint, status) {
                         self.presentation.full_redraw = true;
                         changed = true;
                     }
@@ -12471,7 +12661,7 @@ impl App {
                     splint_id,
                     incarnation,
                 } => {
-                    if self.apply_agent_status_cleared(splint_id, incarnation) {
+                    if self.apply_agent_status_cleared(&endpoint, splint_id, incarnation) {
                         self.presentation.full_redraw = true;
                         changed = true;
                     }
@@ -12536,7 +12726,7 @@ impl App {
                             LairPromptKind::Preview => DojoPromptUi::preview_lair(target),
                         }
                     };
-                    self.show_dojo_prompt(prompt);
+                    self.show_dojo_prompt_for(endpoint, prompt);
                     self.modal.dojo_prompt_explorer_target = Some(guard);
                     changed = true;
                 }
@@ -12550,7 +12740,7 @@ impl App {
                         LairPromptKind::Restore => DojoPromptUi::restore_lair(target),
                         LairPromptKind::Terminate => DojoPromptUi::terminate_lair(target),
                     };
-                    self.show_dojo_prompt(prompt);
+                    self.show_dojo_prompt_for(endpoint, prompt);
                     changed = true;
                 }
                 WindowTopologyUpdate::SessionPickerFailed(_) => {
@@ -12585,20 +12775,23 @@ impl App {
                 } => {
                     // Every tab was resnapshotted ahead of this update. Splints
                     // that exited meanwhile take the path an exit event takes.
-                    let active_dojo = self.tab_state.active_dojo_id();
+                    let active_key = self.tab_state.active_tab_key();
                     for (dojo_id, splint_id) in exited {
-                        if dojo_id == active_dojo {
+                        let key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
+                        if key == active_key {
                             self.panes.pending_exited_splints.insert(splint_id);
                         } else if let Some(view) = self
                             .tab_state
                             .tabs
-                            .get_mut(dojo_id)
+                            .get_by_key_mut(&key)
                             .and_then(|tab| tab.value.as_mut())
                         {
                             view.pending_exited_splints.insert(splint_id);
                         }
                     }
-                    self.handoff.reconnected(daemon_generation, reconnect_epoch);
+                    if endpoint.is_local() && endpoint == self.tab_state.primary_endpoint {
+                        self.handoff.reconnected(daemon_generation, reconnect_epoch);
+                    }
                     changed = true;
                 }
                 WindowTopologyUpdate::Shutdown(_) if self.handoff.holds_window_on_disconnect() => {
@@ -12789,6 +12982,7 @@ impl App {
                 if let Some(commands) = &topology_commands {
                     enqueue_exited_splints_unless_paused(
                         handoff_paused,
+                        &tab.endpoint,
                         tab.dojo_id,
                         view.identity.lair_retention,
                         &mut view.pending_exited_splints,
@@ -12999,7 +13193,7 @@ impl App {
                     let content_changed = terminal_update_changes_visible_content(&update);
                     history_content_changed |= content_changed || image_sources.is_some();
                     let cursor_changed = update.cursor.is_some() || update.input_modes.is_some();
-                    title_changed |= update.title.is_some();
+                    title_changed |= update.title.is_some() || update.cwd.is_some();
                     if content_changed {
                         self.dirty_selection(self.panes.pane.selection);
                     }
@@ -13174,81 +13368,11 @@ impl App {
                 }
                 WindowUpdate::ScrollbackPages(pages) => {
                     history_content_changed = true;
-                    self.panes.pane.history_page_pending = false;
-                    let pinned_selection_rows = self
-                        .panes
-                        .pane
-                        .selection
-                        .map(|selection| [selection.anchor.row_id, selection.end.row_id]);
-                    let snapshot = self
-                        .panes
-                        .pane
-                        .snapshot
-                        .as_mut()
-                        .context("scrollback pages arrived before initial snapshot")?;
-                    if !pages_join_history(&pages, snapshot, self.panes.pane.history_page_top) {
-                        continue;
-                    }
-                    let first_loaded = snapshot
-                        .scrollback_rows
-                        .first()
-                        .and_then(|row| row.row_id)
-                        .unwrap_or(u64::MAX);
-                    let existing = snapshot
-                        .scrollback_rows
-                        .iter()
-                        .filter_map(|row| row.row_id)
-                        .collect::<std::collections::BTreeSet<_>>();
-                    let metadata = pages
-                        .first()
-                        .filter(|page| page.terminal_revision == snapshot.revision)
-                        .map(|page| (page.oldest_available_row_id, page.newest_available_row_id));
-                    let mut older = pages
-                        .into_iter()
-                        .rev()
-                        .flat_map(|page| page.rows)
-                        .filter(|row| {
-                            row.row_id
-                                .is_some_and(|id| id < first_loaded && !existing.contains(&id))
-                        })
-                        .collect::<Vec<_>>();
-                    if !older.is_empty() {
-                        older.extend(snapshot.scrollback_rows.iter().cloned());
-                        // Keep one contiguous newest history window. If normal bounding
-                        // would remove a selected endpoint, reject this older batch so the
-                        // existing bounded endpoint window remains pinned and pageable.
-                        // Selections resolve against the held screen while
-                        // a view holds.
-                        let screen = self
-                            .panes
-                            .pane
-                            .scrollback_viewport
-                            .held_screen()
-                            .unwrap_or(&snapshot.visible_rows);
-                        if let Some(older) =
-                            bound_history_page_with_pins(older, pinned_selection_rows, screen)
-                        {
-                            snapshot.scrollback_rows = older;
-                            snapshot.omitted_oldest_scrollback_rows = omitted_rows_before_cache(
-                                snapshot.oldest_available_scrollback_row_id,
-                                &snapshot.scrollback_rows,
-                                snapshot.available_scrollback_rows,
-                            );
-                            if let Some((oldest, newest)) = metadata {
-                                snapshot.oldest_available_scrollback_row_id = oldest;
-                                snapshot.newest_available_scrollback_row_id = newest;
-                            }
-                            // A full cache drops its newest rows, below the
-                            // view: keep the view on its rows, and rebuild the
-                            // frame, whose rows and drawn offset are now stale.
-                            if !self.panes.pane.scrollback_viewport.is_live() {
-                                self.panes.pane.scrollback_viewport.reanchor(snapshot);
-                                visual_changed = true;
-                                focused_visual_changed = true;
-                            }
-                        } else {
-                            self.panes.pane.history_selection_pin_blocked = true;
-                        }
+                    if self.panes.pane.apply_history_pages(pages)?
+                        && !self.panes.pane.scrollback_viewport.is_live()
+                    {
+                        visual_changed = true;
+                        focused_visual_changed = true;
                     }
                 }
                 WindowUpdate::ScrollbackResyncRequired => {
@@ -13404,7 +13528,10 @@ impl App {
                         }
                     }
                 }
-                WindowUpdate::LastCommandOutput { span: _, text } => {
+                WindowUpdate::LastCommandOutput { span, text } => {
+                    if span.is_none() || text.is_empty() {
+                        continue;
+                    }
                     if let Some(serial) = self.input.last_input_serial {
                         self.publish_text_to_clipboard(text, queue_handle, serial);
                     } else if !text.is_empty() {
@@ -13478,6 +13605,7 @@ impl App {
                     .is_some_and(|commands| {
                         enqueue_exited_splints_unless_paused(
                             handoff_paused,
+                            &self.tab_state.active_endpoint,
                             self.tab_state.active_identity.dojo_id,
                             self.tab_state.active_identity.lair_retention,
                             &mut self.panes.pending_exited_splints,
@@ -13965,20 +14093,32 @@ impl App {
             (timeout, _) => timeout,
         };
         // Wake to animate indeterminate OSC 9;4 progress bars when visible.
-        let timeout = if self.has_indeterminate_progress() {
-            let tick = Duration::from_millis(50);
-            match timeout {
-                Some(current) => Some(current.min(tick)),
-                None => Some(tick),
+        let timeout = timeout.map(|current| {
+            if self.has_indeterminate_progress() {
+                current.min(
+                    PROGRESS_TICK_INTERVAL
+                        .saturating_sub(self.presentation.last_progress_tick.elapsed()),
+                )
+            } else {
+                current
             }
-        } else {
-            timeout
-        };
+        });
         // Wake to count a trusted dialog's time left down.
         match (timeout, self.trusted_countdown_timeout()) {
             (Some(timeout), Some(countdown)) => Some(timeout.min(countdown)),
             (timeout, _) => timeout,
         }
+    }
+
+    fn tick_progress(&mut self, queue_handle: &QueueHandle<Self>) -> Result<()> {
+        if self.presentation.last_progress_tick.elapsed() >= PROGRESS_TICK_INTERVAL
+            && self.has_indeterminate_progress()
+        {
+            self.presentation.last_progress_tick = Instant::now();
+            self.presentation.full_redraw = true;
+            self.schedule_draw(queue_handle)?;
+        }
+        Ok(())
     }
 
     fn tick_cursor_blink(&mut self, queue_handle: &QueueHandle<Self>) -> Result<()> {
@@ -14420,7 +14560,7 @@ impl App {
             let targets: Vec<SplintId> = self
                 .sync_broadcast_targets()
                 .into_iter()
-                .map(|(id, _)| id)
+                .map(|(id, ..)| id)
                 .collect();
             if targets.len() < 2 {
                 self.input.sync_input.disengage();
@@ -14442,6 +14582,15 @@ impl App {
         if self.surface.backend.is_gpu()
             && self.presentation.capture.is_none()
             && self.modal.trusted_consent.is_none()
+            && gpu::supports_status_overlays(
+                history_overlay_status(
+                    &self.panes.pane.scrollback_viewport,
+                    self.panes.pane.snapshot.as_ref(),
+                ),
+                &notice_panes,
+                &lost_panes,
+                self.handoff_paused() || self.handoff.banner().is_some(),
+            )
         {
             let hovered_url = self
                 .panes
@@ -14608,7 +14757,7 @@ impl App {
                     layout,
                 )?;
             }
-            let _ = Self::paint_sync_overlays_parts(
+            let gpu_sync_banner = Self::paint_sync_overlays_parts(
                 &mut self.presentation,
                 &sync_target_ids,
                 active_splint,
@@ -14621,7 +14770,7 @@ impl App {
                 content_buffer_rect,
                 None,
             )?;
-            let _ = Self::paint_remote_reconnect_banner_parts(
+            let gpu_remote_banner = Self::paint_remote_reconnect_banner_parts(
                 &mut self.tab_state,
                 &self.presentation,
                 scale_120,
@@ -14786,6 +14935,15 @@ impl App {
             self.surface.gpu_overlay = gpu_overlay;
             match gpu_result {
                 features::GpuFrameResult::Presented => {
+                    // No CPU backing was updated. Force a complete repaint on
+                    // the next SHM frame, even if its dimensions are unchanged.
+                    self.surface.backing.clear();
+                    self.panes.pane.painted_history = None;
+                    self.handoff.painted_banner = None;
+                    self.presentation.painted_control_notices.clear();
+                    self.presentation.painted_search_panel = None;
+                    self.presentation.painted_sync_banner = gpu_sync_banner;
+                    self.presentation.painted_remote_banner = gpu_remote_banner;
                     self.modal.command_palette_layout = command_palette_layout;
                     self.modal.dojo_prompt_layout = dojo_prompt_layout;
                     self.modal.tab_context_menu_layout = tab_context_menu_layout;
@@ -16889,6 +17047,62 @@ mod tests {
     }
 
     #[test]
+    fn topology_stream_and_pane_shortcuts_keep_their_endpoint_even_with_colliding_ids() {
+        use crate::endpoint::EndpointId;
+        let primary = EndpointId::remote("first").unwrap();
+        let other = EndpointId::remote("second").unwrap();
+        let dojo_id = DojoId::new();
+        let target = SplintId::new();
+        let pending = SplintId::new();
+        let activate = || WindowTopologyUpdate::ActivateTab {
+            dojo_id,
+            explorer_target: None,
+        };
+        assert_eq!(activate().from_stream(&primary).0, primary);
+        assert_eq!(
+            activate()
+                .with_endpoint(other.clone())
+                .from_stream(&primary)
+                .0,
+            other
+        );
+        let split = WindowTopologyCommand::Split {
+            dojo_id,
+            target,
+            axis: Axis::Horizontal,
+            pending: Some(pending),
+        };
+        for active in [&primary, &other, &EndpointId::Local] {
+            for action in [
+                split.clone(),
+                WindowTopologyCommand::Close { dojo_id, target },
+                WindowTopologyCommand::AdjustRatio {
+                    dojo_id,
+                    target,
+                    delta: 50,
+                },
+            ] {
+                let routed = action.clone().for_active_endpoint(active);
+                assert_eq!(routed.unwrap_endpoint(), (Some(active.clone()), action));
+            }
+        }
+        let queued = split
+            .with_endpoint(other.clone())
+            .for_active_endpoint(&primary);
+        assert_eq!(queued.endpoint(), other);
+        assert_eq!(queued.pending_split(), Some((dojo_id, target, pending)));
+        let mut rolled_back = None;
+        assert!(
+            try_topology_command_with_rollback(None, queued, |a, b| {
+                rolled_back = Some((a, b));
+                Ok(())
+            })
+            .is_err()
+        );
+        assert_eq!(rolled_back, Some((target, pending)));
+    }
+
+    #[test]
     fn only_a_full_topology_queue_is_the_typed_busy_error() {
         let (sender, receiver) = tokio::sync::mpsc::channel(1);
         try_topology_command(&sender, WindowTopologyCommand::CloseWindow).unwrap();
@@ -17557,6 +17771,7 @@ mod tests {
         let (commands, mut receiver) = tokio::sync::mpsc::channel(4);
         assert!(enqueue_exited_splints_unless_paused(
             true,
+            &crate::endpoint::EndpointId::Local,
             dojo_id,
             LairRetention::Disposable,
             &mut pending,
@@ -17566,6 +17781,7 @@ mod tests {
         assert!(receiver.try_recv().is_err(), "nothing reaches the daemon");
         assert!(enqueue_exited_splints_unless_paused(
             false,
+            &crate::endpoint::EndpointId::Local,
             dojo_id,
             LairRetention::Disposable,
             &mut pending,
@@ -17573,7 +17789,7 @@ mod tests {
         ));
         assert!(pending.is_empty());
         assert_eq!(
-            receiver.try_recv().unwrap(),
+            receiver.try_recv().unwrap().unwrap_endpoint().1,
             WindowTopologyCommand::Close {
                 dojo_id,
                 target: exited
@@ -17590,6 +17806,7 @@ mod tests {
         let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
 
         assert!(enqueue_pending_exited_splints(
+            &crate::endpoint::EndpointId::Local,
             dojo_id,
             LairRetention::Disposable,
             &mut pending,
@@ -17599,7 +17816,7 @@ mod tests {
         let WindowTopologyCommand::Close {
             dojo_id: accepted_dojo,
             target: accepted,
-        } = receiver.try_recv().unwrap()
+        } = receiver.try_recv().unwrap().unwrap_endpoint().1
         else {
             panic!("expected automatic close command");
         };
@@ -17607,6 +17824,7 @@ mod tests {
         assert!(!pending.contains(&accepted));
 
         assert!(enqueue_pending_exited_splints(
+            &crate::endpoint::EndpointId::Local,
             dojo_id,
             LairRetention::Disposable,
             &mut pending,
@@ -17616,7 +17834,7 @@ mod tests {
         let WindowTopologyCommand::Close {
             dojo_id: retained_dojo,
             target: retained,
-        } = receiver.try_recv().unwrap()
+        } = receiver.try_recv().unwrap().unwrap_endpoint().1
         else {
             panic!("expected retried automatic close command");
         };
@@ -17624,6 +17842,7 @@ mod tests {
         drop(receiver);
         pending.insert(retained);
         assert!(!enqueue_pending_exited_splints(
+            &crate::endpoint::EndpointId::Local,
             dojo_id,
             LairRetention::Disposable,
             &mut pending,
@@ -17639,6 +17858,7 @@ mod tests {
             let (commands, mut receiver) = tokio::sync::mpsc::channel(1);
 
             assert!(enqueue_pending_exited_splints(
+                &crate::endpoint::EndpointId::Local,
                 DojoId::new(),
                 retention,
                 &mut pending,
@@ -18162,6 +18382,134 @@ mod tests {
             controlled: false,
             image_sources: ImageContentLeaseSet::default(),
         }
+    }
+
+    fn stage_pending_remote_split(
+        view: &mut DojoTabView,
+        tile_id: SplintId,
+        context: &RenderContext,
+    ) {
+        let placeholder = Splint::shell("/tmp".into());
+        let pending = placeholder.id;
+        assert!(insert_pending_split(
+            view.layout.as_mut().unwrap(),
+            tile_id,
+            placeholder,
+            Axis::Horizontal
+        ));
+        view.pending_remote_splits.insert(tile_id, pending);
+        view.inactive_panes.push(
+            PaneView::from_inactive_options_with_context(
+                pane_options(pending),
+                SCALE_DENOMINATOR,
+                context,
+            )
+            .unwrap(),
+        );
+    }
+
+    #[test]
+    fn focused_float_survives_tiled_and_floating_stream_replacements() {
+        use splinterm_core::{FloatingRect, FloatingSplint};
+        let tile = Splint::shell("/tmp".into());
+        let tile_id = tile.id;
+        let floating =
+            FloatingSplint::new(Splint::shell("/tmp".into()), true, FloatingRect::default());
+        let float_id = floating.splint.id;
+        let layout = LayoutNode::Leaf(tile);
+        let context = RenderContext::new(u16::MAX);
+        let mut view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::remote("alpha").unwrap(),
+            WindowDojoIdentity {
+                topology_revision: TopologyRevision::new(1),
+                lair_id: LairId::new(),
+                dojo_id: DojoId::new(),
+                lair_name: "test".to_owned(),
+                lair_retention: splinterm_core::LairRetention::Disposable,
+                dojo_name: "test".to_owned(),
+            },
+            layout.clone(),
+            vec![pane_options(tile_id)],
+            tile_id,
+            ResolvedTheme::default(),
+            SCALE_DENOMINATOR,
+            &context,
+        )
+        .unwrap();
+        let make_float = || {
+            PaneView::from_inactive_options_with_context(
+                pane_options(float_id),
+                SCALE_DENOMINATOR,
+                &context,
+            )
+            .unwrap()
+        };
+        view.floating.push(floating.clone());
+        view.floating_panes.push(make_float());
+        assert!(view.focus_splint(float_id));
+        let old = view.pane.commands.as_ref().unwrap().clone();
+
+        // Reconnect between a remote split and its reply can only name
+        // durable IDs. It must also discard the temporary frontend tile.
+        stage_pending_remote_split(&mut view, tile_id, &context);
+
+        // Active and hidden tabs share both the tiled focus decision and
+        // the replacement of a retired floating controller.
+        view.apply_topology(
+            layout,
+            vec![pane_options(tile_id)],
+            vec![tile_id],
+            None,
+            ResolvedTheme::default(),
+            SCALE_DENOMINATOR,
+            &context,
+        )
+        .unwrap();
+        assert_eq!(view.focused_splint(), Some(float_id));
+        assert!(view.pending_remote_splits.is_empty());
+        assert_eq!(view.inactive_panes.len(), 1);
+        assert_eq!(
+            view.inactive_panes[0].snapshot.as_ref().unwrap().splint_id,
+            tile_id
+        );
+        let next = make_float();
+        let fresh = next.commands.as_ref().unwrap().clone();
+        assert!(
+            super::tabs::refresh_floating_views(
+                &mut view.pane,
+                &mut view.inactive_panes,
+                &mut view.floating_panes,
+                &view.floating,
+                &view.floating,
+                &HashSet::from([float_id]),
+                vec![next],
+            )
+            .unwrap()
+        );
+        let current = view.pane.commands.as_ref().unwrap();
+        assert!(!old.same_channel(current));
+        assert!(fresh.same_channel(current));
+        assert_eq!(view.focused_splint(), Some(float_id));
+        assert!(view.floating_panes.is_empty());
+
+        let hidden = FloatingSplint {
+            visible: false,
+            ..floating
+        };
+        assert!(
+            super::tabs::refresh_floating_views(
+                &mut view.pane,
+                &mut view.inactive_panes,
+                &mut view.floating_panes,
+                &view.floating,
+                &[hidden],
+                &HashSet::new(),
+                Vec::new(),
+            )
+            .unwrap()
+        );
+        assert_eq!(view.focused_splint(), Some(tile_id));
+        assert_eq!(view.floating_panes.len(), 1);
     }
 
     #[test]
@@ -21426,6 +21774,96 @@ mod tests {
     }
 
     #[test]
+    fn history_pages_keep_link_destinations_through_live_updates_and_prune_evicted_rows() {
+        use splinterm_protocol::{TerminalHyperlink, TerminalHyperlinkRun, TerminalRowPatch};
+        let (mut pane, _commands) = viewer_pane(3, 2);
+        let snapshot = pane.snapshot.as_mut().unwrap();
+        let mut older = snapshot.scrollback_rows.remove(0);
+        older.cells[0].content = "docs".to_owned();
+        let run = |hyperlink_id| TerminalHyperlinkRun {
+            start_column: 0,
+            length: 1,
+            hyperlink_id,
+        };
+        let link = |hyperlink_id| TerminalHyperlink {
+            hyperlink_id,
+            id: None,
+            uri: format!("https://example.org/{hyperlink_id}"),
+        };
+        older.hyperlinks.push(run(1));
+        let history_page = splinterm_protocol::ScrollbackPage {
+            splint_id: snapshot.splint_id,
+            incarnation: snapshot.incarnation,
+            terminal_revision: snapshot.revision,
+            history_generation: snapshot.history_generation,
+            oldest_available_row_id: Some(1),
+            newest_available_row_id: Some(3),
+            rows: vec![older],
+            has_older: false,
+            hyperlinks: vec![link(1)],
+        };
+        assert!(pane.apply_history_pages(vec![history_page]).unwrap());
+        let snapshot = pane.snapshot.as_mut().unwrap();
+        assert_eq!(snapshot.hyperlinks, [link(1)]);
+        let mut next_row = snapshot.visible_rows[0].clone();
+        next_row.hyperlinks.push(run(2));
+        let mut delta = empty_update();
+        delta.base_revision = snapshot.revision;
+        delta.revision = snapshot.revision + 1;
+        delta.rows.push(TerminalRowPatch {
+            index: 0,
+            row: next_row,
+        });
+        delta.hyperlinks = Some(vec![link(2)]);
+        apply_terminal_update(snapshot, delta).unwrap();
+        assert_eq!(snapshot.hyperlinks, [link(1), link(2)]);
+        let held = snapshot.scrollback_rows.remove(0);
+        snapshot.merge_retained_hyperlinks([], Some(std::slice::from_ref(&held)));
+        assert_eq!(snapshot.hyperlinks, [link(1), link(2)]);
+        snapshot.merge_retained_hyperlinks([], None);
+        assert_eq!(snapshot.hyperlinks, [link(2)]);
+    }
+
+    #[test]
+    fn metadata_only_updates_redraw_chrome_and_explicit_resets_clear_state() {
+        use splinterm_protocol::{
+            TerminalProgress, TerminalProgressState, TerminalWorkingDirectory,
+        };
+        let mut current = valid_snapshot(SplintId::new());
+        for value in [Some(10), Some(30), None] {
+            let mut update = empty_update();
+            update.base_revision = current.revision;
+            update.revision = current.revision + 1;
+            update.progress = Some(TerminalProgress {
+                state: if value.is_some() {
+                    TerminalProgressState::Normal
+                } else {
+                    TerminalProgressState::Hidden
+                },
+                progress: value,
+            });
+            assert!(terminal_update_requires_full_frame(&update, &current));
+            apply_terminal_update(&mut current, update).unwrap();
+            assert_eq!(current.progress.and_then(|p| p.progress), value);
+        }
+        for value in [
+            Some(TerminalWorkingDirectory {
+                host: None,
+                path: "/tmp".to_owned(),
+            }),
+            None,
+        ] {
+            let mut update = empty_update();
+            update.base_revision = current.revision;
+            update.revision = current.revision + 1;
+            update.cwd = Some(value.clone());
+            assert!(terminal_update_requires_full_frame(&update, &current));
+            apply_terminal_update(&mut current, update).unwrap();
+            assert_eq!(current.cwd, value);
+        }
+    }
+
+    #[test]
     fn older_pages_join_only_an_unchanged_cache_top_or_the_same_revision() {
         let mut current = snapshot(SplintId::new(), 1, 10);
         current.scrollback_rows = (50..=60).map(|id| history_row(id, 0)).collect();
@@ -22718,6 +23156,39 @@ mod tests {
         // No current match.
         search.selected = 1;
         assert!(!search.selects_current_match(Some(exact)));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_defers_status_and_hit_regions_to_the_same_cpu_frame() {
+        use super::gpu::supports_status_overlays;
+        let rect = Rect {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        };
+        assert!(supports_status_overlays(None, &[], &[], false));
+        assert!(!supports_status_overlays(None, &[(rect, true)], &[], false));
+        assert!(!supports_status_overlays(
+            None,
+            &[(rect, false)],
+            &[],
+            false
+        ));
+        assert!(!supports_status_overlays(
+            None,
+            &[],
+            &[(rect, "lost")],
+            false
+        ));
+        assert!(!supports_status_overlays(None, &[], &[], true));
+        let history = HistoryOverlayStatus {
+            offset_from_bottom: 1,
+            available_rows: 10,
+            unseen_rows: 0,
+        };
+        assert!(!supports_status_overlays(Some(history), &[], &[], false));
     }
 
     #[test]

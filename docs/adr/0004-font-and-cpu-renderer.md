@@ -243,8 +243,10 @@ policy of the `splinterm` client crate:
      `[lints.rust] unsafe_code = "deny"` with a single audited
      `#[allow(unsafe_code)]` site wrapping `wgpu::Instance::create_surface_unsafe`
      via `raw-window-handle 0.6` over `wayland-client`'s `Connection::display_ptr()`
-     and `WlSurface::id().as_ptr()`. `GpuSurface` holds `Connection` and
-     `WlSurface` alive and drops `wgpu::Surface` first.
+     and `WlSurface::id().as_ptr()`. `GpuSurface` holds a strong SCTK
+     `Window` owner and the display `Connection` obtained from its surface.
+     It drops `wgpu::Surface` before either owner. A proxy clone alone cannot
+     delay the toolkit's explicit surface destruction.
    - **Feature-gated and client-only:** `crates/splinterm` gates the backend
      behind Cargo feature `gpu = ["dep:splinterm-gpu"]` (enabled by default;
      `--no-default-features` and the Nix `splinterm-no-gpu` output build a pure
@@ -259,6 +261,13 @@ policy of the `splinterm` client crate:
      failure or unrecoverable `SurfaceError::Lost` / `OutOfMemory` mid-session
      without dropping the Window or any live Splints. Short-lived trusted
      consent and picker dialogs remain on CPU SHM to avoid GPU startup cost.
+     Frames with a history strip, control or display notice, or upgrade banner
+     also use CPU SHM so their paint and hit regions stay together. Returning
+     to SHM after a GPU frame forces a full repaint.
+   - Glyph identity includes effective pixel size. Texture identity includes
+     dimensions and pixel format. An atlas reset starts a clean pass. Further
+     retries require growth within the texture budgets. Missing draw resources
+     abort submission and select CPU SHM.
    - **Zero-divergence hybrid composition:** Both backends consume the same
      `SnapshotFrame` (Swash shaping, FreeType/fcft grayscale masks, Pixman
      color emoji, Foot-derived box drawing, premultiplied BGRA `ImageContent`,

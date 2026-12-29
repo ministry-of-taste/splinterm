@@ -13,6 +13,7 @@ use anyhow::Result;
 
 use super::{App, DojoId, QueueHandle, SplintId};
 use crate::config::{AgentStatusStyle, StatusGlyphs};
+use crate::endpoint::EndpointId;
 use crate::frontend::{AgentAggregate, AgentGlyphs, AgentSpinner, LairExplorerUi};
 use crate::navigation_projection::WindowAgentStatus;
 use crate::renderer::{ChromeSource, chrome_icons_available, chrome_primary_faces_cover};
@@ -58,7 +59,7 @@ fn apply_agent_status_style(
     reason = "presentation, spinner motion, the last draw, and pending damage are independent"
 )]
 pub(super) struct TabAgentStatus {
-    status: WindowAgentStatus,
+    status: std::collections::HashMap<EndpointId, WindowAgentStatus>,
     enabled: bool,
     glyphs: AgentGlyphs,
     /// `[explorer] status-colors` and `status-glyphs`.
@@ -79,7 +80,7 @@ pub(super) struct TabAgentStatus {
 impl TabAgentStatus {
     pub(super) fn new(enabled: bool, style: AgentStatusStyle) -> Self {
         Self {
-            status: WindowAgentStatus::default(),
+            status: std::collections::HashMap::new(),
             enabled,
             glyphs: select_glyphs(style.glyphs),
             style,
@@ -91,25 +92,39 @@ impl TabAgentStatus {
         }
     }
 
+    pub(super) fn remove_endpoint(&mut self, endpoint: &EndpointId) {
+        self.status.remove(endpoint);
+    }
+
     /// One tab badge: the aggregate glyph of the Dojo's Splints.
-    pub(super) fn badge(&self, dojo_id: DojoId) -> Option<ChromeSource> {
+    pub(super) fn badge(&self, endpoint: &EndpointId, dojo_id: DojoId) -> Option<ChromeSource> {
         if !self.enabled {
             return None;
         }
-        AgentAggregate::from_statuses(self.status.dojo_statuses(dojo_id))
-            .tab_badge(self.glyphs, self.spinner)
+        AgentAggregate::from_statuses(
+            self.status
+                .get(endpoint)
+                .into_iter()
+                .flat_map(|status| status.dojo_statuses(dojo_id)),
+        )
+        .tab_badge(self.glyphs, self.spinner)
     }
 
     /// Whether a Dojo's tab badge shows a fresh working status. The badge is
     /// the most urgent state, so a working Splint beside one that needs input
     /// shows no spinner.
-    fn shows_working(&self, dojo_id: DojoId) -> bool {
+    fn shows_working(&self, endpoint: &EndpointId, dojo_id: DojoId) -> bool {
         self.enabled
-            && AgentAggregate::from_statuses(self.status.dojo_statuses(dojo_id))
-                .top()
-                .is_some_and(|(state, is_stale, _)| {
-                    state == splinterm_protocol::AgentState::Working && !is_stale
-                })
+            && AgentAggregate::from_statuses(
+                self.status
+                    .get(endpoint)
+                    .into_iter()
+                    .flat_map(|status| status.dojo_statuses(dojo_id)),
+            )
+            .top()
+            .is_some_and(|(state, is_stale, _)| {
+                state == splinterm_protocol::AgentState::Working && !is_stale
+            })
     }
 
     /// One event-loop pass at `now`: decides once whether the spinner moves
@@ -169,10 +184,18 @@ impl TabAgentStatus {
 
     /// Live incarnation of a Splint that currently shows a status, which the
     /// palette's "Clear agent status" captures.
-    pub(super) fn clearable_incarnation(&self, splint_id: SplintId) -> Option<u64> {
-        self.enabled
-            .then(|| self.status.splints.get(&splint_id))
-            .flatten()
+    pub(super) fn clearable_incarnation(
+        &self,
+        endpoint: &EndpointId,
+        splint_id: SplintId,
+    ) -> Option<u64> {
+        if !self.enabled {
+            return None;
+        }
+        self.status
+            .get(endpoint)?
+            .splints
+            .get(&splint_id)
             .map(|splint| splint.incarnation)
     }
 }
@@ -196,11 +219,21 @@ impl App {
         explorer_changed || tabs_changed
     }
 
-    pub(super) fn apply_window_agent_status(&mut self, status: WindowAgentStatus) -> bool {
-        if self.tab_state.agent.status == status {
+    pub(super) fn apply_window_agent_status(
+        &mut self,
+        endpoint: &EndpointId,
+        status: WindowAgentStatus,
+    ) -> bool {
+        if !self
+            .tab_state
+            .tabs
+            .iter()
+            .any(|tab| &tab.endpoint == endpoint)
+            || self.tab_state.agent.status.get(endpoint) == Some(&status)
+        {
             return false;
         }
-        self.tab_state.agent.status = status;
+        self.tab_state.agent.status.insert(endpoint.clone(), status);
         true
     }
 
@@ -208,6 +241,7 @@ impl App {
     /// next topology poll and Explorer refresh supersede it.
     pub(super) fn apply_agent_status_cleared(
         &mut self,
+        endpoint: &EndpointId,
         splint_id: SplintId,
         incarnation: u64,
     ) -> bool {
@@ -215,10 +249,11 @@ impl App {
             .tab_state
             .agent
             .status
-            .apply_change(splint_id, incarnation, None);
+            .get_mut(endpoint)
+            .is_some_and(|status| status.apply_change(splint_id, incarnation, None));
         let explorer = self
             .explorer
-            .apply_agent_status(splint_id, incarnation, None);
+            .apply_agent_status(endpoint, splint_id, incarnation, None);
         tabs || explorer
     }
 
@@ -244,7 +279,7 @@ impl App {
                         layout
                             .tabs
                             .iter()
-                            .any(|tab| agent.shows_working(tab.dojo_id))
+                            .any(|tab| agent.shows_working(&tab.endpoint, tab.dojo_id))
                     }));
         // A picker's shown loading line moves the same spinner.
         let picker_loading = moves_here
@@ -346,39 +381,81 @@ mod tests {
     }
 
     #[test]
+    fn colliding_pane_ids_keep_independent_badges_and_clear_targets() {
+        let mut agent = TabAgentStatus::new(true, AgentStatusStyle::default());
+        let dojo = DojoId::new();
+        let id = SplintId::new();
+        let remote = EndpointId::remote("alpha").unwrap();
+        agent
+            .status
+            .entry(EndpointId::Local)
+            .or_default()
+            .splints
+            .insert(id, status(dojo, 1, AgentState::Working));
+        agent
+            .status
+            .entry(remote.clone())
+            .or_default()
+            .splints
+            .insert(id, status(dojo, 2, AgentState::Done));
+        assert!(agent.shows_working(&EndpointId::Local, dojo));
+        assert!(!agent.shows_working(&remote, dojo));
+        assert_eq!(agent.clearable_incarnation(&remote, id), Some(2));
+        agent.remove_endpoint(&remote);
+        assert_eq!(agent.clearable_incarnation(&remote, id), None);
+        assert_eq!(agent.clearable_incarnation(&EndpointId::Local, id), Some(1));
+    }
+
+    #[test]
     fn tab_badges_aggregate_per_dojo_and_never_carry_detail() {
         let (first, second) = (DojoId::new(), DojoId::new());
         let mut agent = TabAgentStatus::new(true, AgentStatusStyle::default());
         let blocked = SplintId::new();
-        agent.status.splints = [
+        agent.status.entry(EndpointId::Local).or_default().splints = [
             (blocked, status(first, 3, AgentState::NeedsInput)),
             (SplintId::new(), status(first, 1, AgentState::Working)),
             (SplintId::new(), status(second, 2, AgentState::Done)),
         ]
         .into_iter()
         .collect();
-        let badge = |agent: &TabAgentStatus, dojo| agent.badge(dojo).map(|badge| badge.describe());
+        let badge = |agent: &TabAgentStatus, dojo| {
+            agent
+                .badge(&EndpointId::Local, dojo)
+                .map(|badge| badge.describe())
+        };
         // The embedded icon face is always available in tests.
         assert_eq!(agent.glyphs(), AgentGlyphs::Icons);
         assert_eq!(badge(&agent, first).as_deref(), Some("[message-question]"));
         assert_eq!(badge(&agent, second).as_deref(), Some("[circle-check]"));
-        assert_eq!(agent.badge(DojoId::new()), None);
+        assert_eq!(agent.badge(&EndpointId::Local, DojoId::new()), None);
         assert!(
             [first, second]
                 .into_iter()
-                .filter_map(|dojo| agent.badge(dojo))
+                .filter_map(|dojo| agent.badge(&EndpointId::Local, dojo))
                 .all(|badge| !badge.text().contains("shown"))
         );
-        assert_eq!(agent.clearable_incarnation(blocked), Some(3));
-        assert_eq!(agent.clearable_incarnation(SplintId::new()), None);
+        assert_eq!(
+            agent.clearable_incarnation(&EndpointId::Local, blocked),
+            Some(3)
+        );
+        assert_eq!(
+            agent.clearable_incarnation(&EndpointId::Local, SplintId::new()),
+            None
+        );
 
         // Needs input outranks working, so the spinner is not shown yet.
-        assert!(!agent.shows_working(first));
-        assert!(!agent.shows_working(second));
-        assert!(agent.status.apply_change(blocked, 3, None));
+        assert!(!agent.shows_working(&EndpointId::Local, first));
+        assert!(!agent.shows_working(&EndpointId::Local, second));
+        assert!(
+            agent
+                .status
+                .get_mut(&EndpointId::Local)
+                .unwrap()
+                .apply_change(blocked, 3, None)
+        );
         assert_eq!(badge(&agent, first).as_deref(), Some("⠋"));
-        assert!(agent.shows_working(first));
-        assert!(!agent.shows_working(second));
+        assert!(agent.shows_working(&EndpointId::Local, first));
+        assert!(!agent.shows_working(&EndpointId::Local, second));
         // The badge shows the spinner's current frame in both glyph styles.
         agent.spinner = AgentSpinner::STATIC.next();
         assert_eq!(badge(&agent, first).as_deref(), Some("⠙"));
@@ -386,9 +463,12 @@ mod tests {
         assert_eq!(badge(&agent, first).as_deref(), Some("⠙"));
 
         agent.enabled = false;
-        assert_eq!(agent.badge(second), None);
-        assert!(!agent.shows_working(first));
-        assert_eq!(agent.clearable_incarnation(blocked), None);
+        assert_eq!(agent.badge(&EndpointId::Local, second), None);
+        assert!(!agent.shows_working(&EndpointId::Local, first));
+        assert_eq!(
+            agent.clearable_incarnation(&EndpointId::Local, blocked),
+            None
+        );
     }
 
     #[test]
@@ -416,20 +496,21 @@ mod tests {
     fn spinner_moves_on_its_own_over_simulated_time_and_damages_the_chrome() {
         let dojo = DojoId::new();
         let mut agent = TabAgentStatus::new(true, AgentStatusStyle::default());
-        agent.status.splints = [(SplintId::new(), status(dojo, 1, AgentState::Working))]
-            .into_iter()
-            .collect();
+        agent.status.entry(EndpointId::Local).or_default().splints =
+            [(SplintId::new(), status(dojo, 1, AgentState::Working))]
+                .into_iter()
+                .collect();
         let start = agent.last_spinner_step;
         let mut now = start;
-        let mut badges = vec![agent.badge(dojo).unwrap()];
+        let mut badges = vec![agent.badge(&EndpointId::Local, dojo).unwrap()];
         let mut passes = 0;
         while now < start + Duration::from_millis(1_100) {
             passes += 1;
-            let tabs_working = agent.shows_working(dojo);
+            let tabs_working = agent.shows_working(&EndpointId::Local, dojo);
             if agent.tick_spinner(now, true, tabs_working).is_some() {
                 assert!(agent.take_chrome_damage(), "a new frame must be damaged");
                 assert!(!agent.take_chrome_damage(), "damage is requested once");
-                badges.push(agent.badge(dojo).unwrap());
+                badges.push(agent.badge(&EndpointId::Local, dojo).unwrap());
             } else {
                 assert!(!agent.take_chrome_damage());
             }
@@ -464,7 +545,7 @@ mod tests {
             Some(AgentSpinner::STATIC)
         );
         assert!(agent.take_chrome_damage());
-        assert_eq!(agent.badge(dojo).unwrap().text(), "⠋");
+        assert_eq!(agent.badge(&EndpointId::Local, dojo).unwrap().text(), "⠋");
         assert_eq!(
             agent.tick_spinner(later + AgentSpinner::STEP, false, true),
             None

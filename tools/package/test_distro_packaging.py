@@ -211,10 +211,16 @@ class DistroPackagingTests(unittest.TestCase):
         changelog = (DEBIAN_DIR / "changelog").read_text(encoding="utf-8")
         expected_version = workspace_version().replace("-", "~")
         self.assertTrue(changelog.startswith(f"splinterm ({expected_version}-1) "))
-        trailer = [line for line in changelog.splitlines() if line.startswith(" -- ")]
-        self.assertEqual(len(trailer), 1)
-        parsed_date = parsedate_to_datetime(trailer[0].split("  ", 1)[1])
-        self.assertEqual(parsed_date.year, 2026)
+        dates = []
+        for entry in re.split(r"\n(?=splinterm \()", changelog):
+            trailers = [line for line in entry.splitlines() if line.startswith(" -- ")]
+            self.assertEqual(len(trailers), 1, entry)
+            self.assertEqual(entry.rstrip().splitlines()[-1], trailers[0])
+            date = parsedate_to_datetime(trailers[0].split("  ", 1)[1])
+            self.assertIsNotNone(date.tzinfo)
+            dates.append(date)
+        self.assertEqual(dates, sorted(dates, reverse=True))
+        self.assertEqual(dates[-1].year, 2026)
 
         copyright_text = (DEBIAN_DIR / "copyright").read_text(encoding="utf-8")
         self.assertTrue(

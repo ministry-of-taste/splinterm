@@ -101,7 +101,7 @@ pub(super) async fn claim_presentation_offers(
     let due = tracker.due(&snapshot.presentation_offers, &state.tabs, Instant::now());
     for offer in due {
         // A full Window leaves the offer to another Window.
-        if !window_has_tab_capacity(state.tabs.len()) {
+        if !window_has_tab_capacity(state.tabs.window_tab_count()) {
             break;
         }
         tracker.forget(offer.dojo_id);
@@ -184,7 +184,8 @@ async fn show_background_tab(
     let lair_id = prepared.identity.lair_id;
     let dojo_id = prepared.dojo.id;
     // Nothing else changes this Window's tabs meanwhile, so this only guards.
-    if state.tabs.get(dojo_id).is_some() || !window_has_tab_capacity(state.tabs.len()) {
+    if state.tabs.get(dojo_id).is_some() || !window_has_tab_capacity(state.tabs.window_tab_count())
+    {
         cancel_pane_tasks(prepared.pane_tasks).await;
         cancel_pane_tasks(prepared.floating_pane_tasks).await;
         bail!("the Window already shows the offered Dojo or is full");

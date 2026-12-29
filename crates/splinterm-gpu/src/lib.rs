@@ -7,8 +7,8 @@
 //! ## Architecture
 //! - **Strict unsafe isolation**: `[lints.rust] unsafe_code = "deny"` with a
 //!   single audited `#[allow(unsafe_code)]` site creating a `wgpu::Surface` from
-//!   `wayland-client` `Connection` + `WlSurface` handles while guaranteeing
-//!   `wgpu::Surface` drops before `WlSurface` and `Connection`.
+//!   a toolkit Window while guaranteeing `wgpu::Surface` drops before
+//!   that Window and its display connection.
 //! - **Hardware-only adapter selection**: probes `Vulkan | GL` and explicitly
 //!   rejects software rasterizers (`DeviceType::Cpu`, `llvmpipe`, `lavapipe`,
 //!   etc.) so `backend = auto` falls back cleanly to CPU SHM.

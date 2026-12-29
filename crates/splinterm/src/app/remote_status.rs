@@ -420,6 +420,7 @@ fn load_profile(profile_name: &str) -> Result<RemoteProfile> {
 fn start_attempt(
     profile_name: &str,
     prompt: Option<NativePrompt>,
+    remote_images: bool,
 ) -> (
     String,
     impl Future<Output = Result<RemoteConnected>> + use<>,
@@ -428,7 +429,7 @@ fn start_attempt(
     let shown = profile
         .as_ref()
         .map_or_else(|_| profile_label(profile_name).to_owned(), destination);
-    (shown, connect_profile(profile, prompt))
+    (shown, connect_profile(profile, prompt, remote_images))
 }
 
 /// A connected remote endpoint and the Lairs it listed when it connected.
@@ -445,12 +446,16 @@ pub(in crate::app) struct RemoteConnected {
 async fn connect_profile(
     profile: Result<RemoteProfile>,
     prompt: Option<NativePrompt>,
+    remote_images: bool,
 ) -> Result<RemoteConnected> {
     let profile = profile.map_err(|error| RemoteProfileError::wrap(&error))?;
     let deadline = Duration::from_secs(u64::from(profile.connect_timeout_seconds()));
     let factory = match &prompt {
-        Some(prompt) => ConnectionFactory::remote_with_prompt(&profile, prompt).await?,
-        None => ConnectionFactory::remote(&profile).await?,
+        Some(prompt) => {
+            ConnectionFactory::remote_with_prompt_and_options(&profile, prompt, remote_images)
+                .await?
+        }
+        None => ConnectionFactory::remote_with_options(&profile, remote_images).await?,
     };
     let mut connection = factory.connect().await?;
     if !matches!(
@@ -584,7 +589,7 @@ pub(in crate::app) async fn connect_with_status(
         commands,
         prompts,
         askpass::PROMPT_TIMEOUT,
-        || start_attempt(&profile_name, native_prompt.clone()),
+        || start_attempt(&profile_name, native_prompt.clone(), config.remote_images),
         report_failure,
     )
     .await;

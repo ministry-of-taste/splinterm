@@ -16,7 +16,7 @@ before upgrading](packaging.md#upgrading-to-030). The required daemon
 restart ends running shells.
 
 Source, documentation, and immutable versioned GitHub packages are publicly
-available. Both AUR recipes now specify 0.3.0-1, including the matching optional MCP packages.
+available. Both published AUR recipes specify 0.3.0-1, including the matching optional MCP packages.
 Core terminal emulation, daemon-owned persistence, multiplexing,
 native Wayland presentation, Arch packaging, and bounded automation workflows
 are implemented and validated in the scopes named below. Public availability is
@@ -121,10 +121,12 @@ On 2026-12-28, fresh anonymous clones matched all six files from the verified ca
 ## Upcoming 0.4.0 development status
 
 `v0.3.0` remains the current published stable release until `0.4.0` is tagged
-and promoted. The `0.4.0` integration branch implements and non-graphically
-validates the capabilities below; **Omarchy VM graphical acceptance**, final
-Wave 4 UI verification, and native CI builds/graphical acceptance for Fedora
-RPM, Debian/Ubuntu DEB, and `aarch64` remain **pending** before promotion:
+and promoted. The workspace and staged package recipes target `0.4.0`.
+The Wayland actions are wired into the client. Graphical acceptance in the
+Omarchy VM and hardware GPU validation are pending, as are native Fedora,
+Debian/Ubuntu and `aarch64` package builds and acceptance. See the
+[one-time restart instructions](packaging.md#upgrading-to-040) before
+updating from 0.3.0 or earlier.
 
 - **Upgrade & network continuity:** private protocol `51..=52` and terminal
   checkpoint `v2..=v3` range negotiation, chained in-place re-execs retaining
@@ -483,7 +485,7 @@ post-alpha3, pre-1.0 roadmap milestone.
 | SSH relay | Implemented and validated | Policy-scoped stdio automation relay and private human graphical relay; no daemon network listener. See [Remote access](remote.md). |
 | Native remote graphical client | Implemented and validated (`0.3.0`); `0.4.0` extensions non-graphically validated | Profile-bound OpenSSH transport, native picker/window workflow, control, and reconnect diagnostics are validated in `0.3.0`. On the `0.4.0` branch, SPGR `v1..=v2` `BinaryChunks`-only remote images, supervised non-interactive reconnect, pooled subscriptions, and mixed local+remote tabs with unforgeable origin pills and `[remote] osc52` (default `copy`) are implemented and non-graphically tested; Omarchy VM graphical acceptance is pending. See [Remote access](remote.md). |
 | Optional GPU backend (`splinterm-gpu`) and CPU SHM fast paths | Implemented and non-graphically validated (`0.4.0` branch) | Bit-exact CPU SHM fast paths and the optional audited `splinterm-gpu` (`wgpu` Vulkan/GLES, hardware-only, automatic CPU SHM fallback) are implemented and unit-tested; CPU SHM remains the zero-tolerance ADR 0013 oracle; graphical VM/hardware acceptance is pending. See [ADR 0004](adr/0004-font-and-cpu-renderer.md). |
-| Layout surgery, floating scratchpads, sync-panes, and `preset export` | Implemented and non-graphically validated (`0.4.0` branch) | Core, protocol, daemon, CLI/JSON, MCP, and client app contracts pass non-graphical tests; Wave 4 Wayland UI wiring and Omarchy VM graphical acceptance are pending. See [Usage](usage.md) and [Presets](presets.md). |
+| Layout surgery, floating scratchpads, sync-panes, and `preset export` | Implemented and non-graphically validated (`0.4.0` branch) | The Wayland shortcuts and command palette use the same endpoint-aware edits as the client. Headless checks cover keyboard dispatch, mutation results and controller leases. Omarchy VM graphical acceptance is pending. See [Usage](usage.md) and [Presets](presets.md). |
 | OSC 133/7/8/9;4, regex search, Quick-Select hints, `$EDITOR` capture, templates | Implemented and non-graphically validated (`0.4.0` branch) | Terminal kernel, protocol, daemon, CLI (`shell-init`, `search --regex`, `jump-prompt`, `last-command-output`), and pure client libraries pass non-graphical tests; graphical acceptance is pending. See [Usage](usage.md) and [Configuration](configuration.md). |
 | MCP adapter | Implemented and validated (`0.3.0`); `0.4.0` additions non-graphically validated | The optional adapter uses its own executable identity and defaults to [Code Mode](mcp.md#use-code-mode). Published `0.3.0` ships 34 classic tools; the `0.4.0` branch expands to 46 classic tools + Code Mode parity (layout surgery, floating Splints, regex search, OSC 133 helpers). |
 | Agent status reporting | Released in 0.2.0; accepted in the Omarchy VM | Agents explicitly report `working`, `needs_input`, `done`, `error`, or `idle` through `splinterm agent-status`, `--output json`, or the MCP tool `splinterm.report_agent_status`; `inspect` and `topology` outputs carry an optional `agent_status`. A process inside the Splint's session or ancestry self-reports without a grant; detached agents need `agent_status_report`. Nothing is inferred from terminal content. The graphical client shows a static built-in Tabler icon per Splint in the Explorer, a per-Dojo tab badge, stale and unavailable markers, state-word search, accessible state names and filtered announcements, and a **Clear agent status** palette command; `[explorer] agent-status=no` hides it. See [Automation](automation.md#agent-status), [Human usage](usage.md#agent-status-in-the-explorer-and-on-dojo-tabs), and [MCP](mcp.md). |
@@ -492,7 +494,7 @@ post-alpha3, pre-1.0 roadmap milestone.
 | Arch/Omarchy packaging | Stable release available (`0.3.0`) | Immutable versioned GitHub and AUR split packages, service, desktop metadata, upgrade checks, trusted-client identity, and rollback guidance. `0.4.0` branch adds `aarch64` source-package parameterization (pending native `aarch64` builds). See [Packaging](packaging.md). |
 | AUR packages | 0.3.0-1 recipes verified | Prerelease-capable channel, not stable-only. Prebuilt [`splinterm-bin`](https://aur.archlinux.org/packages/splinterm-bin) publishes `splinterm-bin` and optional `splinterm-mcp-bin` from checksummed immutable versioned-release assets without local compilation. Source-built [`splinterm`](https://aur.archlinux.org/packages/splinterm) and `splinterm-mcp` remain available. |
 | Public source and versioned releases | Available | The repository, documentation, versioned GitHub releases and prereleases, and AUR packages are public. The retired rolling edge channel is no longer produced or consumed. |
-| Live daemon upgrade | Compatible Arch packages (`0.3.0`); range/chained/Nix live upgrade non-graphically validated (`0.4.0` branch) | Moving from `0.2.0`/`0.1.x` to `0.3.0`—and from `0.3.0` to `0.4.0`—requires a restart that ends running shells. The `0.4.0` branch adds protocol `51..=52` and checkpoint `v2..=v3` range negotiation, chained re-execs, Nix trusted-profile live upgrades, and `WindowResumeRecord` v2 mixed-tab restore (non-graphically tested; VM graphical acceptance pending). See [Packaging](packaging.md#upgrading-to-030) and [ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md). |
+| Live daemon upgrade | Compatible Arch packages at `0.3.0`. Headless checks cover range negotiation, chained handoff and Nix profile selection on the `0.4.0` branch. | Moving from `0.2.0`/`0.1.x` to `0.3.0`—and from `0.3.0` to `0.4.0`—requires a restart that ends running shells. The `0.4.0` branch adds protocol `51..=52` and checkpoint `v2..=v3` range negotiation, chained re-execs, Nix trusted-profile live upgrades, and `WindowResumeRecord` v2 mixed-tab restore (packaged upgrades and VM graphical acceptance pending). See [Packaging](packaging.md#upgrading-to-040) and [ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md). |
 | Stable release scope | 0.3.0 released | The documented `x86_64` Omarchy/Arch Linux target only; broader compatibility and a support lifetime are not promised. |
 | Nix, Fedora RPM, Debian DEB, and `aarch64` | Non-graphical checks / recipes only (`0.4.0` branch) | `0.3.0` includes an `x86_64-linux` Nix flake and desktop/headless module. The `0.4.0` branch adds `aarch64-linux` flake evaluation, `splinterm-no-gpu`, and Fedora RPM (`packaging/rpm/splinterm.spec`) + Debian DEB (`packaging/debian/`) recipes passing CI `packaging-lint`. Native `aarch64`, RPM/DEB distro builds, and graphical acceptance remain pending. See [NixOS](nixos.md) and [Packaging](packaging.md). |
 

@@ -611,12 +611,14 @@ impl Drop for ClientInheritance<'_> {
 /// The installed client this Window runs from: the canonical path of the
 /// running executable, when it is named `splinterm` and still names the
 /// running image itself. Captured when the Window starts, before an upgrade
-/// can replace the file. `None` for a Window running from a memfd (one
-/// already relaunched across an adoption) or from a replaced file.
+/// can replace the file. A sealed, relaunched Window resolves the installed
+/// rollback target within its package authority, including after another move.
 #[must_use]
 pub fn installed_client_path() -> Option<PathBuf> {
     let running = fs::metadata("/proc/self/exe").ok()?;
-    let path = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let Ok(path) = fs::canonicalize(std::env::current_exe().ok()?) else {
+        return splinterd::handoff_coordinator::rollback_client_for_snapshot();
+    };
     if path.file_name() != Some(OsStr::new("splinterm")) {
         return None;
     }

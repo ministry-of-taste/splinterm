@@ -636,6 +636,199 @@ fn trusted_nix_profile_bins() -> Vec<PathBuf> {
     profiles
 }
 
+/// Find the trusted client of the daemon on a local upgrade socket after
+/// switching Nix profiles. No path supplied by the peer can select a program.
+/// Search profile links only, never arbitrary (even root-owned) store outputs.
+/// A fresh daemon must be the exact installed file. After exec its sealed
+/// memfd identifies a build within that trusted set. In both cases the client
+/// still has to authenticate by device, inode and process at its own Hello.
+#[must_use]
+pub fn nix_upgrade_client(pid: u32) -> Option<PathBuf> {
+    let own = std::env::current_exe().ok()?;
+    if !is_nix_store_bin_prefix(own.parent()?) || own.file_name()? != "splinterm" {
+        return None;
+    }
+    let store = Path::new(NIX_STORE_ROOT);
+    verify_nix_store_root(store, PACKAGED_OWNER_UID).ok()?;
+    let peer = fs::File::open(format!("/proc/{pid}/exe")).ok()?;
+    let client = client_for_peer(
+        &peer,
+        &upgrade_profile_bins(),
+        store,
+        PACKAGED_OWNER_UID,
+        PeerImage::Daemon,
+    )?;
+    (client != own).then_some(client)
+}
+
+/// A carried Window executes a sealed image. For a *later* rollback it
+/// needs its installed sibling again. Select it only within the original
+/// package authority, never from a terminal, argv, or the process PATH.
+#[must_use]
+pub fn rollback_client_for_snapshot() -> Option<PathBuf> {
+    use crate::executable_snapshot::REQUIRED_EXECUTABLE_SEALS;
+    let peer = fs::File::open("/proc/self/exe").ok()?;
+    if !rustix::fs::fcntl_get_seals(&peer)
+        .ok()?
+        .contains(REQUIRED_EXECUTABLE_SEALS)
+    {
+        return None;
+    }
+    let generation = compiled_handoff_generation().ok()?;
+    match crate::package_provenance::compiled_build_provenance(generation.capabilities)
+        .ok()?
+        .kind
+    {
+        BuildProvenanceKind::NixStore => {
+            let store = Path::new(NIX_STORE_ROOT);
+            verify_nix_store_root(store, PACKAGED_OWNER_UID).ok()?;
+            client_for_peer(
+                &peer,
+                &upgrade_profile_bins(),
+                store,
+                PACKAGED_OWNER_UID,
+                PeerImage::Client,
+            )
+        }
+        BuildProvenanceKind::Unpackaged => None,
+        BuildProvenanceKind::LocalCommittedHead | BuildProvenanceKind::ReleaseCandidate => {
+            let client = PathBuf::from("/usr/bin/splinterm");
+            let metadata = fs::symlink_metadata(&client).ok()?;
+            (metadata.is_file()
+                && metadata.uid() == PACKAGED_OWNER_UID
+                && metadata.mode() & 0o022 == 0
+                && metadata.mode() & 0o111 != 0)
+                .then_some(client)
+        }
+    }
+}
+
+fn upgrade_profile_bins() -> Vec<PathBuf> {
+    let mut bins = trusted_nix_profile_bins();
+    let profiles = Path::new("/nix/var/nix/profiles");
+    let systems = profile_generations(profiles, "system");
+    for system in &systems {
+        bins.push(system.join("sw/bin"));
+    }
+    if let Some(name) = current_passwd_username() {
+        for system in systems {
+            bins.push(system.join("etc/profiles/per-user").join(&name).join("bin"));
+        }
+        let per_user = profiles.join("per-user").join(name);
+        bins.extend(
+            profile_generations(&per_user, "profile")
+                .into_iter()
+                .map(|p| p.join("bin")),
+        );
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let state = std::env::var_os("XDG_STATE_HOME")
+            .map_or_else(|| PathBuf::from(home).join(".local/state"), PathBuf::from);
+        bins.extend(
+            profile_generations(&state.join("nix/profiles"), "profile")
+                .into_iter()
+                .map(|p| p.join("bin")),
+        );
+    }
+    bins
+}
+
+// Bound discovery even with years of retained profiles. Only numbered
+// generation symlinks are eligible. Never follow arbitrary directory entries.
+fn profile_generations(root: &Path, profile: &str) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let prefix = format!("{profile}-");
+    let mut generations: Vec<_> = entries
+        .take(4096)
+        .flatten()
+        .filter_map(|entry| {
+            let id = entry
+                .file_name()
+                .to_str()?
+                .strip_prefix(&prefix)?
+                .strip_suffix("-link")?
+                .parse::<u64>()
+                .ok()?;
+            entry
+                .file_type()
+                .ok()?
+                .is_symlink()
+                .then(|| (id, entry.path()))
+        })
+        .collect();
+    generations.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+    generations
+        .into_iter()
+        .take(128)
+        .map(|(_, path)| path)
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum PeerImage {
+    Daemon,
+    Client,
+}
+
+fn client_for_peer(
+    peer: &fs::File,
+    bins: &[PathBuf],
+    store: &Path,
+    owner: u32,
+    image: PeerImage,
+) -> Option<PathBuf> {
+    use crate::executable_snapshot::{REQUIRED_EXECUTABLE_SEALS, hash_descriptor};
+    let meta = peer.metadata().ok()?;
+    let sealed = rustix::fs::fcntl_get_seals(peer)
+        .is_ok_and(|seals| seals.contains(REQUIRED_EXECUTABLE_SEALS));
+    let digest = if sealed {
+        Some(hash_descriptor(&peer.try_clone().ok()?.into(), meta.len()).ok()?)
+    } else {
+        None
+    };
+    let mut checked = std::collections::HashSet::new();
+    for bin in bins {
+        let Ok((pair, record)) = resolve_nix_profile_pair(bin, store, owner) else {
+            continue;
+        };
+        if !checked.insert(pair.daemon().to_path_buf()) {
+            continue;
+        }
+        let (daemon, client) = record.executable_digests();
+        if let Some(digest) = digest {
+            let expected = match image {
+                PeerImage::Daemon => daemon,
+                PeerImage::Client => client,
+            };
+            if digest != expected {
+                continue;
+            }
+        } else {
+            let source = match image {
+                PeerImage::Daemon => pair.daemon(),
+                PeerImage::Client => pair.client(),
+            };
+            let Ok(md) = fs::metadata(source) else {
+                continue;
+            };
+            if (md.dev(), md.ino()) != (meta.dev(), meta.ino()) {
+                continue;
+            }
+        }
+        let matches = |path: &Path, expected| {
+            let fd = fs::File::open(path).ok()?;
+            let length = fd.metadata().ok()?.len();
+            (hash_descriptor(&fd.into(), length).ok()? == expected).then_some(())
+        };
+        if matches(pair.daemon(), daemon).is_some() && matches(pair.client(), client).is_some() {
+            return Some(pair.client().to_owned());
+        }
+    }
+    None
+}
+
 fn valid_profile_bin_path(path: &Path) -> bool {
     let bytes = path.as_os_str().as_bytes();
     !bytes.is_empty()
@@ -1581,6 +1774,62 @@ mod tests {
         )
         .unwrap();
         let running_pair = running_retained.pair();
+
+        // A new profile's client must use the old sibling to initiate,
+        // and the adopted daemon's sibling to confirm. Identical bytes at
+        // another inode without seals are never treated as the running file.
+        let old_profile = root.join("system-1-link");
+        symlink(&old_out, &old_profile).unwrap();
+        symlink(&new_out, root.join("system-2-link")).unwrap();
+        symlink(&outside, root.join("unrelated-3-link")).unwrap();
+        let bins: Vec<_> = profile_generations(&root, "system")
+            .into_iter()
+            .map(|dir| dir.join("bin"))
+            .collect();
+        assert_eq!(bins.len(), 2);
+        let select = |daemon: &Path| {
+            client_for_peer(
+                &fs::File::open(daemon).unwrap(),
+                &bins,
+                &store,
+                owner,
+                PeerImage::Daemon,
+            )
+        };
+        assert_eq!(select(&old_daemon), Some(old_client.clone()));
+        assert_eq!(select(&new_daemon), Some(new_client.clone()));
+        let copy = write_exec(&outside, "copy", b"old-daemon");
+        assert_eq!(select(&copy), None);
+        let sealed = fs::File::from(
+            running_pair
+                .daemon()
+                .descriptor()
+                .try_clone_to_owned()
+                .unwrap(),
+        );
+        assert_eq!(
+            client_for_peer(&sealed, &bins, &store, owner, PeerImage::Daemon),
+            Some(old_client.clone())
+        );
+        assert_eq!(
+            client_for_peer(&sealed, &bins[..1], &store, owner, PeerImage::Daemon),
+            None
+        );
+        let sealed_client = fs::File::from(
+            running_pair
+                .client()
+                .descriptor()
+                .try_clone_to_owned()
+                .unwrap(),
+        );
+        assert_eq!(
+            client_for_peer(&sealed_client, &bins, &store, owner, PeerImage::Client),
+            Some(old_client.clone())
+        );
+        assert_eq!(
+            client_for_peer(&sealed_client, &bins, &store, owner, PeerImage::Daemon),
+            None
+        );
 
         // 1. Profile pointing at the running store output reports NoInstalledUpgrade.
         symlink(&old_daemon, profile_bin.join("splinterd")).unwrap();

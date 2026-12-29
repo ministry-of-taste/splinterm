@@ -186,6 +186,9 @@ pub struct FontUpdate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WindowCommand {
     Input(Vec<u8>),
+    /// Keyboard input for an already controlled tile. Never acquire or reclaim
+    /// control on its behalf, including when the lease changes in the queue.
+    SynchronizedInput(Vec<u8>),
     /// A DECSET 1004 focus in (`true`) or out report this Window generated.
     /// Kept apart from [`WindowCommand::Input`] so the daemon can tell it
     /// from identical bytes the user typed or pasted.

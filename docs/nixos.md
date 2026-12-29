@@ -177,6 +177,14 @@ a **trusted-profile live-upgrade path** on Nix installations:
   `share/splinterm/package-provenance-v1.json` (parameterized for `x86_64` and
   `aarch64`), seals both binaries into immutable memfds, and updates the
   forward manifest's `install_prefix` to the new store output's `bin/`.
+- Keep the running generation available until the upgrade completes. After a
+  profile switch, the command can locate the running daemon's adjacent client
+  through the configured profile or retained system and user profile links.
+  That client initiates the handoff. The new sibling confirms it against the
+  same daemon PID and start time. Both clients authenticate separately. If
+  the old generation is outside those profiles, invoke its trusted
+  `/nix/store/<old-output>/bin/splinterm upgrade --now` directly. The daemon
+  still resolves the new build from its trusted active profile.
 - Upgrading from `0.3.0` (or earlier) to `0.4.0` still requires one cold
   restart because `0.3.0` predates range negotiation and Nix trusted-profile
   handoff. Dirty development builds (`sourceDirty = true`) omit

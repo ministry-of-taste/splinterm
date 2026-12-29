@@ -1342,6 +1342,16 @@ fn output_json_mutations_enforce_confirmation_before_connecting() {
             "close_dojo",
         ),
         (
+            vec![
+                "floating",
+                "close",
+                "018f4d8c-2a18-4b31-8c2f-9e7c5de77103",
+                "--output",
+                "json",
+            ],
+            "close_floating_splint",
+        ),
+        (
             vec!["authorization", "revoke", "42", "--output", "json"],
             "revoke_access",
         ),
@@ -1438,7 +1448,7 @@ fn output_json_restore_consumes_leaf_results_and_rejects_missing_members() {
     let (socket, server) = serve_mutation(
         ExpectedMutation::RestoreSplint,
         Response::RestoreCompleted {
-            topology_revision: TopologyRevision::new(2),
+            topology_revision: TopologyRevision::new(1),
             results: vec![RestoreLeafResult {
                 splint_id,
                 incarnation: Some(3),
@@ -1460,6 +1470,29 @@ fn output_json_restore_consumes_leaf_results_and_rejects_missing_members() {
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["operation"], "restore_splint");
     assert_eq!(document["resource"]["incarnation"], 3);
+    assert_eq!(document["resource"]["topology_revision"], 1);
+    for (revision, incarnation) in [(2, 3), (1, 2), (1, 0)] {
+        let (socket, server) = serve_mutation(
+            ExpectedMutation::RestoreSplint,
+            Response::RestoreCompleted {
+                topology_revision: TopologyRevision::new(revision),
+                results: vec![RestoreLeafResult {
+                    splint_id,
+                    incarnation: Some(incarnation),
+                    error: None,
+                }],
+            },
+        );
+        let output = run_json_ping(
+            &["restore", &splint_id.to_string(), "--output", "json"],
+            &socket,
+        );
+        server.join().unwrap();
+        fs::remove_file(socket).unwrap();
+        assert!(!output.status.success());
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["error"]["code"], "internal");
+    }
 
     let dojo_id = "018f4d8c-2a18-4b31-8c2f-9e7c5de77102";
     let (socket, server) = serve_mutation(

@@ -433,6 +433,7 @@ async fn start(uri: ResourceUri, cancellation: &CancellationToken) -> Result<Sta
                 splint_id,
                 incarnation: None,
                 scrollback_rows: 0,
+                omit_images: false,
             },
             cancellation,
         )

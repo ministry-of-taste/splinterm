@@ -3,6 +3,7 @@
 //! Terminal DTOs in this crate are intentionally distinct from the borrowed
 //! `splinterm-terminal` and daemon runtime representations.
 
+mod compatibility;
 pub mod handoff_continuation;
 pub mod handoff_outcome;
 pub mod handoff_prepare;
@@ -1130,6 +1131,10 @@ pub enum Request {
     /// Swaps two distinct tiled Splints within the same Dojo, preserving IDs
     /// and process state.
     SwapSplints {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_first_incarnation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_second_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         first_splint_id: SplintId,
         second_splint_id: SplintId,
@@ -1168,6 +1173,8 @@ pub enum Request {
     JoinSplintIntoDojo {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expected_incarnation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target_incarnation: Option<u64>,
         expected_topology_revision: TopologyRevision,
         source_splint_id: SplintId,
         target_splint_id: SplintId,
@@ -1212,6 +1219,9 @@ pub enum Request {
         /// Exact incarnation, or `None` to bind the current incarnation before authorization.
         incarnation: Option<u64>,
         scrollback_rows: usize,
+        /// Request text-only snapshots and updates even when image transfer is available.
+        #[serde(default, skip_serializing_if = "bool_is_false")]
+        omit_images: bool,
     },
     RequestImageContent {
         request: ImageContentRequest,
@@ -5565,6 +5575,14 @@ impl TerminalImagePlane {
     }
 }
 
+// Serde normally folds both absent and null into None. Only call this
+// deserializer for a present field, including an explicit reset to null.
+fn present_update<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalUpdate {
     pub base_revision: u64,
@@ -5585,9 +5603,17 @@ pub struct TerminalUpdate {
     /// Additive OSC 133 terminal prompt zone state when changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_state: Option<SemanticPromptState>,
-    /// Additive untrusted OSC 7 working-directory hint when changed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cwd: Option<TerminalWorkingDirectory>,
+    /// Absent leaves the OSC 7 hint unchanged. A present null clears it.
+    #[allow(
+        clippy::option_option,
+        reason = "distinguish unchanged, clear and set on the wire"
+    )]
+    #[serde(
+        default,
+        deserialize_with = "present_update",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<Option<TerminalWorkingDirectory>>,
     /// Additive OSC 9;4 progress indicator state when changed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<TerminalProgress>,
@@ -5815,7 +5841,7 @@ impl TerminalUpdate {
         if let Some(images) = &self.images {
             images.validate()?;
         }
-        if let Some(cwd) = &self.cwd {
+        if let Some(Some(cwd)) = &self.cwd {
             cwd.validate()?;
         }
         if let Some(progress) = self.progress {
@@ -7883,6 +7909,7 @@ mod tests {
             splint_id,
             incarnation: None,
             scrollback_rows: 0,
+            omit_images: false,
         };
         let scrollback = Request::StartScrollbackPage {
             splint_id,
@@ -8617,6 +8644,27 @@ mod tests {
             serde_json::from_value::<Response>(encoded).unwrap(),
             granted
         );
+    }
+
+    #[test]
+    fn cwd_delta_distinguishes_unchanged_clear_and_set() {
+        for cwd in [
+            None,
+            Some(None),
+            Some(Some(TerminalWorkingDirectory {
+                host: None,
+                path: "/tmp".to_owned(),
+            })),
+        ] {
+            let mut delta = update();
+            delta.cwd = cwd.clone();
+            let wire = serde_json::to_value(&delta).unwrap();
+            assert_eq!(wire.get("cwd").is_some(), cwd.is_some());
+            assert_eq!(
+                serde_json::from_value::<TerminalUpdate>(wire).unwrap().cwd,
+                cwd
+            );
+        }
     }
 
     fn update() -> TerminalUpdate {
@@ -10948,6 +10996,8 @@ mod tests {
         let requests = [
             (
                 Request::SwapSplints {
+                    expected_first_incarnation: Some(3),
+                    expected_second_incarnation: Some(4),
                     expected_topology_revision: rev,
                     first_splint_id: first,
                     second_splint_id: second,
@@ -10988,6 +11038,7 @@ mod tests {
             ),
             (
                 Request::JoinSplintIntoDojo {
+                    expected_target_incarnation: Some(4),
                     expected_incarnation: Some(3),
                     expected_topology_revision: rev,
                     source_splint_id: first,

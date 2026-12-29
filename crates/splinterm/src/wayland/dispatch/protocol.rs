@@ -1,10 +1,10 @@
 use super::super::{
     App, BackgroundCapability, BackgroundEffectCommitMode, BackgroundManagerEvent, Connection,
     Dispatch, ExtBackgroundEffectManagerV1, ExtBackgroundEffectSurfaceV1, Proxy, QueueHandle,
-    WaylandSurface, WindowCommand, WpCursorShapeDeviceV1, WpCursorShapeManagerV1,
-    WpFractionalScaleManagerV1, WpFractionalScaleV1, WpViewport, WpViewporter,
-    ZwpTextInputManagerV3, ZwpTextInputV3, background_effect_capability_bits,
-    ext_background_effect_surface_v1, wp_fractional_scale_v1, zwp_text_input_v3,
+    WaylandSurface, WpCursorShapeDeviceV1, WpCursorShapeManagerV1, WpFractionalScaleManagerV1,
+    WpFractionalScaleV1, WpViewport, WpViewporter, ZwpTextInputManagerV3, ZwpTextInputV3,
+    background_effect_capability_bits, ext_background_effect_surface_v1, wp_fractional_scale_v1,
+    zwp_text_input_v3,
 };
 
 impl Dispatch<ExtBackgroundEffectManagerV1, ()> for App {
@@ -205,11 +205,10 @@ impl Dispatch<ZwpTextInputV3, u64> for App {
                         {
                             state.refresh_owned_field(target);
                         }
-                    } else if let Some(bytes) = super::super::input::kitty::commit(
-                        commit,
-                        state.panes.input_modes().kitty_keyboard,
-                    ) {
-                        state.send_command(WindowCommand::Input(bytes));
+                    } else {
+                        state.dispatch_keyboard_input(
+                            super::super::input::terminal_keys::KeyboardInput::Commit(&commit),
+                        );
                     }
                 }
                 if owned_target.is_some() {

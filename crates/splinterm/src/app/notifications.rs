@@ -128,6 +128,7 @@ impl DesktopNotificationHub {
     pub(in crate::app) fn spawn(window_focused: Arc<AtomicBool>) -> Self {
         let (sender, mut receiver) =
             mpsc::channel::<DesktopNotificationPayload>(NOTIFICATION_QUEUE_CAPACITY);
+        let focused = Arc::clone(&window_focused);
         tokio::spawn(async move {
             let mut connection: Option<zbus::Connection> = None;
             while let Some(payload) = receiver.recv().await {
@@ -137,6 +138,10 @@ impl DesktopNotificationHub {
                 let Some(dbus) = connection.as_ref() else {
                     continue;
                 };
+                // A queued message may have waited on session bus activation.
+                if focused.load(Ordering::Acquire) {
+                    continue;
+                }
                 if send_freedesktop_notification(dbus, &payload).await.is_err() {
                     // Drop broken session handle; next notification may retry once.
                     connection = None;
@@ -208,6 +213,36 @@ mod tests {
             title: title.unwrap_or_default().to_owned(),
             body: body.to_owned(),
         }
+    }
+
+    #[test]
+    fn initial_and_added_panes_share_window_focus_and_one_sender() {
+        let window_focused = Arc::new(AtomicBool::new(true));
+        let (sender, mut receiver) = mpsc::channel(4);
+        let initial = DesktopNotificationHub {
+            window_focused: Arc::clone(&window_focused),
+            gate: Arc::new(Mutex::new(NotificationGate::default())),
+            sender,
+        };
+        let added = initial.clone();
+        let local = SplintId::new();
+        let remote = SplintId::new();
+        let endpoint = EndpointId::remote("build").unwrap();
+        let post = || {
+            initial.notify(&EndpointId::Local, local, &notif(None, "initial"));
+            added.notify(&endpoint, remote, &notif(None, "added"));
+        };
+        post();
+        assert!(receiver.try_recv().is_err());
+        window_focused.store(false, Ordering::Release);
+        post();
+        assert_eq!(receiver.try_recv().unwrap().body, "initial");
+        let forwarded = receiver.try_recv().unwrap();
+        assert_eq!(forwarded.body, "added");
+        assert!(forwarded.summary.contains("build"));
+        window_focused.store(true, Ordering::Release);
+        added.notify(&endpoint, SplintId::new(), &notif(None, "focused"));
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]

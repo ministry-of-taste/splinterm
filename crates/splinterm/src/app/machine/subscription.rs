@@ -65,6 +65,7 @@ async fn run_terminal_subscription(
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             },
             setup_deadline,
         )

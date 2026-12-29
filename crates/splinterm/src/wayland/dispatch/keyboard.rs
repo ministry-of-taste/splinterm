@@ -4,7 +4,7 @@ use std::time::Instant;
 use super::super::{
     ActionId, App, CommandPaletteShortcutAction, Connection, ExitClass, KeyEvent, KeyboardHandler,
     KeymapPress, Keysym, Modifiers, PaneFocusAction, PaneTopologyAction, PasteTarget, QueueHandle,
-    RawModifiers, SessionPickerShortcutAction, TabShortcutAction, WaylandSurface, WindowCommand,
+    RawModifiers, SessionPickerShortcutAction, TabShortcutAction, WaylandSurface,
     WindowTopologyCommand, clipboard_chord, close_other_tabs_command,
     command_palette_shortcut_action, consume_detached_enter_press, font_zoom_action,
     key_repeat_reaches_phase, keymap_press_consumes_key, keymap_press_for, lair_lifecycle_command,
@@ -302,40 +302,11 @@ impl KeyboardHandler for App {
                 ),
                 TabShortcutAction::CloseOthers => {
                     let retain_key = self.tab_state.active_tab_key();
-                    // Close tabs on every endpoint except the active tab key.
-                    let mut per_endpoint: std::collections::HashMap<
-                        crate::endpoint::EndpointId,
-                        Vec<splinterm_core::DojoId>,
-                    > = std::collections::HashMap::new();
-                    for tab in self.tab_state.tabs.iter() {
-                        if tab.key() != retain_key {
-                            per_endpoint
-                                .entry(tab.endpoint.clone())
-                                .or_default()
-                                .push(tab.dojo_id);
-                        }
-                    }
-                    for (endpoint, dojo_ids) in per_endpoint {
-                        if endpoint == retain_key.endpoint {
-                            if let Some(command) =
-                                close_other_tabs_command(retain_key.dojo_id, dojo_ids)
-                                && let Err(error) =
-                                    self.send_topology_command(command.with_endpoint(endpoint))
-                            {
-                                self.scheduling.fail(error);
-                            }
-                        } else {
-                            for dojo_id in dojo_ids {
-                                if let Err(error) = self.send_topology_command(
-                                    WindowTopologyCommand::CloseTab { dojo_id }
-                                        .with_endpoint(endpoint.clone()),
-                                ) {
-                                    self.scheduling.fail(error);
-                                }
-                            }
-                        }
-                    }
-                    return;
+                    close_other_tabs_command(
+                        retain_key.dojo_id,
+                        self.tab_state.tabs.other_keys(&retain_key),
+                    )
+                    .map(|command| command.with_endpoint(retain_key.endpoint))
                 }
                 TabShortcutAction::Select(index) => self.tab_state.tabs.at(index).map(|tab| {
                     WindowTopologyCommand::ActivateTab {
@@ -530,7 +501,9 @@ impl KeyboardHandler for App {
                 return;
             }
             Some(ActionId::SendPrefix) => {
-                self.send_command(WindowCommand::Input(vec![0]));
+                self.dispatch_keyboard_input(
+                    super::super::input::terminal_keys::KeyboardInput::Prefix,
+                );
                 return;
             }
             Some(ActionId::TogglePaneZoom) => {

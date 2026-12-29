@@ -40,6 +40,29 @@ fn all_snapshot_rows(
 }
 
 #[test]
+fn isolated_command_finish_damages_the_marked_row() {
+    let mut terminal = Terminal::new(8, 2, TerminalConfig::default());
+    terminal.advance(b"\x1b]133;C\x07output");
+    let before = terminal.revision();
+    terminal.advance(b"\x1b]133;D;42\x07");
+    assert!(
+        terminal
+            .updates_since(before)
+            .unwrap()
+            .updates()
+            .any(|update| update.damage().any(|damage| matches!(
+                damage,
+                splinterm_terminal::TerminalDamage::Rows { start: 0, end: 1 }
+                    | splinterm_terminal::TerminalDamage::FullSnapshot
+            )))
+    );
+    assert_eq!(
+        terminal.last_command_output_span().unwrap().exit_code,
+        Some(42)
+    );
+}
+
+#[test]
 fn osc133_tracks_prompts_scrollback_queries_and_command_output_spans() {
     let mut term = Terminal::new(
         24,

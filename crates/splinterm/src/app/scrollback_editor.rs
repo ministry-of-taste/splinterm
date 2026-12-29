@@ -27,7 +27,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use splinterm::{automation::Connection, config::AppConfig, endpoint::ConnectionFactory};
-use splinterm_core::{DojoId, FloatingRect, SplintId};
+use splinterm_core::{DojoId, FloatingRect, SplintId, TopologyRevision};
 use splinterm_protocol::{MAX_SCROLLBACK_PAGE_ROWS, Request, Response, TerminalRow};
 use uuid::Uuid;
 
@@ -360,18 +360,28 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
 )]
 pub(in crate::app) async fn fetch_bounded_scrollback_text(
     connection: &mut Connection,
+    dojo_id: DojoId,
     splint_id: SplintId,
+    incarnation: u64,
 ) -> Result<String> {
-    let incarnation = connection.live_incarnation(splint_id).await?;
+    ensure!(
+        matches!(connection.request(Request::RequestAccess {
+        splint_id, incarnation,
+        scopes: vec![splinterm_protocol::AccessScope::Observe, splinterm_protocol::AccessScope::Scrollback],
+    }).await?, Response::AccessGranted { dojo_id: granted, .. } if granted == dojo_id),
+        "scrollback source was closed or moved"
+    );
+    connection.disable_terminal_images();
     let Response::Attached {
         subscription_id,
         snapshot,
-        ..
+        provenance,
     } = connection
         .request(Request::Attach {
             splint_id,
             incarnation: Some(incarnation),
             scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
+            omit_images: false,
         })
         .await?
     else {
@@ -380,6 +390,14 @@ pub(in crate::app) async fn fetch_bounded_scrollback_text(
     let _ = connection
         .request(Request::Detach { subscription_id })
         .await;
+    ensure!(
+        provenance.dojo_id == dojo_id
+            && provenance.splint_id == splint_id
+            && provenance.incarnation == incarnation
+            && snapshot.splint_id == splint_id
+            && snapshot.incarnation == incarnation,
+        "scrollback source changed before capture"
+    );
     snapshot
         .validate()
         .map_err(|error| anyhow::anyhow!(error.message))?;
@@ -414,7 +432,16 @@ pub(in crate::app) async fn fetch_bounded_scrollback_text(
             })
             .await?;
         match response {
-            Response::ScrollbackPage { page, .. } => {
+            Response::ScrollbackPage { page, provenance } => {
+                ensure!(
+                    provenance.dojo_id == dojo_id
+                        && provenance.splint_id == splint_id
+                        && provenance.incarnation == incarnation
+                        && page.splint_id == splint_id
+                        && page.incarnation == incarnation
+                        && page.history_generation == history_generation,
+                    "scrollback source changed during capture"
+                );
                 resync_retries = 0;
                 if page.rows.is_empty() {
                     break;
@@ -471,7 +498,15 @@ pub(in crate::app) async fn fetch_bounded_scrollback_text(
 }
 
 pub(in crate::app) fn row_plain_text(row: &TerminalRow) -> String {
+    let mut text = wrapped_row_text(row);
+    text.truncate(text.trim_end().len());
+    text
+}
+
+/// A soft wrap retains explicit spaces and skips unoccupied end padding.
+pub(in crate::app) fn wrapped_row_text(row: &TerminalRow) -> String {
     let mut text = String::new();
+    let mut used = 0;
     for cell in &row.cells {
         if cell.spacer_remaining.is_some() {
             continue;
@@ -480,25 +515,21 @@ pub(in crate::app) fn row_plain_text(row: &TerminalRow) -> String {
             text.push(' ');
         } else {
             text.push_str(&cell.content);
+            used = text.len();
         }
     }
-    text.trim_end().to_owned()
+    text.truncate(used);
+    text
 }
 
-/// Captures sanitized scrollback from `source_connection` (`source_splint_id`),
-/// writes a `0o600` exclusive capture file, launches `$EDITOR` inside a **local
-/// floating scratchpad pane** on `local_dojo_id` (connecting `EndpointId::Local`
-/// on demand), and spawns a watcher that deletes the temp file when that pane
-/// exits.
-///
-/// Returns the launched floating `SplintId` on `EndpointId::Local`.
+/// Publish an already sanitized capture only after the destination is attached
+/// in the requesting Window. The file lives until the editor exits.
 pub(in crate::app) async fn launch_scrollback_editor_scratchpad(
-    source_connection: &mut Connection,
-    source_splint_id: SplintId,
+    text: &str,
     local_factory: &ConnectionFactory,
     local_dojo_id: DojoId,
     config: &AppConfig,
-) -> Result<SplintId> {
+) -> Result<(SplintId, TopologyRevision)> {
     ensure!(
         local_factory.is_local(),
         "scrollback editor scratchpad must launch on the local endpoint"
@@ -511,8 +542,7 @@ pub(in crate::app) async fn launch_scrollback_editor_scratchpad(
         env::var_os("VISUAL").as_ref(),
         env::var_os("EDITOR").as_ref(),
     )?;
-    let text = fetch_bounded_scrollback_text(source_connection, source_splint_id).await?;
-    let guard = write_capture_file_in(&runtime_dir, &text)?;
+    let guard = write_capture_file_in(&runtime_dir, text)?;
     editor_argv.push(guard.path().to_string_lossy().into_owned());
 
     let mut local_conn = local_factory.connect().await?;
@@ -525,7 +555,7 @@ pub(in crate::app) async fn launch_scrollback_editor_scratchpad(
     let Response::SplintStarted {
         splint_id: floating_splint_id,
         incarnation,
-        ..
+        topology_revision,
     } = local_conn
         .request(Request::AddFloatingSplint {
             expected_topology_revision,
@@ -552,6 +582,7 @@ pub(in crate::app) async fn launch_scrollback_editor_scratchpad(
                 splint_id: floating_splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             })
             .await
         {
@@ -570,7 +601,7 @@ pub(in crate::app) async fn launch_scrollback_editor_scratchpad(
         }
     });
 
-    Ok(floating_splint_id)
+    Ok((floating_splint_id, topology_revision))
 }
 
 #[cfg(test)]

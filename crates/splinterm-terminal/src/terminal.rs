@@ -3558,6 +3558,11 @@ impl Terminal {
                 }
             });
         }
+        // OSC 133 can arrive in a separate read after the last printed cell.
+        // The prompt flags and exit status are part of the retained row.
+        if let Some(change) = &mut self.current_change {
+            change.row(usize::try_from(cursor_row).expect("cursor is in the visible grid"));
+        }
         if self.active == ActiveScreen::Normal {
             match event {
                 SemanticPromptEvent::PromptStart => {

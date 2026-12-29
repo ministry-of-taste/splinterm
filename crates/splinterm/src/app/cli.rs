@@ -380,7 +380,11 @@ pub(crate) async fn run() -> Result<()> {
         Some(profile_name) => {
             let catalog = RemoteCatalog::load_default()?;
             (
-                ConnectionFactory::remote(catalog.get(&profile_name)?).await?,
+                ConnectionFactory::remote_with_options(
+                    catalog.get(&profile_name)?,
+                    config.remote_images,
+                )
+                .await?,
                 None,
             )
         }
@@ -590,7 +594,7 @@ async fn run_configured_command(
             if xdg_launch_opens_picker(picker, new, command.is_empty(), config.startup) {
                 Box::pin(run_dojos_from(Some(cwd), app_id, config, factory, None)).await
             } else {
-                xdg_launch(cwd, app_id, command, config, factory).await
+                Box::pin(xdg_launch(cwd, app_id, command, config, factory)).await
             }
         }
         Command::Launch {
@@ -1088,6 +1092,7 @@ async fn run_headless_on(
                         splint_id,
                         incarnation: Some(incarnation),
                         scrollback_rows: 16,
+                        omit_images: false,
                     })
                     .await?,
             )
@@ -1166,6 +1171,8 @@ async fn run_headless_on(
             print_response(
                 connection
                     .request(Request::SwapSplints {
+                        expected_first_incarnation: None,
+                        expected_second_incarnation: None,
                         expected_topology_revision,
                         first_splint_id,
                         second_splint_id,
@@ -1242,6 +1249,7 @@ async fn run_headless_on(
             print_response(
                 connection
                     .request(Request::JoinSplintIntoDojo {
+                        expected_target_incarnation: None,
                         expected_incarnation,
                         expected_topology_revision,
                         source_splint_id,

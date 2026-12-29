@@ -751,7 +751,10 @@ fn write_all(fd: &OwnedFd, mut bytes: &[u8]) -> io::Result<()> {
 
 /// Hashes a snapshot with positioned reads, so the shared file offset of a
 /// sealed memfd that other descriptors also name is neither used nor moved.
-fn hash_descriptor(fd: &OwnedFd, expected_size: u64) -> Result<[u8; 32], ExecutableSnapshotError> {
+pub(crate) fn hash_descriptor(
+    fd: &OwnedFd,
+    expected_size: u64,
+) -> Result<[u8; 32], ExecutableSnapshotError> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0_u8; HASH_BUFFER_BYTES].into_boxed_slice();
     let mut total = 0_u64;

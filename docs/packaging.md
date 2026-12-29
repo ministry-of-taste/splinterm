@@ -47,6 +47,19 @@ to the previous artifacts until candidate tooling replaces them. These staged
 recipes are not ready for AUR submission or installation. Never invent hashes
 for unpublished assets; use the reviewed candidate's generated drafts.
 
+## Upgrading to 0.4.0
+
+**Save your work first. Restarting `splinterd` ends every running shell.**
+The transition from 0.3.0 or earlier requires a one-time restart. Protocol
+51 clients can read the tiled view of a new daemon, but the older daemon
+cannot negotiate an in-place handoff to 0.4.0.
+
+Use a separate terminal, back up your layout and configuration, then follow
+the [installation and restart steps](#upgrading-to-030) below. Reopen your
+Windows and restart MCP clients after the daemon restarts. Keep the local
+and remote packages in sync to use protocol 52 features. For later upgrades
+run `splinterm upgrade` to check live handoff eligibility before confirming.
+
 ## Upgrading to 0.3.0
 
 **Save your work before upgrading from 0.2.0 or 0.1.x.** The daemon must

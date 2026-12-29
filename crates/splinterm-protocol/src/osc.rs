@@ -168,15 +168,16 @@ pub struct CommandOutputSpan {
 }
 
 impl CommandOutputSpan {
-    /// Validates span bounds and row-ID ordering.
+    /// Validates bounds. Row IDs identify chronological endpoints and need not increase.
     ///
     /// # Errors
-    /// Returns `InvalidArgument` when row IDs are zero/inverted or `row_count`
+    /// Returns `InvalidArgument` when row IDs are zero or disagree with the length or `row_count`
     /// is zero or exceeds the maximum retained history + visible rows.
     pub fn validate(self) -> Result<(), ProtocolError> {
         let max_rows = MAX_SCROLLBACK_LINES + usize::from(MAX_ROWS);
         if self.start_row_id == 0
-            || self.start_row_id > self.end_row_id
+            || self.end_row_id == 0
+            || (self.start_row_id == self.end_row_id) != (self.row_count == 1)
             || self.row_count == 0
             || self.row_count > max_rows
         {
@@ -189,7 +190,7 @@ impl CommandOutputSpan {
     }
 }
 
-/// Returns ascending row IDs for every row marked with `OSC 133;A` (`prompt_start`).
+/// Returns row IDs in display order for every row marked with `OSC 133;A` (`prompt_start`).
 #[must_use]
 pub fn prompt_row_ids(rows: &[TerminalRow]) -> Vec<u64> {
     rows.iter()
@@ -205,21 +206,24 @@ pub fn prompt_row_ids(rows: &[TerminalRow]) -> Vec<u64> {
 /// Finds the nearest retained `OSC 133;A` prompt row strictly before `from_row_id`.
 #[must_use]
 pub fn previous_prompt_row(rows: &[TerminalRow], from_row_id: u64) -> Option<u64> {
-    rows.iter().rev().find_map(|row| {
-        let row_id = row.row_id?;
-        (row_id < from_row_id && row.prompt_mark.is_some_and(|mark| mark.prompt_start))
-            .then_some(row_id)
-    })
+    let index = rows
+        .iter()
+        .position(|row| row.row_id == Some(from_row_id))?;
+    rows[..index].iter().rev().find_map(prompt_id)
 }
 
 /// Finds the nearest retained `OSC 133;A` prompt row strictly after `from_row_id`.
 #[must_use]
 pub fn next_prompt_row(rows: &[TerminalRow], from_row_id: u64) -> Option<u64> {
-    rows.iter().find_map(|row| {
-        let row_id = row.row_id?;
-        (row_id > from_row_id && row.prompt_mark.is_some_and(|mark| mark.prompt_start))
-            .then_some(row_id)
-    })
+    let index = rows
+        .iter()
+        .position(|row| row.row_id == Some(from_row_id))?;
+    rows[index + 1..].iter().find_map(prompt_id)
+}
+
+fn prompt_id(row: &TerminalRow) -> Option<u64> {
+    row.prompt_mark.filter(|mark| mark.prompt_start)?;
+    row.row_id
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -468,6 +472,62 @@ pub struct TerminalHyperlink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
     pub uri: String,
+}
+
+impl crate::TerminalSnapshot {
+    /// Reconciles page or live OSC 8 metadata with the rows retained locally.
+    /// Keep the visible and held screens first when the table reaches its cap.
+    /// Never reinterpret an existing label using a different destination.
+    pub fn merge_retained_hyperlinks(
+        &mut self,
+        incoming: impl IntoIterator<Item = TerminalHyperlink>,
+        held: Option<&[TerminalRow]>,
+    ) {
+        let mut table = std::collections::BTreeMap::new();
+        for link in std::mem::take(&mut self.hyperlinks)
+            .into_iter()
+            .chain(incoming)
+        {
+            if link.validate().is_err() {
+                continue;
+            }
+            table
+                .entry(link.hyperlink_id)
+                .and_modify(|entry: &mut Option<TerminalHyperlink>| {
+                    if entry.as_ref() != Some(&link) {
+                        *entry = None;
+                    }
+                })
+                .or_insert(Some(link));
+        }
+        if table.is_empty() {
+            return;
+        }
+        let mut retained = std::collections::BTreeMap::new();
+        for run in self
+            .visible_rows
+            .iter()
+            .chain(held.unwrap_or_default())
+            .chain(&self.scrollback_rows)
+            .flat_map(|row| &row.hyperlinks)
+        {
+            if retained.len() == MAX_HYPERLINKS_PER_SNAPSHOT {
+                break;
+            }
+            if let Some(Some(link)) = table.remove(&run.hyperlink_id) {
+                retained.insert(run.hyperlink_id, link);
+            }
+        }
+        for row in self
+            .visible_rows
+            .iter_mut()
+            .chain(&mut self.scrollback_rows)
+        {
+            row.hyperlinks
+                .retain(|run| retained.contains_key(&run.hyperlink_id));
+        }
+        self.hyperlinks = retained.into_values().collect();
+    }
 }
 
 impl TerminalHyperlink {

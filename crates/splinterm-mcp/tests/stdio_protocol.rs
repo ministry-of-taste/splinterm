@@ -1404,6 +1404,7 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                         splint_id: requested,
                         incarnation: None,
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
                 ) if requested == splint_id => {
                     write_private_frame(
@@ -1574,6 +1575,7 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                         splint_id: requested,
                         incarnation: None,
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
                 ) if requested == splint_id => write_private_frame(
                     &mut stream,
@@ -1641,6 +1643,7 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                         splint_id: requested,
                         incarnation: None,
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
                 ) if requested == splint_id => {
                     // A full-screen program on the alternate screen: a row
@@ -1945,6 +1948,7 @@ fn prompt_injection_values_remain_inert_untrusted_data() {
                         splint_id: requested,
                         incarnation: None,
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
                 ) if requested == splint_id => {
                     let mut snapshot = reviewed_terminal_snapshot();
@@ -3352,6 +3356,7 @@ fn resource_registry_enforces_duplicate_and_sixteen_entry_boundaries() {
                         splint_id,
                         incarnation: None,
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
             } = read_private_frame(&mut stream)
             else {
@@ -6749,6 +6754,7 @@ fn wait_refresh_reply(index: u64, request: Request, changed: bool) -> Response {
                 splint_id,
                 incarnation: Some(2),
                 scrollback_rows: 0,
+                omit_images: false,
             },
         ) => {
             let mut snapshot = reviewed_terminal_snapshot();
@@ -6929,6 +6935,7 @@ async fn code_uses_one_connection_and_preserves_trust_through_a_regex_wait() {
                         splint_id,
                         incarnation: Some(2),
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
                 ) if splint_id == pane => Response::Attached {
                     subscription_id: index,
@@ -7896,6 +7903,7 @@ fn regex_search_osc133_helpers_and_terminal_metadata_work_across_surfaces() {
                         splint_id: requested,
                         incarnation: None,
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
                 ) if requested == splint_id => {
                     write_private_frame(
@@ -8054,6 +8062,7 @@ fn regex_search_osc133_helpers_and_terminal_metadata_work_across_surfaces() {
                         splint_id: requested,
                         incarnation: Some(2),
                         scrollback_rows: 0,
+                        omit_images: false,
                     },
                 ) if requested == splint_id => {
                     write_private_frame(
@@ -8431,6 +8440,8 @@ fn layout_surgery_and_floating_splints_preserve_preflight_and_incarnation_guards
                 (
                     1,
                     Request::SwapSplints {
+                        expected_first_incarnation: Some(2),
+                        expected_second_incarnation: Some(3),
                         expected_topology_revision,
                         first_splint_id,
                         second_splint_id,
@@ -8576,6 +8587,7 @@ fn layout_surgery_and_floating_splints_preserve_preflight_and_incarnation_guards
                 (
                     11,
                     Request::JoinSplintIntoDojo {
+                        expected_target_incarnation: Some(3),
                         expected_incarnation: Some(2),
                         expected_topology_revision,
                         source_splint_id,

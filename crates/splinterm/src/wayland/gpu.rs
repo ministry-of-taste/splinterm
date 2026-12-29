@@ -24,8 +24,19 @@ use splinterm_gpu::{
     PremulColor, QuadSpec, ScissorRect,
 };
 
+use super::Window;
+
+/// The SHM path owns the layout, painting and hit regions of these strips.
+/// Switch for the whole frame so input can never target an invisible control.
 #[cfg(feature = "gpu")]
-use wayland_client::{Connection, protocol::wl_surface::WlSurface};
+pub(super) const fn supports_status_overlays(
+    history: Option<crate::renderer::HistoryOverlayStatus>,
+    transfers: &[(Rect, bool)],
+    lost: &[(Rect, &'static str)],
+    handoff: bool,
+) -> bool {
+    history.is_none() && transfers.is_empty() && lost.is_empty() && !handoff
+}
 
 /// Active surface presentation backend for one Wayland Window.
 pub(super) enum SurfaceBackend {
@@ -56,8 +67,7 @@ impl SurfaceBackend {
         configured: RendererBackend,
         short_lived_dialog: bool,
         has_capture: bool,
-        connection: &Connection,
-        wl_surface: &WlSurface,
+        window: &Window,
         width: u32,
         height: u32,
     ) -> Self {
@@ -71,12 +81,7 @@ impl SurfaceBackend {
         ) {
             return Self::CpuShm;
         }
-        match GpuSurfaceBackend::try_init(
-            connection.clone(),
-            wl_surface.clone(),
-            width.max(1),
-            height.max(1),
-        ) {
+        match GpuSurfaceBackend::try_init(window.clone(), width.max(1), height.max(1)) {
             Ok(gpu) => Self::Gpu(Box::new(gpu)),
             Err(error) => {
                 if !matches!(error, GpuError::NoHardwareAdapter)
@@ -91,16 +96,11 @@ impl SurfaceBackend {
 
     /// Under `--no-default-features`, always selects deterministic CPU SHM.
     #[cfg(not(feature = "gpu"))]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "matches the cfg(feature = gpu) constructor signature"
-    )]
     pub(super) fn initialize(
         _configured: RendererBackend,
         _short_lived_dialog: bool,
         _has_capture: bool,
-        _connection: &wayland_client::Connection,
-        _wl_surface: &wayland_client::protocol::wl_surface::WlSurface,
+        _window: &Window,
         _width: u32,
         _height: u32,
     ) -> Self {
@@ -197,19 +197,9 @@ pub(super) struct GpuSurfaceBackend {
 
 #[cfg(feature = "gpu")]
 impl GpuSurfaceBackend {
-    pub(super) fn try_init(
-        connection: Connection,
-        wl_surface: WlSurface,
-        width: u32,
-        height: u32,
-    ) -> Result<Self, GpuError> {
-        let presenter = GpuPresenter::new_wayland(
-            connection,
-            wl_surface,
-            width,
-            height,
-            GpuPresenterConfig::default(),
-        )?;
+    pub(super) fn try_init(window: Window, width: u32, height: u32) -> Result<Self, GpuError> {
+        let presenter =
+            GpuPresenter::new_wayland(window, width, height, GpuPresenterConfig::default())?;
         Ok(Self {
             presenter,
             overlay_generation: 0,
@@ -256,23 +246,21 @@ impl GpuSurfaceBackend {
             overlays: Vec::new(),
         };
 
-        // Ensure all glyphs and images before encoding; retry once if an atlas
-        // reset evicted earlier glyphs in the same frame.
-        for attempt in 0..2 {
+        // A later allocation can evict earlier draws, even in another pane.
+        if let Err(error) = upload_complete_frame(|clean| {
+            if clean {
+                self.presenter.reset_glyph_atlases();
+            }
             plan.panes.clear();
-            let mut reset_happened = false;
+            let mut reset = false;
             for pane in panes {
-                match adapt_pane_render_plan(&mut self.presenter, pane) {
-                    Ok((pane_plan, did_reset)) => {
-                        reset_happened |= did_reset;
-                        plan.panes.push(pane_plan);
-                    }
-                    Err(error) => return classify_gpu_present_error(&error),
-                }
+                let (pane_plan, did_reset) = adapt_pane_render_plan(&mut self.presenter, pane)?;
+                reset |= did_reset;
+                plan.panes.push(pane_plan);
             }
-            if !reset_happened || attempt == 1 {
-                break;
-            }
+            Ok((reset, self.presenter.glyph_atlas_bytes()))
+        }) {
+            return classify_gpu_present_error(&error);
         }
 
         if let Some(pixels) = overlay_bgra {
@@ -313,6 +301,26 @@ impl GpuSurfaceBackend {
     }
 }
 
+/// Retry an invalidated plan once from empty shelves at the current size.
+/// Each further retry requires actual growth of the bounded atlas textures.
+/// The presenter also checks residency while compiling the final draw calls.
+#[cfg(feature = "gpu")]
+fn upload_complete_frame(
+    mut upload: impl FnMut(bool) -> Result<(bool, usize), GpuError>,
+) -> Result<(), GpuError> {
+    let mut previous = None;
+    loop {
+        let (reset, capacity) = upload(previous.is_some())?;
+        if !reset {
+            return Ok(());
+        }
+        if previous.is_some_and(|bytes| capacity <= bytes) {
+            return Err(GpuError::IncompleteFrame("glyph atlas capacity"));
+        }
+        previous = Some(capacity);
+    }
+}
+
 #[cfg(feature = "gpu")]
 fn fnv1a_hash(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
@@ -332,7 +340,12 @@ fn premul_from_rgb_opaque(color: u32) -> PremulColor {
 }
 
 #[cfg(feature = "gpu")]
-pub(super) fn image_cache_key_from_digest(digest: &[u8; 32]) -> ImageCacheKey {
+fn image_cache_key(
+    digest: &[u8; 32],
+    width: u32,
+    height: u32,
+    format: PixelFormat32,
+) -> ImageCacheKey {
     let image_id = u64::from_le_bytes([
         digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
     ]);
@@ -343,6 +356,26 @@ pub(super) fn image_cache_key_from_digest(digest: &[u8; 32]) -> ImageCacheKey {
     ImageCacheKey {
         image_id,
         generation,
+        width,
+        height,
+        format,
+    }
+}
+
+#[cfg(feature = "gpu")]
+const fn glyph_key(
+    face_id: u32,
+    glyph_id: u32,
+    scale_key: u32,
+    generation: u64,
+    raster_size: f32,
+) -> GpuGlyphKey {
+    GpuGlyphKey {
+        face_id,
+        glyph_id,
+        scale_key,
+        generation,
+        raster_size_bits: raster_size.to_bits(),
     }
 }
 
@@ -398,16 +431,20 @@ fn adapt_pane_render_plan(
     let mut push_images =
         |draws: &[crate::renderer::ResolvedImageDraw], tier: ImageTier| -> Result<(), GpuError> {
             for draw in draws {
-                let Some(image) = pane.frame.images().get(draw.image_index) else {
-                    continue;
-                };
-                let key = image_cache_key_from_digest(&image.metadata().digest);
+                let image = pane
+                    .frame
+                    .images()
+                    .get(draw.image_index)
+                    .ok_or(GpuError::IncompleteFrame("image source"))?;
+                let key = image_cache_key(
+                    &image.metadata().digest,
+                    draw.source_width,
+                    draw.source_height,
+                    PixelFormat32::PremulBgra8,
+                );
                 if !presenter.has_image(key) {
                     presenter.ensure_image(ImageUpload {
                         key,
-                        width: draw.source_width,
-                        height: draw.source_height,
-                        format: PixelFormat32::PremulBgra8,
                         pixels: image.source_bytes(),
                     })?;
                 }
@@ -469,15 +506,17 @@ fn adapt_pane_render_plan(
                 if width == 0 || height == 0 {
                     continue;
                 }
-                let Some(cached) = pane.frame.cached_glyph(key) else {
-                    continue;
-                };
-                let gpu_key = GpuGlyphKey {
-                    face_id: u32::try_from(key.face()).unwrap_or(u32::MAX),
-                    glyph_id: u32::from(key.glyph()),
+                let cached = pane
+                    .frame
+                    .cached_glyph(key)
+                    .ok_or(GpuError::IncompleteFrame("glyph bitmap"))?;
+                let gpu_key = glyph_key(
+                    u32::try_from(key.face()).unwrap_or(u32::MAX),
+                    u32::from(key.glyph()),
                     scale_key,
                     generation,
-                };
+                    pane.frame.font_size(),
+                );
                 match kind {
                     GlyphBitmapKind::Mask => {
                         if !presenter.has_mono_glyph(gpu_key) {
@@ -758,8 +797,76 @@ mod tests {
 
     #[cfg(feature = "gpu")]
     #[test]
+    fn gpu_keys_separate_fixed_scale_zoom_and_equal_bytes_with_different_shapes() {
+        let at_size = |size| glyph_key(0, 65, 120, 1, size);
+        assert_ne!(at_size(16.0), at_size(16.5));
+        assert_eq!(at_size(16.0), at_size(16.0));
+        let digest = [0x3b; 32];
+        let keys = [
+            image_cache_key(&digest, 1, 2, PixelFormat32::PremulBgra8),
+            image_cache_key(&digest, 2, 1, PixelFormat32::PremulBgra8),
+            image_cache_key(&digest, 1, 2, PixelFormat32::PremulRgba8),
+        ];
+        let mut cache = std::collections::HashMap::new();
+        for (index, key) in keys.into_iter().enumerate() {
+            assert!(cache.insert(key, index).is_none());
+        }
+        assert_eq!(cache[&keys[0]], 0);
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_upload_repeats_for_growth_and_stops_when_the_frame_cannot_fit() {
+        use splinterm_gpu::{AtlasConfig, AtlasInsertOutcome, ShelfAtlas};
+        let exercise = |config: AtlasConfig, count: usize| {
+            let mut atlas = ShelfAtlas::new(config).unwrap();
+            let mut passes = 0;
+            let result = upload_complete_frame(|clean| {
+                passes += 1;
+                if clean {
+                    atlas.reset();
+                }
+                let mut reset = false;
+                for id in 0..count {
+                    reset |= matches!(
+                        atlas.insert_or_get(id, 32, 32).unwrap(),
+                        AtlasInsertOutcome::Inserted {
+                            evicted_all: true,
+                            ..
+                        }
+                    );
+                }
+                Ok((reset, atlas.backing_bytes()))
+            });
+            let resident = (0..count).filter(|id| atlas.get(id).is_some()).count();
+            (result, passes, resident)
+        };
+        let (result, passes, resident) = exercise(AtlasConfig::color_rgba8_default(), 500);
+        result.unwrap();
+        assert!(passes >= 3);
+        assert_eq!(resident, 500);
+        let small = AtlasConfig {
+            initial_width: 64,
+            initial_height: 64,
+            max_width: 64,
+            max_height: 64,
+            max_bytes: 64 * 64 * 4,
+            ..AtlasConfig::color_rgba8_default()
+        };
+        let (result, passes, resident) = exercise(small, 5);
+        assert_eq!(passes, 2);
+        assert!(resident < 5);
+        assert!(matches!(
+            classify_gpu_present_error(&result.unwrap_err()),
+            GpuPresentOutcome::FallbackToCpu(_)
+        ));
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
     fn gpu_image_cache_key_distinguishes_panes_and_retransmissions_by_digest() {
-        use super::image_cache_key_from_digest;
+        let image_cache_key_from_digest =
+            |digest| image_cache_key(digest, 1, 1, PixelFormat32::PremulBgra8);
 
         let first_digest = [0x11_u8; 32];
         let second_digest = [0x22_u8; 32];

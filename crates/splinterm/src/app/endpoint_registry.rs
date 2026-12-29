@@ -24,33 +24,34 @@ use splinterm::{
     remote_session::{
         AuthEnvironment, RemoteFailure, RemoteFailureKind, RemoteSession, RemoteSessionStatus,
     },
-    tab::{DojoTab, WindowTabSet},
+    tab::{WindowTabKey, WindowTabSet},
 };
 use splinterm_core::{DojoId, LairId, SplintId};
-use splinterm_protocol::{Request, Response};
+use splinterm_protocol::{Request, Response, TopologySnapshot};
 use tokio::sync::{mpsc, watch};
 
 use super::{
-    AgentStatusObservation, ExplorerObservation, ManagedDojo, ManagedWindowOpen,
-    TopologyManagerState, cancel_pane_tasks, close_unused_tabs_on_exit, create_daily_dojo,
-    finish_managed_window_open, inspect_managed_topology, lair_explorer_view,
-    persistent_window_open, presentation::PresentationOfferTracker, reconcile_managed_topology,
-    reconnect::resnapshot_managed_tabs, reopenable_dojo, window_dojo_identity,
-    window_has_tab_capacity,
+    AgentStatusObservation, ExplorerObservation, ManagedWindowOpen, TopologyManagerState,
+    cancel_pane_tasks, close_unused_tabs_on_exit, create_daily_dojo, finish_managed_window_open,
+    inspect_managed_topology, lair_explorer_view, persistent_window_open,
+    presentation::PresentationOfferTracker, reconcile_managed_topology,
+    reconnect::resnapshot_managed_tabs, remove_frontend_tab, retire_pane_tasks,
+    window_dojo_identity, window_has_tab_capacity,
 };
 use crate::app::{
     access_monitor::AccessMonitor,
     notifications::DesktopNotificationHub,
     observation_pool::EndpointObservationPool,
     remote_consent::spawn_remote_consent_responder,
-    scrollback_editor::launch_scrollback_editor_scratchpad,
-    session_catalog::{graphical_create_request, launch_parameters, recent_dojo_ids},
+    scrollback_editor::{fetch_bounded_scrollback_text, launch_scrollback_editor_scratchpad},
+    session_catalog::{launch_parameters, recent_dojo_ids},
 };
 
 /// One remote tab recorded by a v2 `WindowResumeRecord` waiting for its SSH
 /// session to reconnect non-interactively.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct PendingRemoteTab {
+    pub(super) active: bool,
     pub(super) lair_id: LairId,
     pub(super) dojo_id: DojoId,
     pub(super) focus: Option<SplintId>,
@@ -71,12 +72,21 @@ pub(super) struct EndpointSlot {
     pub(super) presentation_offers: PresentationOfferTracker,
     pub(super) access: AccessMonitor,
     pub(super) remote_consent: Option<tokio::task::JoinHandle<()>>,
-    pub(super) remote_status_rx: Option<watch::Receiver<RemoteSessionStatus>>,
     pub(super) pending_remote_tabs: Vec<PendingRemoteTab>,
 }
 
 impl Drop for EndpointSlot {
     fn drop(&mut self) {
+        for tab in self.state.tabs.iter() {
+            for task in tab
+                .value
+                .pane_tasks
+                .values()
+                .chain(tab.value.floating_pane_tasks.values())
+            {
+                task.cancellation.cancel();
+            }
+        }
         if let Some(handle) = self.remote_consent.take() {
             handle.abort();
         }
@@ -94,9 +104,6 @@ impl EndpointSlot {
     ) -> Self {
         let endpoint = factory.endpoint_id();
         let daemon = Some(DaemonIdentity::of(&connection));
-        let remote_status_rx = factory
-            .remote_session()
-            .map(RemoteSession::subscribe_status);
         let observation_pool =
             EndpointObservationPool::spawn(factory.clone(), image_cache, notifications);
         Self {
@@ -113,8 +120,59 @@ impl EndpointSlot {
             presentation_offers: PresentationOfferTracker::default(),
             access: AccessMonitor::default(),
             remote_consent,
-            remote_status_rx,
             pending_remote_tabs: Vec::new(),
+        }
+    }
+
+    fn new_empty(
+        factory: ConnectionFactory,
+        connection: Connection,
+        image_cache: &SharedImageContentCache,
+        notifications: Option<DesktopNotificationHub>,
+    ) -> Self {
+        Self::new_connected(
+            factory,
+            connection,
+            TopologyManagerState {
+                tabs: WindowTabSet::empty(),
+                transient_owners: HashMap::new(),
+                agent_status_republish: false,
+            },
+            image_cache.clone(),
+            notifications,
+            None,
+        )
+    }
+
+    fn needs_remote_recovery(&self) -> bool {
+        self.endpoint.is_remote()
+            && self.has_tabs()
+            && !self.lost
+            && (self.connection.is_none()
+                || self.factory.handoff_status().reconnect_pending().is_some()
+                || self.observation_pool.lost_streams()
+                || self
+                    .factory
+                    .remote_session()
+                    .is_some_and(|session| !session.is_connected()))
+    }
+
+    fn discard_old_streams(&mut self) {
+        self.connection = None;
+        self.access.reset();
+        if let Some(handle) = self.remote_consent.take() {
+            handle.abort();
+        }
+        for tab in self.state.tabs.iter_mut() {
+            tab.value.pending_focus = None;
+            for task in tab
+                .value
+                .pane_tasks
+                .values()
+                .chain(tab.value.floating_pane_tasks.values())
+            {
+                task.cancellation.cancel();
+            }
         }
     }
 
@@ -127,12 +185,188 @@ impl EndpointSlot {
     }
 }
 
+/// One task owns the disconnected slot until every live pane has a new
+/// subscription. The registry retains its tab count while it is away.
+struct RemoteRecovery {
+    endpoint: EndpointId,
+    pending: Vec<PendingRemoteTab>,
+    slot: Option<EndpointSlot>,
+    clipboard: splinterm::osc52::Osc52Hub,
+    notifications: Option<DesktopNotificationHub>,
+    updates: mpsc::Sender<WindowTopologyUpdate>,
+}
+
+impl RemoteRecovery {
+    fn epoch(&self) -> u64 {
+        self.slot
+            .as_ref()
+            .and_then(|slot| slot.factory.remote_session())
+            .map_or(0, RemoteSession::reconnect_epoch)
+    }
+
+    async fn report(&mut self, status: RemoteSessionStatus) {
+        let _ = self
+            .updates
+            .send(WindowTopologyUpdate::RemoteStatus {
+                endpoint: self.endpoint.clone(),
+                status,
+            })
+            .await;
+    }
+
+    async fn run(
+        &mut self,
+        interactive: bool,
+        config: &AppConfig,
+        settings: &watch::Receiver<TopologyReloadSettings>,
+        image_cache: &SharedImageContentCache,
+    ) -> Result<()> {
+        self.report(RemoteSessionStatus::Reconnecting {
+            epoch: self.epoch(),
+            attempt: 1,
+        })
+        .await;
+        if let Some(slot) = self.slot.as_mut() {
+            return recover_connected_tabs(
+                slot,
+                interactive,
+                config,
+                settings,
+                image_cache,
+                &self.updates,
+            )
+            .await;
+        }
+
+        let profile = load_remote_profile(
+            self.endpoint
+                .remote_profile()
+                .context("expected a remote profile")?,
+        )?;
+        let factory = if interactive {
+            ConnectionFactory::remote_with_options(&profile, config.remote_images).await?
+        } else {
+            connect_remote_factory_non_interactive(&profile, config.remote_images).await?
+        };
+        let factory = factory.with_window_clipboard(&self.clipboard);
+        let mut connection = factory.connect().await?;
+        let display_identity = factory.remote_display_identity(&connection);
+        let snapshot = inspect_managed_topology(&mut connection).await?;
+        let mut slot =
+            EndpointSlot::new_empty(factory, connection, image_cache, self.notifications.clone());
+        slot.pending_remote_tabs = std::mem::take(&mut self.pending);
+        // Own the partial restore even when a later tab loses the transport.
+        let slot = self.slot.insert(slot);
+        restore_pending_remote_tabs(slot, &snapshot, config, image_cache, &self.updates).await?;
+        slot.remote_consent = spawn_remote_consent_responder(
+            &slot.factory,
+            display_identity.as_ref(),
+            settings.clone(),
+        );
+        Ok(())
+    }
+}
+
+async fn recover_connected_tabs(
+    slot: &mut EndpointSlot,
+    interactive: bool,
+    config: &AppConfig,
+    settings: &watch::Receiver<TopologyReloadSettings>,
+    image_cache: &SharedImageContentCache,
+    updates: &mpsc::Sender<WindowTopologyUpdate>,
+) -> Result<()> {
+    let session = slot
+        .factory
+        .remote_session()
+        .context("missing SSH session")?
+        .clone();
+    let epoch = if interactive {
+        session.reconnect_interactive(None).await?
+    } else {
+        session.reconnect().await?
+    };
+    let mut connection = slot.factory.connect().await?;
+    let daemon = DaemonIdentity::of(&connection);
+    let snapshot = inspect_managed_topology(&mut connection).await?;
+    let deadline = tokio::time::Instant::now() + splinterm::handoff_status::RECONNECT_WINDOW;
+    // Controller and observation losses advance the handoff hub independently
+    // of SSH transport replacements. Only answer the loss we resnapshot for.
+    let handoff_epoch = slot.factory.handoff_status().reconnect_pending();
+    slot.observation_pool = EndpointObservationPool::spawn(
+        slot.factory.clone(),
+        image_cache.clone(),
+        slot.observation_pool.notifications.clone(),
+    );
+    let exited = resnapshot_managed_tabs(
+        &slot.factory,
+        Some(&slot.observation_pool),
+        config,
+        image_cache,
+        &mut slot.state,
+        &snapshot,
+        updates,
+        deadline,
+    )
+    .await?
+    .context("Window closed while reconnecting panes")?;
+    restore_pending_remote_tabs(slot, &snapshot, config, image_cache, updates).await?;
+    anyhow::ensure!(
+        session.is_connected()
+            && session.reconnect_epoch() == epoch
+            && !slot.observation_pool.lost_streams(),
+        "remote connection changed during pane recovery"
+    );
+    if let Some(pending) = handoff_epoch {
+        anyhow::ensure!(
+            slot.factory
+                .handoff_status()
+                .reconnected(daemon.generation, pending),
+            "a pane lost its connection during remote handoff recovery"
+        );
+    }
+    anyhow::ensure!(
+        slot.factory.handoff_status().reconnect_pending().is_none(),
+        "remote handoff changed during pane recovery"
+    );
+    updates
+        .send(WindowTopologyUpdate::Reconnected {
+            daemon_generation: daemon.generation,
+            reconnect_epoch: epoch,
+            exited,
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("Window closed while reconnecting"))?;
+    slot.remote_consent = spawn_remote_consent_responder(
+        &slot.factory,
+        slot.factory.remote_display_identity(&connection).as_ref(),
+        settings.clone(),
+    );
+    slot.connection = Some(connection);
+    slot.daemon = Some(daemon);
+    slot.lost = false;
+    slot.explorer_observation = ExplorerObservation::default();
+    slot.agent_status_observation = AgentStatusObservation::default();
+    slot.presentation_offers = PresentationOfferTracker::default();
+    slot.access.reset();
+    Ok(())
+}
+
+struct RecoveringTabs {
+    count: usize,
+    /// Only existing views can be selected while the job owns the slot.
+    attached: HashSet<DojoId>,
+    selected: Option<DojoId>,
+}
+
 /// Registry holding all active local and remote endpoint slots for one Window.
 pub(super) struct EndpointRegistry {
     pub(super) primary: EndpointId,
     pub(super) slots: HashMap<EndpointId, EndpointSlot>,
     pub(super) pending_profiles: HashMap<String, Vec<PendingRemoteTab>>,
     pub(super) notifications: Option<DesktopNotificationHub>,
+    clipboard: splinterm::osc52::Osc52Hub,
+    recovering: HashMap<EndpointId, RecoveringTabs>,
+    recoveries: tokio::task::JoinSet<(RemoteRecovery, Result<()>)>,
 }
 
 impl EndpointRegistry {
@@ -140,25 +374,33 @@ impl EndpointRegistry {
         primary_slot: EndpointSlot,
         notifications: Option<DesktopNotificationHub>,
     ) -> Self {
+        let clipboard = primary_slot.factory.osc52().clone();
         let primary = primary_slot.endpoint.clone();
         let mut slots = HashMap::new();
         slots.insert(primary.clone(), primary_slot);
         Self {
             primary,
             slots,
+            clipboard,
             pending_profiles: HashMap::new(),
+            recovering: HashMap::new(),
+            recoveries: tokio::task::JoinSet::new(),
             notifications,
         }
     }
 
     pub(super) fn primary_slot_mut(&mut self) -> &mut EndpointSlot {
-        self.slots
-            .get_mut(&self.primary)
-            .expect("primary endpoint slot remains present")
+        self.slot_mut(&self.primary.clone())
+            .expect("launch endpoint present during initial restore")
     }
 
     pub(super) fn slot_mut(&mut self, endpoint: &EndpointId) -> Option<&mut EndpointSlot> {
-        self.slots.get_mut(endpoint)
+        let total = self.total_tab_count();
+        let slot = self.slots.get_mut(endpoint)?;
+        slot.state
+            .tabs
+            .set_external_tab_count(total - slot.state.tabs.len());
+        Some(slot)
     }
 
     pub(super) fn total_tab_count(&self) -> usize {
@@ -167,11 +409,125 @@ impl EndpointRegistry {
             .map(EndpointSlot::tab_count)
             .sum::<usize>()
             + self.pending_profiles.values().map(Vec::len).sum::<usize>()
+            + self
+                .recovering
+                .values()
+                .map(|tabs| tabs.count)
+                .sum::<usize>()
     }
 
     pub(super) fn has_any_tabs(&self) -> bool {
-        self.slots.values().any(EndpointSlot::has_tabs)
-            || self.pending_profiles.values().any(|tabs| !tabs.is_empty())
+        self.total_tab_count() != 0
+    }
+
+    pub(super) fn retire_empty_slots(&mut self) {
+        // No idle SSH slot, including the launch profile, should leave a
+        // disconnected factory behind for the next explicit profile open.
+        // Keep the local launch factory available to Explorer, without polling it.
+        self.slots
+            .retain(|key, slot| slot.has_tabs() || (key.is_local() && key == &self.primary));
+    }
+
+    /// Tab selection is local presentation state. An authentication failure
+    /// or a resnapshot in progress must not hide the reconnect controls.
+    pub(super) fn activate_tab(
+        &mut self,
+        endpoint: &EndpointId,
+        dojo_id: DojoId,
+    ) -> Option<WindowTopologyUpdate> {
+        if let Some(slot) = self.slots.get_mut(endpoint) {
+            return super::tab_switch_update(&mut slot.state, dojo_id);
+        }
+        let tabs = self.recovering.get_mut(endpoint)?;
+        if !tabs.attached.contains(&dojo_id) {
+            return None;
+        }
+        tabs.selected = Some(dojo_id);
+        Some(WindowTopologyUpdate::ActivateTab {
+            dojo_id,
+            explorer_target: None,
+        })
+    }
+
+    /// A captured batch is scoped by whole keys, even if a different host
+    /// assigned a Dojo the same UUID as the one being retained.
+    pub(super) async fn close_other_tabs(
+        &mut self,
+        retain: &WindowTabKey,
+        targets: Vec<WindowTabKey>,
+        config: &AppConfig,
+        updates: &mpsc::Sender<WindowTopologyUpdate>,
+    ) -> bool {
+        let present = self
+            .slots
+            .get(&retain.endpoint)
+            .is_some_and(|slot| slot.state.tabs.get_by_key(retain).is_some());
+        let Some(targets) = super::close_other_tab_targets(retain, present, targets) else {
+            return true;
+        };
+        if targets
+            .iter()
+            .any(|key| self.recovering.contains_key(&key.endpoint))
+        {
+            return updates
+                .send(WindowTopologyUpdate::TabFailed {
+                    explorer_target: None,
+                    dojo_id: None,
+                    message:
+                        "Wait for the remote tabs to finish reconnecting before closing other tabs"
+                            .into(),
+                })
+                .await
+                .is_ok();
+        }
+        for key in targets {
+            let destination = endpoint_update_sender(updates, &self.primary, &key.endpoint);
+            if self.remove_offline_tab(&key.endpoint, key.dojo_id) {
+                if !remove_frontend_tab(&destination, key.dojo_id).await {
+                    return false;
+                }
+            } else if let Some(slot) = self.slots.get_mut(&key.endpoint)
+                && let Some(connection) = slot.connection.as_mut()
+                && let Some(removed) = slot.state.tabs.close_key(&key)
+            {
+                let acknowledged = remove_frontend_tab(&destination, key.dojo_id).await;
+                super::release_managed_tab(connection, config, &mut slot.state, removed).await;
+                if !acknowledged {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn remove_offline_tab(&mut self, endpoint: &EndpointId, dojo_id: DojoId) -> bool {
+        let Some(profile) = endpoint.remote_profile() else {
+            return false;
+        };
+        let pending = if let Some(slot) = self.slots.get_mut(endpoint) {
+            // A failed reconnect cannot perform a daemon mutation. Closing
+            // its view still retires exactly this endpoint's pane tasks.
+            if slot.connection.is_none()
+                && let Some(tab) = slot.state.tabs.close(dojo_id)
+            {
+                retire_pane_tasks(tab.value.pane_tasks);
+                retire_pane_tasks(tab.value.floating_pane_tasks);
+                return true;
+            }
+            &mut slot.pending_remote_tabs
+        } else if let Some(tabs) = self.pending_profiles.get_mut(profile) {
+            tabs
+        } else {
+            return false;
+        };
+        let Some(index) = pending.iter().position(|tab| tab.dojo_id == dojo_id) else {
+            return false;
+        };
+        pending.remove(index);
+        if pending.is_empty() {
+            self.pending_profiles.remove(profile);
+        }
+        true
     }
 
     pub(super) fn record_pending_remote_tab(&mut self, profile: String, tab: PendingRemoteTab) {
@@ -188,6 +544,7 @@ impl EndpointRegistry {
     /// sections.
     pub(super) async fn collect_explorer_view(
         &mut self,
+        active_endpoint: &EndpointId,
         focused_splint: Option<SplintId>,
     ) -> Result<NavigationExplorerView> {
         let mut endpoints: Vec<EndpointId> = self.slots.keys().cloned().collect();
@@ -200,22 +557,37 @@ impl EndpointRegistry {
         let mut views = Vec::new();
         let mut primary_error = None;
         for endpoint in endpoints {
-            let Some(slot) = self.slots.get_mut(&endpoint) else {
+            let active = *active_endpoint == endpoint;
+            let Some(slot) = self.slot_mut(&endpoint) else {
                 continue;
             };
             let Some(connection) = slot.connection.as_mut() else {
                 continue;
             };
-            let slot_focus = if endpoint == self.primary {
-                focused_splint
-            } else {
-                None
-            };
+            let slot_focus = if active { focused_splint } else { None };
             match lair_explorer_view(&slot.factory, connection, slot_focus, &slot.state.tabs).await
             {
-                Ok(view) => views.push(view),
+                Ok(mut view) => {
+                    anyhow::ensure!(
+                        view.endpoint == endpoint,
+                        "Explorer endpoint identity changed"
+                    );
+                    if !active {
+                        view.current = None;
+                        for lair in &mut view.lairs {
+                            lair.current_here = false;
+                            for dojo in &mut lair.dojos {
+                                dojo.active_here = false;
+                                for splint in &mut dojo.splints {
+                                    splint.focused_here = false;
+                                }
+                            }
+                        }
+                    }
+                    views.push(view);
+                }
                 Err(error) => {
-                    if endpoint == self.primary {
+                    if active {
                         primary_error = Some(error);
                     }
                 }
@@ -227,16 +599,54 @@ impl EndpointRegistry {
             }
             bail!("no connected endpoints available for Lair Explorer");
         }
-        if views.len() == 1 {
-            return Ok(views.pop().expect("single view"));
+        // Include the trusted profile in flat lists as well as section headers.
+        let multiple = views.len() > 1;
+        for view in &mut views {
+            if multiple || view.endpoint != *active_endpoint {
+                let label =
+                    splinterm::navigation_projection::explorer_section_label(&view.endpoint);
+                for lair in &mut view.lairs {
+                    lair.label = format!("{label} · {}", lair.label);
+                }
+            }
         }
         NavigationExplorerView::merge_endpoints(views)
             .context("no endpoints available to build Lair Explorer view")
     }
 
+    async fn connect_remote_profile(
+        profile_name: &str,
+        endpoint: &EndpointId,
+        config: &AppConfig,
+        updates: &mpsc::Sender<WindowTopologyUpdate>,
+    ) -> Result<ConnectionFactory> {
+        let profile = load_remote_profile(profile_name)?;
+        let _ = updates
+            .send(WindowTopologyUpdate::RemoteStatus {
+                endpoint: endpoint.clone(),
+                status: RemoteSessionStatus::Reconnecting {
+                    epoch: 0,
+                    attempt: 1,
+                },
+            })
+            .await;
+        match ConnectionFactory::remote_with_options(&profile, config.remote_images).await {
+            Ok(factory) => Ok(factory),
+            Err(error) => {
+                let status = classify_connect_failure_status(0, &error);
+                let _ = updates
+                    .send(WindowTopologyUpdate::RemoteStatus {
+                        endpoint: endpoint.clone(),
+                        status,
+                    })
+                    .await;
+                Err(error)
+            }
+        }
+    }
+
     /// Connects or reuses a remote profile slot and attaches a Dojo tab into
     /// the current Window without disturbing existing local or remote tabs.
-    #[allow(clippy::too_many_arguments)]
     pub(super) async fn open_remote_profile(
         &mut self,
         profile_name: &str,
@@ -245,81 +655,77 @@ impl EndpointRegistry {
         image_cache: &SharedImageContentCache,
         updates: &mpsc::Sender<WindowTopologyUpdate>,
     ) -> Result<()> {
+        let endpoint = EndpointId::remote(profile_name)?;
+        anyhow::ensure!(
+            !self.recovering.contains_key(&endpoint),
+            "remote connection is still recovering"
+        );
+        if self.pending_profiles.contains_key(profile_name)
+            || self.slots.get(&endpoint).is_some_and(|slot| slot.lost)
+        {
+            return self.start_remote_recovery(
+                profile_name,
+                true,
+                config,
+                settings,
+                image_cache,
+                updates,
+            );
+        }
         if !window_has_tab_capacity(self.total_tab_count()) {
             bail!(
                 "a Window may contain at most {} Dojo tabs",
                 splinterm::tab::MAX_WINDOW_TABS
             );
         }
-        let endpoint = EndpointId::remote(profile_name)?;
         if !self.slots.contains_key(&endpoint) {
-            let profile = load_remote_profile(profile_name)?;
-            let _ = updates
-                .send(WindowTopologyUpdate::RemoteStatus {
-                    endpoint: endpoint.clone(),
-                    status: RemoteSessionStatus::Reconnecting {
-                        epoch: 0,
-                        attempt: 1,
-                    },
-                })
-                .await;
-            let factory = match ConnectionFactory::remote_with_options(
-                &profile,
-                config.remote_images,
-            )
-            .await
-            {
-                Ok(factory) => factory,
-                Err(error) => {
-                    let status = classify_connect_failure_status(0, &error);
-                    let _ = updates
-                        .send(WindowTopologyUpdate::RemoteStatus {
-                            endpoint: endpoint.clone(),
-                            status,
-                        })
-                        .await;
-                    return Err(error);
-                }
-            };
-            let connection = factory.connect().await?;
+            let factory =
+                Self::connect_remote_profile(profile_name, &endpoint, config, updates).await?;
+            let factory = factory.with_window_clipboard(&self.clipboard);
+            let mut connection = factory.connect().await?;
             let display_identity = factory.remote_display_identity(&connection);
-            let consent = spawn_remote_consent_responder(
-                &factory,
+            let target =
+                select_or_create_remote_dojo(&factory, &mut connection, config, &HashSet::new())
+                    .await?;
+            let mut slot = EndpointSlot::new_empty(
+                factory,
+                connection,
+                image_cache,
+                self.notifications.clone(),
+            );
+            let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
+            finish_managed_window_open(
+                &slot.factory,
+                Some(&slot.observation_pool),
+                Ok(target),
+                &mut slot.state,
+                config,
+                image_cache,
+                &slot_updates,
+                None,
+            )
+            .await;
+            anyhow::ensure!(slot.has_tabs(), "could not open initial remote tab");
+            slot.remote_consent = spawn_remote_consent_responder(
+                &slot.factory,
                 display_identity.as_ref(),
                 settings.clone(),
             );
-            if let Some(session) = factory.remote_session() {
-                let _ = updates
+            if let Some(session) = slot.factory.remote_session() {
+                let _ = slot_updates
                     .send(WindowTopologyUpdate::RemoteStatus {
                         endpoint: endpoint.clone(),
                         status: session.status(),
                     })
                     .await;
             }
-            let pending = self
-                .pending_profiles
-                .remove(profile_name)
-                .unwrap_or_default();
-            let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
-            let mut slot = create_remote_slot_and_open_initial_tab(
-                factory,
-                connection,
-                config,
-                image_cache,
-                self.notifications.clone(),
-                consent,
-                &slot_updates,
-                pending,
-            )
-            .await?;
-            slot.endpoint = endpoint.clone();
             self.slots.insert(endpoint, slot);
             return Ok(());
         }
 
+        let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
         let slot = self
-            .slots
-            .get_mut(&endpoint)
+            .slot_mut(&endpoint)
             .context("remote endpoint slot disappeared")?;
         let connection = slot
             .connection
@@ -327,7 +733,6 @@ impl EndpointRegistry {
             .context("remote endpoint is currently disconnected")?;
         let opened: HashSet<DojoId> = slot.state.tabs.iter().map(|tab| tab.dojo_id).collect();
         let target = select_or_create_remote_dojo(&slot.factory, connection, config, &opened).await;
-        let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
         finish_managed_window_open(
             &slot.factory,
             Some(&slot.observation_pool),
@@ -342,14 +747,10 @@ impl EndpointRegistry {
         Ok(())
     }
 
-    /// Reconnects a remote profile slot (non-interactively or interactively
-    /// after explicit user action) and restores its tabs.
-    #[allow(
-        clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "remote reconnect spans session setup, consent binding, and tab restoration"
-    )]
-    pub(super) async fn reconnect_remote_profile(
+    /// Move the endpoint into a bounded, Window-owned task. The manager keeps
+    /// processing other endpoints while SSH authenticates and the panes attach.
+    /// No input receiver or mutation queue crosses the connection boundary.
+    pub(super) fn start_remote_recovery(
         &mut self,
         profile_name: &str,
         interactive: bool,
@@ -359,195 +760,260 @@ impl EndpointRegistry {
         updates: &mpsc::Sender<WindowTopologyUpdate>,
     ) -> Result<()> {
         let endpoint = EndpointId::remote(profile_name)?;
-        if !self.slots.contains_key(&endpoint) {
-            let profile = load_remote_profile(profile_name)?;
-            let _ = updates
-                .send(WindowTopologyUpdate::RemoteStatus {
-                    endpoint: endpoint.clone(),
-                    status: RemoteSessionStatus::Reconnecting {
-                        epoch: 0,
-                        attempt: 1,
-                    },
-                })
-                .await;
-            let factory = if interactive {
-                ConnectionFactory::remote_with_options(&profile, config.remote_images).await
-            } else {
-                connect_remote_factory_non_interactive(&profile, config.remote_images).await
-            };
-            let factory = match factory {
-                Ok(factory) => factory,
-                Err(error) => {
-                    let _ = updates
-                        .send(WindowTopologyUpdate::RemoteStatus {
-                            endpoint: endpoint.clone(),
-                            status: classify_connect_failure_status(0, &error),
-                        })
-                        .await;
-                    return Err(error);
-                }
-            };
-            let mut connection = factory.connect().await?;
-            let display_identity = factory.remote_display_identity(&connection);
-            let consent = spawn_remote_consent_responder(
-                &factory,
-                display_identity.as_ref(),
-                settings.clone(),
-            );
-            if let Some(session) = factory.remote_session() {
-                let _ = updates
-                    .send(WindowTopologyUpdate::RemoteStatus {
-                        endpoint: endpoint.clone(),
-                        status: session.status(),
-                    })
-                    .await;
-            }
-            let pending = self
-                .pending_profiles
-                .remove(profile_name)
-                .unwrap_or_default();
-            let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
-            let mut slot = if pending.is_empty() {
-                create_remote_slot_and_open_initial_tab(
-                    factory,
-                    connection,
-                    config,
-                    image_cache,
-                    self.notifications.clone(),
-                    consent,
-                    &slot_updates,
-                    Vec::new(),
-                )
-                .await?
-            } else {
-                restore_pending_remote_slot(
-                    factory,
-                    &mut connection,
-                    config,
-                    image_cache,
-                    self.notifications.clone(),
-                    consent,
-                    &slot_updates,
-                    pending,
-                )
-                .await?
-            };
-            slot.endpoint = endpoint.clone();
-            self.slots.insert(endpoint, slot);
+        if self.recovering.contains_key(&endpoint) {
             return Ok(());
         }
-
-        let slot = self
-            .slots
-            .get_mut(&endpoint)
-            .context("remote endpoint slot missing")?;
-        if let Some(session) = slot.factory.remote_session() {
-            let outcome = if interactive {
-                session.reconnect_interactive(None).await
-            } else {
-                session.reconnect().await
-            };
-            let _ = updates
-                .send(WindowTopologyUpdate::RemoteStatus {
-                    endpoint: endpoint.clone(),
-                    status: session.status(),
-                })
-                .await;
-            outcome?;
+        let pending = self
+            .pending_profiles
+            .remove(profile_name)
+            .unwrap_or_default();
+        let mut slot = self.slots.remove(&endpoint);
+        let count = slot.as_ref().map_or(0, EndpointSlot::tab_count) + pending.len();
+        if count == 0 && slot.is_none() {
+            bail!("remote profile has no tab to reconnect");
         }
-        let mut connection = slot.factory.connect().await?;
-        let daemon = DaemonIdentity::of(&connection);
-        let snapshot = inspect_managed_topology(&mut connection).await?;
-        let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
-        let deadline = tokio::time::Instant::now() + splinterm::handoff_status::RECONNECT_WINDOW;
-        if !slot.state.tabs.is_empty() {
-            let _ = resnapshot_managed_tabs(
-                &slot.factory,
-                Some(&slot.observation_pool),
-                config,
-                image_cache,
-                &mut slot.state,
-                &snapshot,
-                &slot_updates,
-                deadline,
-            )
-            .await?;
+        if let Some(slot) = slot.as_mut() {
+            let handoff = slot.factory.handoff_status();
+            if handoff.reconnect_pending().is_none() {
+                // The topology channel may see the loss before any pane does.
+                let _ = handoff.begin_reconnect();
+            }
+            slot.discard_old_streams();
+            // This job already owns its pending reservations. Filling them
+            // cannot consume any additional Window capacity.
+            slot.state
+                .tabs
+                .set_external_tab_count(self.total_tab_count());
         }
-        let pending = std::mem::take(&mut slot.pending_remote_tabs);
-        for item in pending {
-            open_pending_remote_tab(
-                &slot.factory,
-                &slot.observation_pool,
-                &mut connection,
-                config,
-                image_cache,
-                &slot_updates,
-                &mut slot.state,
-                item,
-            )
-            .await;
-        }
-        slot.connection = Some(connection);
-        slot.daemon = Some(daemon);
-        slot.lost = false;
-        slot.explorer_observation = ExplorerObservation::default();
-        slot.agent_status_observation = AgentStatusObservation::default();
-        slot.presentation_offers = PresentationOfferTracker::default();
-        slot.access.reset();
+        let mut job = RemoteRecovery {
+            clipboard: self.clipboard.clone(),
+            endpoint: endpoint.clone(),
+            pending,
+            slot,
+            notifications: self.notifications.clone(),
+            updates: endpoint_update_sender(updates, &self.primary, &endpoint),
+        };
+        let settings = settings.clone();
+        let config = config.clone();
+        let image_cache = image_cache.clone();
+        let attached = job
+            .slot
+            .iter()
+            .flat_map(|slot| slot.state.tabs.iter().map(|tab| tab.dojo_id))
+            .collect();
+        self.recovering.insert(
+            endpoint,
+            RecoveringTabs {
+                count,
+                attached,
+                selected: None,
+            },
+        );
+        self.recoveries.spawn(async move {
+            let result = job.run(interactive, &config, &settings, &image_cache).await;
+            if let Err(error) = &result {
+                if let Some(slot) = &mut job.slot {
+                    slot.discard_old_streams();
+                    slot.lost = true;
+                }
+                job.report(classify_connect_failure_status(job.epoch(), error))
+                    .await;
+            }
+            (job, result)
+        });
         Ok(())
     }
 
-    /// Launches sanitized bounded scrollback from `(endpoint, splint_id)` in a
-    /// **local** floating scratchpad pane, connecting `EndpointId::Local` on
-    /// demand if this Window currently holds only remote tabs.
+    pub(super) async fn service_remote_recovery(
+        &mut self,
+        config: &AppConfig,
+        settings: &watch::Receiver<TopologyReloadSettings>,
+        image_cache: &SharedImageContentCache,
+        updates: &mpsc::Sender<WindowTopologyUpdate>,
+    ) -> Result<()> {
+        while let Some(completed) = self.recoveries.try_join_next() {
+            let (mut job, result) = completed.context("remote recovery task failed")?;
+            if let Some(tabs) = self.recovering.remove(&job.endpoint)
+                && let Some(selected) = tabs.selected
+                && let Some(slot) = job.slot.as_mut()
+            {
+                slot.state.tabs.activate(selected);
+            }
+            if result.is_ok()
+                && let Some(session) = job
+                    .slot
+                    .as_ref()
+                    .and_then(|slot| slot.factory.remote_session())
+            {
+                job.report(session.status()).await;
+            }
+            if let Some(slot) = job.slot {
+                self.slots.insert(job.endpoint.clone(), slot);
+            }
+            if !job.pending.is_empty()
+                && let EndpointId::Remote(profile) = &job.endpoint
+            {
+                self.pending_profiles.insert(profile.clone(), job.pending);
+            }
+            if let Err(error) = result {
+                eprintln!(
+                    "splinterm: {} awaits manual reconnect: {error:#}",
+                    job.endpoint
+                );
+            }
+        }
+        let lost: Vec<_> = self
+            .slots
+            .values()
+            .filter(|slot| slot.needs_remote_recovery())
+            .filter_map(|slot| slot.endpoint.remote_profile().map(str::to_owned))
+            .collect();
+        for profile in lost {
+            self.start_remote_recovery(&profile, false, config, settings, image_cache, updates)?;
+        }
+        Ok(())
+    }
+
+    /// Local captures stay on their exact originating tab. Remote captures get a
+    /// fresh client-bound local Lair owned by this Window, even if other Windows
+    /// have open local shells. No capture file exists until `OpenTab` is acknowledged.
     pub(super) async fn open_scrollback_in_editor(
         &mut self,
-        source_endpoint: &EndpointId,
-        source_splint_id: SplintId,
+        key: WindowTabKey,
+        splint_id: SplintId,
+        incarnation: u64,
         config: &AppConfig,
-    ) -> Result<SplintId> {
-        let local_target = self.slots.get(&EndpointId::Local).and_then(|local_slot| {
-            local_slot
-                .state
-                .tabs
-                .active()
-                .or_else(|| local_slot.state.tabs.iter().next())
-                .map(|tab| (local_slot.factory.clone(), tab.dojo_id))
-        });
-
-        let (local_factory, local_dojo_id) = if let Some(target) = local_target {
-            target
-        } else {
-            // Connect EndpointId::Local on demand when viewing a remote-only Window.
-            let factory = ConnectionFactory::local();
-            let mut local_conn = factory.connect().await?;
-            let dojo_id =
-                find_or_create_local_scratchpad_dojo(&factory, &mut local_conn, config).await?;
-            (factory, dojo_id)
-        };
-
-        let source_slot = self
+        image_cache: &SharedImageContentCache,
+        updates: &mpsc::Sender<WindowTopologyUpdate>,
+    ) -> Result<()> {
+        if key.endpoint.is_remote() && !window_has_tab_capacity(self.total_tab_count()) {
+            bail!("no free tab for a local scrollback scratchpad");
+        }
+        let source = self
             .slots
-            .get_mut(source_endpoint)
-            .with_context(|| format!("endpoint {source_endpoint} is not connected"))?;
-        let source_connection = source_slot
-            .connection
-            .as_mut()
-            .with_context(|| format!("endpoint {source_endpoint} has no active connection"))?;
+            .get(&key.endpoint)
+            .context("scrollback endpoint is not connected")?;
+        let tab = source
+            .state
+            .tabs
+            .get_by_key(&key)
+            .context("scrollback source tab closed")?;
+        let pane = tab.value.root.find_splint(splint_id).or_else(|| {
+            tab.value
+                .floating
+                .iter()
+                .map(|entry| &entry.splint)
+                .find(|pane| pane.id == splint_id)
+        });
+        anyhow::ensure!(
+            pane.is_some_and(|pane| pane.last_incarnation == Some(incarnation)),
+            "scrollback source pane has changed"
+        );
+        let mut connection = source.factory.connect().await?;
+        let text =
+            fetch_bounded_scrollback_text(&mut connection, key.dojo_id, splint_id, incarnation)
+                .await?;
+        drop(connection);
+        let dojo_id = if key.endpoint.is_local() {
+            key.dojo_id
+        } else {
+            self.open_local_scratchpad(config, image_cache, updates)
+                .await?
+        };
+        let local = self
+            .slots
+            .get_mut(&EndpointId::Local)
+            .context("local endpoint is not connected")?;
+        let managed = &mut local
+            .state
+            .tabs
+            .get_mut(dojo_id)
+            .context("scratchpad tab closed")?
+            .value;
+        let (editor, revision) =
+            launch_scrollback_editor_scratchpad(&text, &local.factory, dojo_id, config).await?;
+        managed.pending_focus = Some(super::PendingTopologyFocus {
+            splint_id: editor,
+            revision,
+            placeholder: None,
+        });
+        Ok(())
+    }
 
-        launch_scrollback_editor_scratchpad(
-            source_connection,
-            source_splint_id,
-            &local_factory,
-            local_dojo_id,
+    async fn open_local_scratchpad(
+        &mut self,
+        config: &AppConfig,
+        image_cache: &SharedImageContentCache,
+        updates: &mpsc::Sender<WindowTopologyUpdate>,
+    ) -> Result<DojoId> {
+        let key = EndpointId::Local;
+        if self.slots.get(&key).is_none_or(|slot| !slot.has_tabs()) {
+            let factory = self.slots.get(&key).map_or_else(
+                || ConnectionFactory::local().with_window_clipboard(&self.clipboard),
+                |slot| slot.factory.clone(),
+            );
+            let connection = factory.connect().await?;
+            let slot = EndpointSlot::new_empty(
+                factory,
+                connection,
+                image_cache,
+                self.notifications.clone(),
+            );
+            self.slots.insert(key.clone(), slot);
+        }
+        let destination = endpoint_update_sender(updates, &self.primary, &key);
+        let local = self.slot_mut(&key).context("missing local endpoint")?;
+        let mut owner = local.factory.connect().await?;
+        let expected = owner.topology_revision().await?;
+        let request = scratchpad_request(expected, config)?;
+        let Response::LairCreated {
+            lair,
+            topology_revision,
+            ..
+        } = owner.request(request).await?
+        else {
+            bail!("local daemon did not create a scrollback scratchpad");
+        };
+        let dojo = lair
+            .dojos
+            .first()
+            .context("scratchpad Lair has no Dojo")?
+            .clone();
+        let dojo_id = dojo.id;
+        let open = ManagedWindowOpen {
+            identity: window_dojo_identity(topology_revision, &lair, &dojo),
+            dojo,
+            transient_owner: Some(owner),
+            remember: false,
+            activate: true,
+            requested_focus: None,
+        };
+        finish_managed_window_open(
+            &local.factory,
+            Some(&local.observation_pool),
+            Ok(open),
+            &mut local.state,
             config,
+            image_cache,
+            &destination,
+            None,
         )
-        .await
+        .await;
+        anyhow::ensure!(
+            local.state.transient_owners.contains_key(&lair.id)
+                && local
+                    .state
+                    .tabs
+                    .active()
+                    .is_some_and(|tab| tab.lair_id == lair.id && tab.dojo_id == dojo_id),
+            "local scratchpad tab was not acknowledged"
+        );
+        Ok(dojo_id)
     }
 
     /// Attempts non-interactive background reconnect for any remote profiles
     /// recorded in a v2 `WindowResumeRecord`. Never spawns unsolicited askpass.
-    pub(super) async fn auto_reconnect_pending_remotes(
+    pub(super) fn auto_reconnect_pending_remotes(
         &mut self,
         config: &AppConfig,
         settings: &watch::Receiver<TopologyReloadSettings>,
@@ -556,9 +1022,8 @@ impl EndpointRegistry {
     ) {
         let profiles: Vec<String> = self.pending_profiles.keys().cloned().collect();
         for profile in profiles {
-            if let Err(error) = self
-                .reconnect_remote_profile(&profile, false, config, settings, image_cache, updates)
-                .await
+            if let Err(error) =
+                self.start_remote_recovery(&profile, false, config, settings, image_cache, updates)
             {
                 eprintln!(
                     "splinterm: remote profile {profile} pending manual reconnect after upgrade: {error:#}"
@@ -567,8 +1032,7 @@ impl EndpointRegistry {
         }
     }
 
-    /// Polls all non-primary endpoint slots for status changes, topology
-    /// updates, floating Splint updates, and non-interactive auto-reconnect.
+    /// Poll connected secondary endpoints. Recovery runs independently for all slots.
     #[allow(
         clippy::too_many_lines,
         reason = "secondary endpoint poll reconciles status, reconnect, topology, and explorer updates"
@@ -589,58 +1053,11 @@ impl EndpointRegistry {
             let Some(slot) = self.slots.get_mut(&endpoint) else {
                 continue;
             };
-            // Publish any observed RemoteSessionStatus change.
-            let mut needs_auto_reconnect = false;
-            if let Some(rx) = slot.remote_status_rx.as_mut()
-                && rx.has_changed().unwrap_or(false)
-            {
-                let status = rx.borrow_and_update().clone();
-                needs_auto_reconnect = matches!(status, RemoteSessionStatus::Disconnected { .. });
-                if updates
-                    .send(WindowTopologyUpdate::RemoteStatus {
-                        endpoint: endpoint.clone(),
-                        status,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return false;
-                }
-            }
-            if needs_auto_reconnect && let Some(session) = slot.factory.remote_session() {
-                if session.reconnect().await.is_ok()
-                    && let Ok(conn) = slot.factory.connect().await
-                {
-                    slot.daemon = Some(DaemonIdentity::of(&conn));
-                    slot.connection = Some(conn);
-                }
-                let _ = updates
-                    .send(WindowTopologyUpdate::RemoteStatus {
-                        endpoint: endpoint.clone(),
-                        status: session.status(),
-                    })
-                    .await;
-            }
             let Some(connection) = slot.connection.as_mut() else {
                 continue;
             };
             let Ok(snapshot) = inspect_managed_topology(connection).await else {
                 slot.connection = None;
-                if endpoint.is_remote() {
-                    let status = slot.factory.remote_session().map_or_else(
-                        || RemoteSessionStatus::Disconnected {
-                            epoch: 0,
-                            reason: "remote connection lost".to_owned(),
-                        },
-                        RemoteSession::status,
-                    );
-                    let _ = updates
-                        .send(WindowTopologyUpdate::RemoteStatus {
-                            endpoint: endpoint.clone(),
-                            status,
-                        })
-                        .await;
-                }
                 continue;
             };
             if slot.explorer_observation.observe(&snapshot)
@@ -675,10 +1092,7 @@ impl EndpointRegistry {
                 .await
                 .unwrap_or(true)
             {
-                // Secondary slot lost all tabs; remove the empty slot while keeping the Window alive.
-                if !slot.has_tabs() {
-                    self.slots.remove(&endpoint);
-                }
+                return false;
             }
         }
         true
@@ -686,6 +1100,7 @@ impl EndpointRegistry {
 
     /// Gracefully shuts down all slots on Window exit.
     pub(super) async fn shutdown(mut self, window_closing: bool, config: &AppConfig) {
+        self.recoveries.shutdown().await;
         for (_, mut slot) in self.slots.drain() {
             if window_closing && let Some(connection) = slot.connection.as_mut() {
                 close_unused_tabs_on_exit(connection, config, &mut slot.state).await;
@@ -825,296 +1240,80 @@ async fn select_or_create_remote_dojo(
     create_daily_dojo(factory, connection, config, source_splint, None).await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn create_remote_slot_and_open_initial_tab(
-    factory: ConnectionFactory,
-    mut connection: Connection,
+/// Only restore the recorded workspace. A vanished tab has no replacement
+/// and must release its placeholder and its slot in the Window's tab budget.
+async fn restore_pending_remote_tabs(
+    slot: &mut EndpointSlot,
+    snapshot: &TopologySnapshot,
     config: &AppConfig,
     image_cache: &SharedImageContentCache,
-    notifications: Option<DesktopNotificationHub>,
-    consent: Option<tokio::task::JoinHandle<()>>,
-    slot_updates: &mpsc::Sender<WindowTopologyUpdate>,
-    pending: Vec<PendingRemoteTab>,
-) -> Result<EndpointSlot> {
-    let opened = HashSet::new();
-    let open = select_or_create_remote_dojo(&factory, &mut connection, config, &opened).await?;
-    let identity = open.identity.clone();
-    let dojo = open.dojo.clone();
-    let observation_pool =
-        EndpointObservationPool::spawn(factory.clone(), image_cache.clone(), notifications.clone());
-    let prepared = super::prepare_managed_dojo(
-        &factory,
-        Some(&observation_pool),
-        config,
-        image_cache,
-        identity.clone(),
-        dojo.clone(),
-        open.requested_focus,
-    )
-    .await?;
-    let (acknowledged, acknowledgement) = tokio::sync::oneshot::channel();
-    if slot_updates
-        .send(WindowTopologyUpdate::OpenTab {
-            identity: prepared.identity.clone(),
-            layout: prepared.dojo.root.clone(),
-            panes: prepared.panes,
-            focused: prepared.dojo.default_focus,
-            acknowledged,
-            explorer_target: None,
-            activate: true,
-        })
-        .await
-        .is_err()
-    {
-        cancel_pane_tasks(prepared.pane_tasks).await;
-        cancel_pane_tasks(prepared.floating_pane_tasks).await;
-        bail!("Wayland tab update channel closed");
-    }
-    match acknowledgement.await {
-        Ok(Ok(())) => {}
-        Ok(Err(message)) => {
-            cancel_pane_tasks(prepared.pane_tasks).await;
-            cancel_pane_tasks(prepared.floating_pane_tasks).await;
-            bail!("Wayland rejected remote Dojo tab: {message}");
-        }
-        Err(_) => {
-            cancel_pane_tasks(prepared.pane_tasks).await;
-            cancel_pane_tasks(prepared.floating_pane_tasks).await;
-            bail!("Wayland dropped remote Dojo tab acknowledgement");
-        }
-    }
-    let mut transient_owners = HashMap::new();
-    if let Some(owner) = open.transient_owner {
-        transient_owners.insert(prepared.identity.lair_id, owner);
-    }
-    let state = TopologyManagerState {
-        tabs: WindowTabSet::new(DojoTab::new(
-            prepared.identity.lair_id,
-            prepared.dojo.id,
-            ManagedDojo {
-                identity: prepared.identity,
-                root: prepared.dojo.root,
-                floating: Vec::new(),
-                pending_focus: None,
-                pane_tasks: prepared.pane_tasks,
-                floating_pane_tasks: prepared.floating_pane_tasks,
-            },
-        )),
-        transient_owners,
-        agent_status_republish: false,
-    };
-    let mut slot = EndpointSlot::new_connected(
-        factory,
-        connection,
-        state,
-        image_cache.clone(),
-        notifications,
-        consent,
-    );
-    slot.observation_pool = observation_pool;
-    slot.pending_remote_tabs = pending;
-    Ok(slot)
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    reason = "restores ordered pending remote tabs into a freshly connected EndpointSlot"
-)]
-async fn restore_pending_remote_slot(
-    factory: ConnectionFactory,
-    connection: &mut Connection,
-    config: &AppConfig,
-    image_cache: &SharedImageContentCache,
-    notifications: Option<DesktopNotificationHub>,
-    consent: Option<tokio::task::JoinHandle<()>>,
-    slot_updates: &mpsc::Sender<WindowTopologyUpdate>,
-    pending: Vec<PendingRemoteTab>,
-) -> Result<EndpointSlot> {
-    let observation_pool =
-        EndpointObservationPool::spawn(factory.clone(), image_cache.clone(), notifications.clone());
-    let mut pending_iter = pending.into_iter();
-    let mut initial_tab = None;
-    for item in pending_iter.by_ref() {
-        let Ok((identity, dojo)) = reopenable_dojo(connection, item.lair_id, item.dojo_id).await
-        else {
-            continue;
-        };
-        let requested_focus = item
-            .focus
-            .filter(|focus| dojo.root.find_splint(*focus).is_some())
-            .map(|focus| (focus, None));
-        let prepared = super::prepare_managed_dojo(
-            &factory,
-            Some(&observation_pool),
-            config,
-            image_cache,
-            identity,
-            dojo,
-            requested_focus,
-        )
-        .await?;
-        let (acknowledged, acknowledgement) = tokio::sync::oneshot::channel();
-        if slot_updates
-            .send(WindowTopologyUpdate::OpenTab {
-                identity: prepared.identity.clone(),
-                layout: prepared.dojo.root.clone(),
-                panes: prepared.panes,
-                focused: requested_focus
-                    .map_or(prepared.dojo.default_focus, |(splint_id, _)| splint_id),
-                acknowledged,
-                explorer_target: None,
-                activate: false,
-            })
-            .await
-            .is_err()
-        {
-            cancel_pane_tasks(prepared.pane_tasks).await;
-            cancel_pane_tasks(prepared.floating_pane_tasks).await;
-            bail!("Wayland tab update channel closed");
-        }
-        match acknowledgement.await {
-            Ok(Ok(())) => {}
-            Ok(Err(message)) => {
-                cancel_pane_tasks(prepared.pane_tasks).await;
-                cancel_pane_tasks(prepared.floating_pane_tasks).await;
-                bail!("Wayland rejected restored remote Dojo tab: {message}");
-            }
-            Err(_) => {
-                cancel_pane_tasks(prepared.pane_tasks).await;
-                cancel_pane_tasks(prepared.floating_pane_tasks).await;
-                bail!("Wayland dropped restored remote Dojo tab acknowledgement");
-            }
-        }
-        initial_tab = Some(DojoTab::for_endpoint(
-            factory.endpoint_id(),
-            prepared.identity.lair_id,
-            prepared.dojo.id,
-            ManagedDojo {
-                identity: prepared.identity,
-                root: prepared.dojo.root,
-                floating: Vec::new(),
-                pending_focus: None,
-                pane_tasks: prepared.pane_tasks,
-                floating_pane_tasks: prepared.floating_pane_tasks,
-            },
-        ));
-        break;
-    }
-    let Some(first_tab) = initial_tab else {
-        let fresh_conn = factory.connect().await?;
-        return create_remote_slot_and_open_initial_tab(
-            factory,
-            fresh_conn,
-            config,
-            image_cache,
-            notifications,
-            consent,
-            slot_updates,
-            Vec::new(),
-        )
-        .await;
-    };
-    let mut state = TopologyManagerState {
-        tabs: WindowTabSet::new(first_tab),
-        transient_owners: HashMap::new(),
-        agent_status_republish: false,
-    };
-    for item in pending_iter {
-        open_pending_remote_tab(
-            &factory,
-            &observation_pool,
-            connection,
-            config,
-            image_cache,
-            slot_updates,
-            &mut state,
-            item,
-        )
-        .await;
-    }
-    let fresh_conn = factory.connect().await?;
-    let mut slot = EndpointSlot::new_connected(
-        factory,
-        fresh_conn,
-        state,
-        image_cache.clone(),
-        notifications,
-        consent,
-    );
-    slot.observation_pool = observation_pool;
-    Ok(slot)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn open_pending_remote_tab(
-    factory: &ConnectionFactory,
-    observation_pool: &EndpointObservationPool,
-    connection: &mut Connection,
-    config: &AppConfig,
-    image_cache: &SharedImageContentCache,
-    slot_updates: &mpsc::Sender<WindowTopologyUpdate>,
-    state: &mut TopologyManagerState,
-    item: PendingRemoteTab,
-) {
-    let target = reopenable_dojo(connection, item.lair_id, item.dojo_id)
-        .await
-        .map(|(identity, dojo)| {
-            let requested_focus = item
-                .focus
-                .filter(|focus| dojo.root.find_splint(*focus).is_some())
-                .map(|focus| (focus, None));
-            ManagedWindowOpen {
-                identity,
-                dojo,
+    updates: &mpsc::Sender<WindowTopologyUpdate>,
+) -> Result<()> {
+    while let Some(item) = slot.pending_remote_tabs.first().cloned() {
+        let target = snapshot
+            .topology
+            .lairs()
+            .find(|lair| lair.id == item.lair_id)
+            .and_then(|lair| {
+                lair.dojos
+                    .iter()
+                    .find(|dojo| dojo.id == item.dojo_id)
+                    .map(|dojo| (lair, dojo))
+            });
+        if let Some((lair, dojo)) = target {
+            let open = ManagedWindowOpen {
+                identity: window_dojo_identity(snapshot.revision, lair, dojo),
+                dojo: dojo.clone(),
                 transient_owner: None,
                 remember: false,
-                requested_focus,
+                activate: false,
+                requested_focus: item
+                    .focus
+                    .filter(|focus| dojo.root.find_splint(*focus).is_some())
+                    .map(|focus| (focus, None)),
+            };
+            finish_managed_window_open(
+                &slot.factory,
+                Some(&slot.observation_pool),
+                Ok(open),
+                &mut slot.state,
+                config,
+                image_cache,
+                updates,
+                None,
+            )
+            .await;
+            anyhow::ensure!(
+                slot.state.tabs.get(item.dojo_id).is_some(),
+                "could not restore remote tab {}",
+                item.dojo_id
+            );
+            if item.active || slot.state.tabs.len() == 1 {
+                slot.state.tabs.activate(item.dojo_id);
             }
-        });
-    finish_managed_window_open(
-        factory,
-        Some(observation_pool),
-        target,
-        state,
-        config,
-        image_cache,
-        slot_updates,
-        None,
-    )
-    .await;
+        } else {
+            anyhow::ensure!(
+                remove_frontend_tab(updates, item.dojo_id).await,
+                "Window closed while retiring a missing remote tab"
+            );
+        }
+        slot.pending_remote_tabs.remove(0);
+    }
+    Ok(())
 }
 
-async fn find_or_create_local_scratchpad_dojo(
-    factory: &ConnectionFactory,
-    connection: &mut Connection,
+fn scratchpad_request(
+    expected_topology_revision: splinterm_core::TopologyRevision,
     config: &AppConfig,
-) -> Result<DojoId> {
-    let Response::Lairs { lairs, .. } = connection.request(Request::ListLairs).await? else {
-        bail!("local splinterd did not return its Lairs");
-    };
-    for lair in &lairs {
-        if let Some(dojo) = lair.dojos.first() {
-            return Ok(dojo.id);
-        }
-    }
-    let expected = connection.topology_revision().await?;
-    let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"));
-    let (request, _) = graphical_create_request(
-        factory,
-        expected,
-        "scratchpad".to_owned(),
-        false,
-        Some(cwd),
-        Vec::new(),
-        config,
-    )?;
-    let Response::LairCreated { lair, .. } = connection.request(request).await? else {
-        bail!("local splinterd did not create a Dojo for scrollback editor");
-    };
-    let _ = launch_parameters;
-    lair.dojos
-        .first()
-        .map(|dojo| dojo.id)
-        .context("local Lair contained no Dojo")
+) -> Result<Request> {
+    Ok(Request::CreateTransientLair {
+        expected_topology_revision,
+        name: format!("scrollback-{}", uuid::Uuid::new_v4()),
+        generated_name: true,
+        launch: launch_parameters(std::env::current_dir()?, Vec::new(), config),
+    })
 }
+
+#[cfg(test)]
+#[path = "endpoint_recovery_tests.rs"]
+mod tests;

@@ -3,7 +3,7 @@
 
 use std::{borrow::Cow, ops::Range, sync::mpsc};
 
-use wayland_client::{Connection, protocol::wl_surface::WlSurface};
+use smithay_client_toolkit::shell::xdg::window::Window;
 
 use crate::{
     adapter::{AdapterSummary, block_on, create_instance, select_hardware_adapter},
@@ -584,8 +584,8 @@ impl GpuRenderEngine {
     fn ensure_image(&mut self, upload: ImageUpload<'_>) -> Result<bool, GpuError> {
         let expected_bytes = validate_texture_upload_bounds(
             "image_cache",
-            upload.width,
-            upload.height,
+            upload.key.width,
+            upload.key.height,
             4,
             self.max_texture_dimension_2d,
             self.image_cache.max_bytes(),
@@ -599,7 +599,7 @@ impl GpuRenderEngine {
             return Ok(false);
         }
 
-        let rgba_cow = match upload.format {
+        let rgba_cow = match upload.key.format {
             PixelFormat32::PremulRgba8 => Cow::Borrowed(upload.pixels),
             PixelFormat32::PremulBgra8 => Cow::Owned(bgra_to_rgba(upload.pixels)),
         };
@@ -608,16 +608,16 @@ impl GpuRenderEngine {
             &self.device,
             &self.texture_bind_group_layout,
             &self.linear_sampler,
-            upload.width,
-            upload.height,
+            upload.key.width,
+            upload.key.height,
             wgpu::TextureFormat::Rgba8Unorm,
             "splinterm-terminal-image",
         );
         upload_rgba_texture(
             &self.queue,
             &texture,
-            upload.width,
-            upload.height,
+            upload.key.width,
+            upload.key.height,
             &rgba_cow,
         );
 
@@ -628,8 +628,8 @@ impl GpuRenderEngine {
                 CachedTexture {
                     _texture: texture,
                     bind_group,
-                    width: upload.width,
-                    height: upload.height,
+                    width: upload.key.width,
+                    height: upload.key.height,
                     generation: upload.key.generation,
                 },
                 expected_bytes,
@@ -747,7 +747,7 @@ impl GpuRenderEngine {
                 &mut self.scratch.ops,
                 &pane.images,
                 ImageTier::BehindCells,
-            );
+            )?;
 
             // 3. Non-default cell background quads (REPLACE).
             push_quads(
@@ -764,7 +764,7 @@ impl GpuRenderEngine {
                 &mut self.scratch.ops,
                 &pane.images,
                 ImageTier::BetweenBackgroundAndText,
-            );
+            )?;
 
             // 5. Monochrome glyphs (R8Unorm atlas).
             push_glyphs(
@@ -773,7 +773,7 @@ impl GpuRenderEngine {
                 &mut self.scratch.ops,
                 &pane.mono_glyphs,
                 true,
-            );
+            )?;
 
             // 6. Color emoji / RGBA glyphs (Rgba8Unorm atlas).
             push_glyphs(
@@ -782,7 +782,7 @@ impl GpuRenderEngine {
                 &mut self.scratch.ops,
                 &pane.color_glyphs,
                 false,
-            );
+            )?;
 
             // 7. Analytical decorations (underlines, undercurls, strikethrough).
             if !pane.decorations.is_empty() {
@@ -815,7 +815,7 @@ impl GpuRenderEngine {
                 &mut self.scratch.ops,
                 &pane.images,
                 ImageTier::AboveText,
-            );
+            )?;
 
             // 9. Foreground quads (selection highlight, cursor).
             push_quads(
@@ -832,14 +832,14 @@ impl GpuRenderEngine {
                 &mut self.scratch.ops,
                 &pane.post_cursor_mono_glyphs,
                 true,
-            );
+            )?;
             push_glyphs(
                 &self.color_atlas.allocator,
                 &mut self.scratch.color_glyphs,
                 &mut self.scratch.ops,
                 &pane.post_cursor_color_glyphs,
                 false,
-            );
+            )?;
         }
 
         // Window-level dividers and hybrid CPU-painted chrome overlays use full-viewport scissor.
@@ -861,7 +861,7 @@ impl GpuRenderEngine {
                     continue;
                 }
                 if self.overlay_cache.get(&overlay.id).is_none() {
-                    continue;
+                    return Err(GpuError::IncompleteFrame("overlay"));
                 }
                 let start = vec_len_u32(&self.scratch.overlays);
                 let alpha = overlay.opacity.clamp(0.0, 1.0);
@@ -976,7 +976,7 @@ impl GpuRenderEngine {
 /// configuration, bounded glyph/image/overlay caches, and instanced WGSL passes.
 pub struct GpuPresenter {
     // Drop order: `engine` (device/queue/pipelines) drops before `surface`, and
-    // inside `GpuSurface`, `wgpu::Surface` drops before `WlSurface` and `Connection`.
+    // inside `GpuSurface`, `wgpu::Surface` drops before the SCTK Window and display.
     engine: GpuRenderEngine,
     surface_config: wgpu::SurfaceConfiguration,
     surface: GpuSurface,
@@ -994,8 +994,7 @@ impl GpuPresenter {
     /// [`GpuError::InvalidSurfaceHandle`], or [`GpuError::SurfaceCreation`]) if
     /// hardware GPU initialization cannot proceed.
     pub fn new_wayland(
-        connection: Connection,
-        wl_surface: WlSurface,
+        window: Window,
         width: u32,
         height: u32,
         config: GpuPresenterConfig,
@@ -1005,7 +1004,7 @@ impl GpuPresenter {
         }
 
         let instance = create_instance();
-        let surface = create_wayland_surface(&instance, connection, wl_surface)?;
+        let surface = create_wayland_surface(&instance, window)?;
         let (adapter, summary) = select_hardware_adapter(&instance, Some(surface.wgpu_surface()))?;
         let capabilities = surface.wgpu_surface().get_capabilities(&adapter);
         let format = choose_surface_format(&capabilities.formats)?;
@@ -1100,6 +1099,17 @@ impl GpuPresenter {
     #[must_use]
     pub fn has_color_glyph(&self, key: GlyphKey) -> bool {
         self.engine.color_atlas.allocator.get(&key).is_some()
+    }
+
+    /// Combined size of the two bounded atlas textures. Growth permits
+    /// another pass over a frame if the previous pass invalidated entries.
+    #[must_use]
+    pub fn glyph_atlas_bytes(&self) -> usize {
+        self.engine
+            .mono_atlas
+            .allocator
+            .backing_bytes()
+            .saturating_add(self.engine.color_atlas.allocator.backing_bytes())
     }
 
     /// Current epoch of the monochrome glyph atlas.
@@ -1604,18 +1614,18 @@ fn push_glyphs(
     ops: &mut Vec<DrawOp>,
     glyphs: &[GlyphDraw],
     mono: bool,
-) {
+) -> Result<(), GpuError> {
     if glyphs.is_empty() {
-        return;
+        return Ok(());
     }
     let start = vec_len_u32(instances);
     for glyph in glyphs {
         if glyph.rect.is_empty() {
             continue;
         }
-        let Some(uv_rect) = atlas.uv_rect(&glyph.key) else {
-            continue;
-        };
+        let uv_rect = atlas
+            .uv_rect(&glyph.key)
+            .ok_or(GpuError::IncompleteFrame("glyph"))?;
         instances.push(TexturedInstance {
             rect: glyph.rect.to_f32_array(),
             uv_rect,
@@ -1630,6 +1640,7 @@ fn push_glyphs(
             ops.push(DrawOp::ColorGlyphs(start..end));
         }
     }
+    Ok(())
 }
 
 fn push_images_for_tier(
@@ -1638,13 +1649,13 @@ fn push_images_for_tier(
     ops: &mut Vec<DrawOp>,
     images: &[ImageDraw],
     tier: ImageTier,
-) {
+) -> Result<(), GpuError> {
     for image in images {
         if image.tier != tier || image.dest.is_empty() || image.opacity <= 0.0 {
             continue;
         }
         if cache.get(&image.key).is_none() {
-            continue;
+            return Err(GpuError::IncompleteFrame("image"));
         }
         let start = vec_len_u32(instances);
         let alpha = image.opacity.clamp(0.0, 1.0);
@@ -1659,6 +1670,7 @@ fn push_images_for_tier(
             range: start..end,
         });
     }
+    Ok(())
 }
 
 /// Clamps an [`AtlasConfig`]'s growth bounds to the GPU device's
@@ -1797,5 +1809,54 @@ fn cache_err_to_gpu(resource: &'static str, error: CacheError) -> GpuError {
             requested_bytes,
             limit_bytes: max_bytes,
         },
+    }
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+    use crate::plan::{PixelFormat32, PixelRect, PremulColor};
+
+    #[test]
+    fn missing_textures_reject_the_compiled_frame_before_submission() {
+        let glyph = GlyphDraw {
+            key: GlyphKey {
+                face_id: 0,
+                glyph_id: 42,
+                scale_key: 120,
+                raster_size_bits: 16_f32.to_bits(),
+                generation: 1,
+            },
+            rect: PixelRect::new(0, 0, 8, 8),
+            tint: PremulColor::opaque_rgb([255; 3]),
+        };
+        let mut atlas = ShelfAtlas::new(AtlasConfig::mono_r8_default()).unwrap();
+        let mut ops = Vec::new();
+        let mut instances = Vec::new();
+        assert!(matches!(
+            push_glyphs(&atlas, &mut instances, &mut ops, &[glyph], true),
+            Err(GpuError::IncompleteFrame("glyph"))
+        ));
+        atlas.insert_or_get(glyph.key, 8, 8).unwrap();
+        push_glyphs(&atlas, &mut instances, &mut ops, &[glyph], true).unwrap();
+        assert_eq!(instances.len(), 1);
+        let mut cache = BoundedLruCache::new(LruBudget::default_images()).unwrap();
+        let image = ImageDraw {
+            key: ImageCacheKey {
+                image_id: 1,
+                generation: 1,
+                width: 2,
+                height: 1,
+                format: PixelFormat32::PremulBgra8,
+            },
+            tier: ImageTier::AboveText,
+            opacity: 1.0,
+            dest: PixelRect::new(0, 0, 2, 1),
+            uv_rect: [0., 0., 1., 1.],
+        };
+        assert!(matches!(
+            push_images_for_tier(&mut cache, &mut instances, &mut ops, &[image], image.tier),
+            Err(GpuError::IncompleteFrame("image"))
+        ));
     }
 }

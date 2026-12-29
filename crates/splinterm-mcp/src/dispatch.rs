@@ -1497,6 +1497,7 @@ async fn read_terminal(
             splint_id,
             incarnation: expected,
             scrollback_rows: 0,
+            omit_images: false,
         })
         .await?;
     let Response::Attached {
@@ -2912,15 +2913,18 @@ async fn dispatch_mutation(
                 },
             )
             .await?;
-            let (lair_id, dojo_id, _, _) = exact_two_splint_preparation(
-                &preparation,
-                first_splint_id,
-                second_splint_id,
-                true,
-                expected_targets,
-            )?;
+            let (lair_id, dojo_id, first_incarnation, second_incarnation) =
+                exact_two_splint_preparation(
+                    &preparation,
+                    first_splint_id,
+                    second_splint_id,
+                    true,
+                    expected_targets,
+                )?;
             match session
                 .request(Request::SwapSplints {
+                    expected_first_incarnation: Some(first_incarnation),
+                    expected_second_incarnation: Some(second_incarnation),
                     expected_topology_revision: preparation.topology_revision,
                     first_splint_id,
                     second_splint_id,
@@ -3088,16 +3092,18 @@ async fn dispatch_mutation(
                 },
             )
             .await?;
-            let (lair_id, target_dojo_id, source_incarnation, _) = exact_two_splint_preparation(
-                &preparation,
-                source_splint_id,
-                target_splint_id,
-                false,
-                expected_targets,
-            )?;
+            let (lair_id, target_dojo_id, source_incarnation, target_incarnation) =
+                exact_two_splint_preparation(
+                    &preparation,
+                    source_splint_id,
+                    target_splint_id,
+                    false,
+                    expected_targets,
+                )?;
             match session
                 .request(Request::JoinSplintIntoDojo {
-                    expected_incarnation: expected_targets.map(|(source, _)| source),
+                    expected_target_incarnation: Some(target_incarnation),
+                    expected_incarnation: Some(source_incarnation),
                     expected_topology_revision: preparation.topology_revision,
                     source_splint_id,
                     target_splint_id,

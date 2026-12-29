@@ -360,7 +360,7 @@ pub(super) fn plan_tab_resnapshot(
 /// Replaces every managed tab's panes with ones attached to the serving
 /// daemon and reconciles tab identity and layout with `snapshot`. Returns
 /// the Splints that exited meanwhile, by tab, or `None` once the frontend
-/// went away or no tab is left.
+/// went away. The registry decides whether other endpoints remain.
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
@@ -541,10 +541,6 @@ pub(super) async fn resnapshot_managed_tabs(
             ));
             managed.floating = floating;
         }
-    }
-    if state.tabs.is_empty() {
-        let _ = updates.send(WindowTopologyUpdate::Closed).await;
-        return Ok(None);
     }
     Ok(Some(exited))
 }

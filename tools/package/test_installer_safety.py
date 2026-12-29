@@ -722,7 +722,8 @@ class InstallerSafetyTest(unittest.TestCase):
         upgrade = shell_function(hooks, "post_upgrade")
         for expected in (
             "never restarts user services",
-            "0.1.x or 0.2.0 to 0.3.0",
+            "0.3.0 or earlier to 0.4.0",
+            "requires a daemon restart",
             "Restarting ends every running shell",
             "splinterm upgrade",
             "reopen",

@@ -105,6 +105,7 @@ impl PooledObservation {
                 splint_id,
                 incarnation,
                 scrollback_rows,
+                omit_images: false,
             })
             .await?
         else {
@@ -162,10 +163,11 @@ impl PooledObservation {
     }
 
     /// Routes one [`ServerFrame::Event`] to its tracked subscription, verifying
-    /// strict monotonic per-subscription sequence order (`last_sequence + 1`).
+    /// consecutive data sequences. Final control frames can overtake queued
+    /// data in the daemon writer. Only those frames may skip ahead.
     ///
-    /// Terminal exit and access revocation remove the ended subscription from
-    /// the pool after returning the event.
+    /// Callers routing frames manually must also detach ended subscriptions.
+    /// Use [`Self::route_and_release`] to do both in one step.
     pub fn route_frame(&mut self, frame: ServerFrame) -> Result<PooledObservationEvent> {
         let ServerFrame::Event {
             subscription_id,
@@ -183,7 +185,12 @@ impl PooledObservation {
             .last_sequence
             .checked_add(1)
             .context("pooled observation sequence overflowed")?;
-        if sequence != expected_sequence {
+        let overtook_data = sequence > expected_sequence
+            && matches!(
+                event,
+                SubscriptionEvent::AccessRevoked { .. } | SubscriptionEvent::ResyncRequired { .. }
+            );
+        if sequence != expected_sequence && !overtook_data {
             bail!(
                 "pooled observation subscription {subscription_id} received out-of-order sequence {sequence} (expected {expected_sequence})"
             );
@@ -191,12 +198,6 @@ impl PooledObservation {
         validate_pooled_event(*entry, &event)?;
         entry.last_sequence = sequence;
         let snapshot_entry = *entry;
-        if matches!(
-            event,
-            SubscriptionEvent::Exited { .. } | SubscriptionEvent::AccessRevoked { .. }
-        ) {
-            self.remove_entry(snapshot_entry);
-        }
         Ok(PooledObservationEvent {
             subscription_id,
             splint_id: snapshot_entry.splint_id,
@@ -206,14 +207,33 @@ impl PooledObservation {
         })
     }
 
-    /// Reads the next queued or incoming server event from `connection` and
-    /// routes it through [`Self::route_frame`].
+    /// Routes a received event, releasing the daemon's slot before retiring
+    /// the local ID. Complete this operation outside any cancellable select.
+    pub async fn route_and_release(
+        &mut self,
+        connection: &mut Connection,
+        frame: ServerFrame,
+    ) -> Result<PooledObservationEvent> {
+        let routed = self.route_frame(frame)?;
+        if matches!(
+            routed.event,
+            SubscriptionEvent::Exited { .. }
+                | SubscriptionEvent::AccessRevoked { .. }
+                | SubscriptionEvent::ResyncRequired { .. }
+        ) {
+            self.detach(connection, routed.subscription_id).await?;
+        }
+        Ok(routed)
+    }
+
+    /// Reads and routes an event. This can send Detach. For cancellable reads,
+    /// select on [`Connection::next_server_frame`] and then call [`Self::route_and_release`].
     pub async fn next_event(
         &mut self,
         connection: &mut Connection,
     ) -> Result<PooledObservationEvent> {
         let frame = connection.next_server_frame().await?;
-        self.route_frame(frame)
+        self.route_and_release(connection, frame).await
     }
 
     fn remove_entry(&mut self, entry: PooledSubscriptionEntry) {

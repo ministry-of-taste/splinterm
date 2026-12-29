@@ -234,7 +234,7 @@ pub enum WindowTopologyCommand {
     },
     CloseTabs {
         retain_dojo_id: DojoId,
-        dojo_ids: Vec<DojoId>,
+        targets: Vec<crate::tab::WindowTabKey>,
     },
     /// The person's explicit "Clear agent status" for one live incarnation.
     /// The trusted UI may only clear a status, never set one.
@@ -329,6 +329,7 @@ pub enum WindowTopologyCommand {
         endpoint: EndpointId,
         dojo_id: DojoId,
         splint_id: SplintId,
+        incarnation: u64,
     },
 }
 
@@ -366,6 +367,56 @@ impl WindowTopologyCommand {
         match self {
             Self::Endpoint { endpoint, command } => (Some(endpoint), *command),
             other => (None, other),
+        }
+    }
+
+    /// Bind a pane action at the point of enqueue. Registry operations already
+    /// carry their own destination or apply to the entire Window.
+    #[must_use]
+    pub fn for_active_endpoint(self, active: &EndpointId) -> Self {
+        match self {
+            Self::Endpoint { .. }
+            | Self::CloseWindow
+            | Self::OpenRemoteProfile { .. }
+            | Self::ReconnectRemote { .. }
+            | Self::OpenScrollbackInEditor { .. } => self,
+            other => other.with_endpoint(active.clone()),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn changes_tab_selection(&self) -> bool {
+        match self {
+            Self::Endpoint { command, .. } | Self::ExplorerContext { command, .. } => {
+                command.changes_tab_selection()
+            }
+            Self::ActivateTab { .. }
+            | Self::FocusSplint { .. }
+            | Self::OpenDojo { .. }
+            | Self::NewDojo { .. }
+            | Self::NewLair { .. }
+            | Self::OpenRemoteProfile { .. }
+            | Self::PickerNewDojo { .. }
+            | Self::PickerNewLair { .. }
+            | Self::NavigateLair { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The pending frontend placeholder survives endpoint and Explorer wrappers.
+    #[must_use]
+    pub fn pending_split(&self) -> Option<(DojoId, SplintId, SplintId)> {
+        match self {
+            Self::Split {
+                dojo_id,
+                target,
+                pending: Some(pending),
+                ..
+            } => Some((*dojo_id, *target, *pending)),
+            Self::Endpoint { command, .. } | Self::ExplorerContext { command, .. } => {
+                command.pending_split()
+            }
+            _ => None,
         }
     }
 
@@ -436,6 +487,12 @@ impl WindowTopologyCommand {
 }
 
 pub enum WindowTopologyUpdate {
+    /// An optimistic edit was rejected before an authoritative snapshot was available.
+    SplitCancelled {
+        dojo_id: DojoId,
+        target: SplintId,
+        pending: SplintId,
+    },
     ShowExplorerPrompt {
         guard: ExplorerContextTarget,
         kind: LairPromptKind,
@@ -568,6 +625,15 @@ impl WindowTopologyUpdate {
         }
     }
 
+    /// Only the launch endpoint sends updates without a wrapper.
+    #[must_use]
+    pub fn from_stream(self, primary: &EndpointId) -> (EndpointId, Self) {
+        match self {
+            Self::Endpoint { endpoint, update } => (endpoint, *update),
+            other => (primary.clone(), other),
+        }
+    }
+
     /// Returns the explicit originating [`EndpointId`], defaulting to
     /// [`EndpointId::Local`] for untagged updates.
     #[must_use]
@@ -578,6 +644,16 @@ impl WindowTopologyUpdate {
             | Self::RemoteStatus { endpoint, .. }
             | Self::RemoteTabPending { endpoint, .. } => endpoint.clone(),
             _ => EndpointId::Local,
+        }
+    }
+
+    /// Flush all earlier deferred pane replacements before input resumes.
+    #[must_use]
+    pub fn completes_reconnection(&self) -> bool {
+        match self {
+            Self::Endpoint { update, .. } => update.completes_reconnection(),
+            Self::Reconnected { .. } => true,
+            _ => false,
         }
     }
 
@@ -649,6 +725,15 @@ mod tests {
             .defers_for_inline_picker()
         );
         assert!(!WindowTopologyUpdate::LairExplorerInvalidated.defers_for_inline_picker());
+        assert!(
+            WindowTopologyUpdate::Reconnected {
+                daemon_generation: 2,
+                reconnect_epoch: 4,
+                exited: Vec::new(),
+            }
+            .with_endpoint(EndpointId::remote("beta").unwrap())
+            .completes_reconnection()
+        );
     }
 
     #[test]

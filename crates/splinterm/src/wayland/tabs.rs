@@ -45,6 +45,107 @@ pub(super) fn replace_retired_panes<T>(
     active_replaced
 }
 
+fn pane_id(pane: &PaneView) -> Option<SplintId> {
+    pane.snapshot.as_ref().map(|snapshot| snapshot.splint_id)
+}
+
+/// A resnapshot may arrive before the daemon has acknowledged an optimistic
+/// split. The daemon cannot name the frontend's temporary ID in its removals.
+pub(super) fn retired_tiles(
+    layout: &LayoutNode,
+    removed: Vec<SplintId>,
+    pending: &HashMap<SplintId, SplintId>,
+) -> HashSet<SplintId> {
+    removed
+        .into_iter()
+        .chain(
+            pending
+                .values()
+                .copied()
+                .filter(|id| layout.find_splint(*id).is_none()),
+        )
+        .collect()
+}
+
+/// A focused floating pane occupies the same slot as a focused tile. It is
+/// outside the tiled layout and stays focused through a stream replacement.
+pub(super) fn tiled_update_focus(
+    layout: &LayoutNode,
+    active: &PaneView,
+    inactive: &[PaneView],
+    floating: &[splinterm_core::FloatingSplint],
+    removed: &HashSet<SplintId>,
+    prepared: &[PaneView],
+    requested: Option<SplintId>,
+) -> Result<SplintId> {
+    let current = pane_id(active);
+    let active_float = current.filter(|id| floating.iter().any(|item| item.splint.id == *id));
+    let identities = current
+        .into_iter()
+        .filter(|id| Some(*id) != active_float)
+        .chain(inactive.iter().filter_map(pane_id))
+        .filter(|id| !removed.contains(id))
+        .chain(prepared.iter().filter_map(pane_id))
+        .collect::<HashSet<_>>();
+    anyhow::ensure!(
+        identities.len() == layout.splint_count()
+            && identities
+                .iter()
+                .all(|id| layout.find_splint(*id).is_some()),
+        "topology update pane identities do not match its layout"
+    );
+    if let Some(target) = requested {
+        anyhow::ensure!(
+            identities.contains(&target),
+            "topology update focus is absent"
+        );
+        return Ok(target);
+    }
+    Ok(active_float
+        .or_else(|| current.filter(|id| identities.contains(id)))
+        .unwrap_or_else(|| layout.first_splint_id()))
+}
+
+/// Reconnect may replace a floating stream without changing its durable ID.
+/// Replace the active view in place, or fall back to a tile if it was hidden
+/// or removed. Hidden tabs must also discard their old controller channels.
+pub(super) fn refresh_floating_views(
+    active: &mut PaneView,
+    tiles: &mut Vec<PaneView>,
+    floats: &mut Vec<PaneView>,
+    previous: &[splinterm_core::FloatingSplint],
+    next: &[splinterm_core::FloatingSplint],
+    removed: &HashSet<SplintId>,
+    mut prepared: Vec<PaneView>,
+) -> Result<bool> {
+    let mut changed = false;
+    if let Some(id) = pane_id(active)
+        && previous.iter().any(|item| item.splint.id == id)
+    {
+        let visible = next.iter().any(|item| item.splint.id == id && item.visible);
+        if visible && let Some(index) = prepared.iter().position(|pane| pane_id(pane) == Some(id)) {
+            *active = prepared.swap_remove(index);
+            changed = true;
+        } else if !visible || removed.contains(&id) {
+            let tile = tiles
+                .pop()
+                .context("floating pane has no underlying tile")?;
+            floats.push(std::mem::replace(active, tile));
+            changed = true;
+        }
+    }
+    floats.retain(|pane| {
+        pane_id(pane).is_some_and(|id| {
+            !removed.contains(&id)
+                && !prepared
+                    .iter()
+                    .any(|incoming| pane_id(incoming) == Some(id))
+        })
+    });
+    floats.extend(prepared);
+    Ok(changed)
+}
+
 /// The tab strip height before any `shell.toml` is read, in logical px: the
 /// stock Omarchy 4 top bar's.
 #[cfg(test)]
@@ -117,6 +218,7 @@ pub(super) fn tab_text_maximum_cell_height(strip_height: u32, scale_120: u32) ->
         .min(crate::renderer::chrome_maximum_cell_height(scale_120)))
 }
 
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TabHitTarget {
     Activate(DojoId),
@@ -439,6 +541,7 @@ fn clipped_remote_label(source: &str, maximum_cells: usize) -> String {
     label
 }
 
+#[cfg(test)]
 pub(super) const fn tab_context_target(target: TabHitTarget) -> Option<DojoId> {
     match target {
         TabHitTarget::Activate(dojo_id) | TabHitTarget::Close(dojo_id) => Some(dojo_id),
@@ -536,6 +639,7 @@ fn ambiguous_tab_label(
     }
 }
 
+#[cfg(test)]
 pub(super) fn tab_strip_hit_test(
     layout: &TabStripLayout,
     position: (f64, f64),
@@ -655,7 +759,7 @@ impl DojoTabView {
         scale_120: u32,
         context: &RenderContext,
     ) -> Result<()> {
-        let removed = removed.into_iter().collect::<HashSet<_>>();
+        let removed = retired_tiles(&layout, removed, &self.pending_remote_splits);
         let mut prepared = Vec::with_capacity(added.len());
         for mut pane in added {
             apply_theme(&mut pane.snapshot, theme);
@@ -663,45 +767,15 @@ impl DojoTabView {
                 pane, scale_120, context,
             )?);
         }
-        // If focus currently sits on a floating pane, temporarily move a tiled
-        // pane into `self.pane` while reconciling the tiled layout, then restore
-        // focus if still valid.
-        let previously_focused_floating = self
-            .focused_splint()
-            .filter(|id| self.is_floating_splint(*id));
-        if previously_focused_floating.is_some() && !self.inactive_panes.is_empty() {
-            let tiled = self.inactive_panes.swap_remove(0);
-            let floating = std::mem::replace(&mut self.pane, tiled);
-            self.floating_panes.push(floating);
-        }
-        let prepared_ids = prepared
-            .iter()
-            .filter_map(|pane| pane.snapshot.as_ref().map(|snapshot| snapshot.splint_id));
-        let mut identities = std::iter::once(&self.pane)
-            .chain(self.inactive_panes.iter())
-            .filter_map(|pane| pane.snapshot.as_ref().map(|snapshot| snapshot.splint_id))
-            .filter(|splint_id| !removed.contains(splint_id))
-            .chain(prepared_ids)
-            .collect::<HashSet<_>>();
-        anyhow::ensure!(
-            identities.len() == layout.splint_count()
-                && identities
-                    .iter()
-                    .all(|splint_id| layout.find_splint(*splint_id).is_some()),
-            "topology update pane identities do not match its layout"
-        );
-        let next_focus = focused
-            .filter(|splint_id| identities.contains(splint_id))
-            .or_else(|| {
-                self.focused_splint()
-                    .filter(|splint_id| identities.contains(splint_id))
-            });
-        let next_focus = next_focus.unwrap_or_else(|| layout.first_splint_id());
-        anyhow::ensure!(
-            identities.remove(&next_focus),
-            "topology update focus is absent"
-        );
-
+        let next_focus = tiled_update_focus(
+            &layout,
+            &self.pane,
+            &self.inactive_panes,
+            &self.floating,
+            &removed,
+            &prepared,
+            focused,
+        )?;
         self.pending_exited_splints
             .retain(|splint_id| !removed.contains(splint_id));
         self.pending_remote_splits
@@ -721,12 +795,6 @@ impl DojoTabView {
                 .as_ref()
                 .is_none_or(|snapshot| layout.find_splint(snapshot.splint_id).is_some())
         });
-        if focused.is_none()
-            && let Some(floating_id) = previously_focused_floating
-            && self.is_floating_splint(floating_id)
-        {
-            let _ = self.focus_splint(floating_id);
-        }
         self.layout = Some(layout);
         Ok(())
     }
@@ -839,6 +907,9 @@ impl DojoTabView {
 
 pub(super) struct TabsState {
     pub(super) tabs: WindowTabSet<Option<DojoTabView>>,
+    /// Origin of the unwrapped update stream. Switching tabs leaves it unchanged.
+    pub(super) primary_endpoint: EndpointId,
+    pub(super) restore_active_tab: Option<WindowTabKey>,
     pub(super) active_endpoint: EndpointId,
     pub(super) active_identity: WindowDojoIdentity,
     pub(super) managed_tabs: bool,
@@ -853,7 +924,9 @@ pub(super) struct TabsState {
     pub(super) tab_new_text: Option<(u32, ChromeText)>,
     pub(super) pill_text_cache: SessionPickerTextCache,
     pub(super) remote_statuses: HashMap<EndpointId, RemoteSessionStatus>,
-    pub(super) pending_remote_tabs: HashMap<WindowTabKey, RemoteSessionStatus>,
+    /// Preserve the selected pane while its SSH connection is pending,
+    /// including when the local daemon is upgraded again during that wait.
+    pub(super) pending_remote_tabs: HashMap<WindowTabKey, Option<SplintId>>,
     pub(super) remote_reconnect_button: Option<(String, Rect)>,
     pub(super) topology_updates: Option<Receiver<WindowTopologyUpdate>>,
     pub(super) topology_commands: Option<Sender<WindowTopologyCommand>>,
@@ -866,6 +939,61 @@ pub(super) struct TabsState {
     /// Where this Window publishes its tabs and focus for its handoff
     /// anchor (Plan 0061 M3.14); `None` unless it is a local managed Window.
     pub(super) layout_ledger: Option<crate::window_continuation::WindowLayoutLedger>,
+}
+
+fn capture_tab_layout(
+    tabs: &WindowTabSet<Option<DojoTabView>>,
+    visible: &WindowTabKey,
+    visible_focus: Option<SplintId>,
+    pending: &HashMap<WindowTabKey, Option<SplintId>>,
+    preferred: Option<&WindowTabKey>,
+) -> Option<crate::window_continuation::WindowLayout> {
+    use splinterm_protocol::window_resume::{WindowResumeEndpoint, WindowResumeTab};
+    let selected = preferred
+        .filter(|key| pending.contains_key(*key) && tabs.get_by_key(key).is_some())
+        .unwrap_or(visible);
+    let active = tabs.iter().position(|tab| &tab.key() == selected)?;
+    let tabs = tabs
+        .iter()
+        .map(|tab| {
+            let key = tab.key();
+            let focus = if &key == visible {
+                visible_focus
+            } else if let Some(focus) = pending.get(&key) {
+                *focus
+            } else {
+                tab.value.as_ref().and_then(DojoTabView::focused_splint)
+            };
+            let endpoint = match &tab.endpoint {
+                EndpointId::Local => WindowResumeEndpoint::Local,
+                EndpointId::Remote(profile) => WindowResumeEndpoint::Remote {
+                    profile: profile.clone(),
+                },
+            };
+            WindowResumeTab {
+                lair_id: tab.lair_id,
+                dojo_id: tab.dojo_id,
+                focus,
+                endpoint,
+            }
+        })
+        .collect();
+    Some(crate::window_continuation::WindowLayout { tabs, active })
+}
+
+/// Reopening background tabs must never steal focus from a later choice.
+/// If the last ready tab closed, show the first one available while waiting.
+pub(super) fn activate_arriving_tab(
+    preferred: &mut Option<WindowTabKey>,
+    arriving: &WindowTabKey,
+    foreground: bool,
+    has_ready_selection: bool,
+) -> bool {
+    if foreground || preferred.as_ref() == Some(arriving) {
+        *preferred = None;
+        return true;
+    }
+    !has_ready_selection
 }
 
 impl TabsState {
@@ -887,6 +1015,7 @@ impl TabsState {
             Some(
                 RemoteSessionStatus::Reconnecting { .. }
                     | RemoteSessionStatus::NeedsInteractiveAuth { .. }
+                    | RemoteSessionStatus::Disconnected { .. }
             )
         )
     }
@@ -902,64 +1031,21 @@ impl TabsState {
         if !self.managed_tabs {
             return None;
         }
-        let active_key = self.active_tab_key();
-        let mut active = None;
-        let tabs = self
-            .tabs
-            .iter()
-            .enumerate()
-            .map(|(index, tab)| {
-                let focus = if tab.key() == active_key {
-                    active = Some(index);
-                    active_focus
-                } else {
-                    tab.value.as_ref().and_then(DojoTabView::focused_splint)
-                };
-                let endpoint = match &tab.endpoint {
-                    EndpointId::Local => {
-                        splinterm_protocol::window_resume::WindowResumeEndpoint::Local
-                    }
-                    EndpointId::Remote(profile) => {
-                        splinterm_protocol::window_resume::WindowResumeEndpoint::Remote {
-                            profile: profile.clone(),
-                        }
-                    }
-                };
-                splinterm_protocol::window_resume::WindowResumeTab {
-                    lair_id: tab.lair_id,
-                    dojo_id: tab.dojo_id,
-                    focus,
-                    endpoint,
-                }
-            })
-            .collect();
-        Some(crate::window_continuation::WindowLayout {
-            tabs,
-            active: active?,
-        })
-    }
-
-    pub(super) fn tab_identity(&self, dojo_id: DojoId) -> Option<&WindowDojoIdentity> {
-        self.tab_identity_by_key(&WindowTabKey::new(self.active_endpoint.clone(), dojo_id))
-            .or_else(|| {
-                if dojo_id == self.active_dojo_id() {
-                    return Some(&self.active_identity);
-                }
-                self.tabs
-                    .get(dojo_id)
-                    .and_then(|tab| tab.value.as_ref())
-                    .map(|view| &view.identity)
-            })
+        capture_tab_layout(
+            &self.tabs,
+            &self.active_tab_key(),
+            active_focus,
+            &self.pending_remote_tabs,
+            self.restore_active_tab.as_ref(),
+        )
     }
 
     pub(super) fn tab_identity_by_key(&self, key: &WindowTabKey) -> Option<&WindowDojoIdentity> {
+        let tab = self.tabs.get_by_key(key)?;
         if key.endpoint == self.active_endpoint && key.dojo_id == self.active_dojo_id() {
             return Some(&self.active_identity);
         }
-        self.tabs
-            .get_by_key(key)
-            .and_then(|tab| tab.value.as_ref())
-            .map(|view| &view.identity)
+        tab.value.as_ref().map(|view| &view.identity)
     }
 
     pub(super) fn tab_label_by_key(
@@ -970,6 +1056,16 @@ impl TabsState {
         active_title: Option<&str>,
         active_panes: usize,
     ) -> String {
+        if self.pending_remote_tabs.contains_key(key)
+            && let Some(profile) = key.endpoint.remote_profile()
+        {
+            let label = if pending_tab_action(key, self.remote_status(&key.endpoint)).is_some() {
+                "Reconnect"
+            } else {
+                "Connecting"
+            };
+            return sanitized_tab_label(&format!("{label} {profile}"), 128, 48);
+        }
         let Some(identity) = self.tab_identity_by_key(key) else {
             return "Untitled Dojo".to_owned();
         };
@@ -1077,6 +1173,38 @@ pub(super) fn progress_bar_state_from_protocol(
     }
 }
 
+pub(super) fn pending_tab_action(
+    key: &WindowTabKey,
+    status: Option<&RemoteSessionStatus>,
+) -> Option<WindowTopologyCommand> {
+    let profile = key.endpoint.remote_profile()?;
+    matches!(
+        status,
+        Some(
+            RemoteSessionStatus::NeedsInteractiveAuth { .. }
+                | RemoteSessionStatus::Disconnected { .. }
+        )
+    )
+    .then(|| WindowTopologyCommand::ReconnectRemote {
+        profile: profile.to_owned(),
+        interactive: true,
+    })
+}
+
+fn remote_header_label(
+    primary: &EndpointId,
+    active: &EndpointId,
+    launch_label: Option<String>,
+) -> Option<String> {
+    let profile = active.remote_profile()?;
+    if active == primary
+        && let Some(label) = launch_label
+    {
+        return Some(label);
+    }
+    Some(format!("Remote: {profile}"))
+}
+
 impl App {
     /// The strip height this window draws, from its theme's shell settings.
     pub(super) fn tab_strip_logical_height(&self) -> u32 {
@@ -1085,16 +1213,14 @@ impl App {
 
     /// The non-overridable remote header label for the active tab, if remote.
     pub(super) fn active_remote_header_label(&self) -> Option<String> {
-        if let Some(profile) = self.tab_state.active_endpoint.remote_profile() {
-            if let Some(identity) = &self.tab_state.remote_display_identity {
-                return Some(identity.label());
-            }
-            return Some(format!("Remote: {profile}"));
-        }
-        self.tab_state
-            .remote_display_identity
-            .as_ref()
-            .map(crate::endpoint::RemoteDisplayIdentity::label)
+        remote_header_label(
+            &self.tab_state.primary_endpoint,
+            &self.tab_state.active_endpoint,
+            self.tab_state
+                .remote_display_identity
+                .as_ref()
+                .map(crate::endpoint::RemoteDisplayIdentity::label),
+        )
     }
 
     /// Strip text sized for the current strip height and scale.
@@ -1288,7 +1414,10 @@ impl App {
                 active_panes,
             );
             let source = crate::frontend::badged_tab_label(
-                self.tab_state.agent.badge(tab.dojo_id).as_ref(),
+                self.tab_state
+                    .agent
+                    .badge(&tab.endpoint, tab.dojo_id)
+                    .as_ref(),
                 &raw_label,
                 usize::try_from(maximum_cells).unwrap_or(usize::MAX),
             );
@@ -2766,6 +2895,105 @@ mod tests {
             assert!(off == paint(&badge.untinted(), true), "{state:?}");
             assert!(paints(&off, remote));
         }
+    }
+
+    #[test]
+    fn pending_tabs_offer_explicit_reconnect_only_after_a_failure() {
+        use crate::{
+            WindowTopologyCommand, remote_session::RemoteSessionStatus as Status, tab::WindowTabKey,
+        };
+        let key = WindowTabKey::remote("alpha", splinterm_core::DojoId::new()).unwrap();
+        assert!(
+            super::pending_tab_action(
+                &key,
+                Some(&Status::Reconnecting {
+                    epoch: 1,
+                    attempt: 1
+                })
+            )
+            .is_none()
+        );
+        for status in [
+            Status::NeedsInteractiveAuth {
+                epoch: 1,
+                reason: "ask".into(),
+            },
+            Status::Disconnected {
+                epoch: 1,
+                reason: "lost".into(),
+            },
+        ] {
+            assert!(matches!(super::pending_tab_action(&key, Some(&status)),
+                Some(WindowTopologyCommand::ReconnectRemote { profile, interactive: true }) if profile == "alpha"));
+        }
+    }
+
+    #[test]
+    fn another_upgrade_while_ssh_is_pending_preserves_selection_and_both_pane_ids() {
+        use super::{EndpointId, HashMap, SplintId, WindowTabSet, capture_tab_layout};
+        use crate::tab::DojoTab;
+        use splinterm_core::LairId;
+
+        let id = DojoId::new();
+        let local = DojoTab::new(LairId::new(), id, None);
+        let remote = DojoTab::for_endpoint(
+            EndpointId::remote("alpha").unwrap(),
+            LairId::new(),
+            id,
+            None,
+        );
+        let visible = local.key();
+        let saved = remote.key();
+        let mut tabs = WindowTabSet::new(local);
+        assert_eq!(tabs.open_background(remote), Ok(true));
+        let a = Some(SplintId::new());
+        let b = Some(SplintId::new());
+        let pending = HashMap::from([(saved.clone(), b)]);
+        let layout = capture_tab_layout(&tabs, &visible, a, &pending, Some(&saved)).unwrap();
+        assert_eq!(layout.active, 1);
+        assert_eq!(layout.tabs[0].focus, a);
+        assert_eq!(layout.tabs[1].focus, b);
+        let moved = capture_tab_layout(&tabs, &visible, a, &pending, None).unwrap();
+        assert_eq!(moved.active, 0);
+        assert_eq!(moved.tabs, layout.tabs);
+    }
+
+    #[test]
+    fn delayed_remote_restore_selects_only_the_saved_tab_until_a_new_choice() {
+        use super::{EndpointId, WindowTabKey, activate_arriving_tab};
+        let id = DojoId::new();
+        let local = WindowTabKey::new(EndpointId::Local, id);
+        let remote = WindowTabKey::new(EndpointId::remote("alpha").unwrap(), id);
+        let other = WindowTabKey::new(EndpointId::remote("beta").unwrap(), id);
+        let mut saved = Some(remote.clone());
+        assert!(!activate_arriving_tab(&mut saved, &other, false, true));
+        assert!(!activate_arriving_tab(&mut saved, &local, false, true));
+        assert!(activate_arriving_tab(&mut saved, &remote, false, true));
+        assert!(!activate_arriving_tab(&mut saved, &other, false, true));
+        let mut saved = Some(local.clone());
+        assert!(activate_arriving_tab(&mut saved, &local, false, true));
+        assert!(!activate_arriving_tab(&mut saved, &remote, false, true));
+        let mut saved = Some(remote.clone());
+        assert!(activate_arriving_tab(&mut saved, &other, true, true));
+        assert!(!activate_arriving_tab(&mut saved, &remote, false, true));
+        assert!(activate_arriving_tab(&mut saved, &remote, false, false));
+    }
+
+    #[test]
+    fn trusted_header_uses_only_the_active_endpoints_identity() {
+        use super::{EndpointId, remote_header_label};
+        let first = EndpointId::remote("first").unwrap();
+        let second = EndpointId::remote("second").unwrap();
+        let label = || Some("Remote: host-a".to_owned());
+        assert_eq!(remote_header_label(&first, &first, label()), label());
+        assert_eq!(
+            remote_header_label(&first, &second, label()).as_deref(),
+            Some("Remote: second")
+        );
+        assert_eq!(
+            remote_header_label(&first, &EndpointId::Local, label()),
+            None
+        );
     }
 
     #[test]

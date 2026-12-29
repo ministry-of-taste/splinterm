@@ -381,6 +381,10 @@ impl Topology {
         if is_last_tiled && self.dojo_has_live_floating(dojo_id) {
             return Err(TopologyError::DojoStillLive(dojo_id));
         }
+        // Removing one tile must never discard unrelated exited panes or their history.
+        if is_last_tiled && !self.floating_splints(dojo_id).is_empty() {
+            return Err(TopologyError::DojoHasFloatingSplints(dojo_id));
+        }
 
         let lair = self
             .lairs
@@ -1261,6 +1265,12 @@ impl Topology {
     #[must_use]
     pub fn floating_splints(&self, dojo_id: DojoId) -> &[FloatingSplint] {
         self.floating.get(&dojo_id).map_or(&[], Vec::as_slice)
+    }
+
+    /// Removes floating metadata from a transport copy for a tiled-only peer.
+    /// The revision still identifies the complete daemon topology.
+    pub fn project_tiled_only(&mut self) {
+        self.floating.clear();
     }
 
     #[must_use]
@@ -2881,13 +2891,25 @@ mod tests {
 
         // close_dojo_at succeeds once all floating Splints are exited and leaves no orphans.
         assert!(topology.set_splint_state(third_id, SplintState::Exited(0)));
+        let revision = topology.revision();
+        assert_eq!(
+            topology.close_splint_at(revision, tiled_id),
+            Err(TopologyError::DojoHasFloatingSplints(dojo_id))
+        );
+        assert_eq!(topology.revision(), revision);
+        assert!(topology.find_splint(third_id).is_some());
+        assert!(topology.find_splint(tiled_id).is_some());
         topology
             .close_dojo_at(topology.revision(), dojo_id)
             .unwrap();
         assert_eq!(topology.floating_splints(dojo_id).len(), 0);
         assert!(topology.find_splint(third_id).is_none());
+    }
 
-        // retaining_lairs, remove_lair, and terminate_lair_at all prune floating Splints.
+    #[test]
+    fn retaining_removing_and_terminating_lairs_prune_their_floating_splints() {
+        let mut topology = Topology::new();
+        let rect = FloatingRect::default();
         let kept = topology
             .create_lair("kept", PathBuf::from("/tmp"))
             .unwrap()

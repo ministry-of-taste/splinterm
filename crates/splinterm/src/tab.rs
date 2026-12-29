@@ -146,20 +146,45 @@ pub struct WindowTabSet<T> {
     tabs: Vec<DojoTab<T>>,
     active: usize,
     activation_history: Vec<WindowTabKey>,
+    // Zero for the frontend's complete strip. A per-endpoint manager also
+    // accounts for the tabs held by other slots and pending recoveries.
+    external_tabs: usize,
 }
 
 impl<T> WindowTabSet<T> {
+    /// A newly connected endpoint, before its first tab has been acknowledged.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            tabs: Vec::new(),
+            active: 0,
+            activation_history: Vec::new(),
+            external_tabs: 0,
+        }
+    }
+
     pub fn new(initial: DojoTab<T>) -> Self {
         let key = initial.key();
         Self {
             tabs: vec![initial],
             active: 0,
             activation_history: vec![key],
+            external_tabs: 0,
         }
     }
 
     pub fn len(&self) -> usize {
         self.tabs.len()
+    }
+
+    /// Accounts for entries in the same Window outside this managed subset.
+    pub fn set_external_tab_count(&mut self, count: usize) {
+        self.external_tabs = count;
+    }
+
+    /// Includes other endpoints and reserved restore slots for admission.
+    pub fn window_tab_count(&self) -> usize {
+        self.len().saturating_add(self.external_tabs)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -180,6 +205,15 @@ impl<T> WindowTabSet<T> {
 
     pub fn get_mut(&mut self, dojo_id: DojoId) -> Option<&mut DojoTab<T>> {
         self.tabs.iter_mut().find(|tab| tab.dojo_id == dojo_id)
+    }
+
+    /// Captures exact tab identities for a later close-others action.
+    pub fn other_keys(&self, retain: &WindowTabKey) -> Vec<WindowTabKey> {
+        self.tabs
+            .iter()
+            .map(DojoTab::key)
+            .filter(|key| key != retain)
+            .collect()
     }
 
     pub fn get_by_key(&self, key: &WindowTabKey) -> Option<&DojoTab<T>> {
@@ -241,7 +275,7 @@ impl<T> WindowTabSet<T> {
             self.record_activation(key);
             return Ok(OpenTabOutcome::ActivatedExisting);
         }
-        if self.tabs.len() == MAX_WINDOW_TABS {
+        if self.window_tab_count() >= MAX_WINDOW_TABS {
             return Err(TabLimitReached);
         }
         self.tabs.push(tab);
@@ -263,7 +297,7 @@ impl<T> WindowTabSet<T> {
         if self.index_of_key(&tab.key()).is_some() {
             return Ok(false);
         }
-        if self.tabs.len() == MAX_WINDOW_TABS {
+        if self.window_tab_count() >= MAX_WINDOW_TABS {
             return Err(TabLimitReached);
         }
         self.tabs.push(tab);
@@ -513,6 +547,25 @@ mod tests {
         }
         assert_eq!(tabs.open_background(tab(0)), Err(TabLimitReached));
         assert_eq!(tabs.active().map(|tab| tab.dojo_id), Some(first_id));
+    }
+
+    #[test]
+    fn external_reservations_block_new_tabs_but_existing_tabs_can_activate() {
+        let first = tab(1);
+        let (lair, dojo) = (first.lair_id, first.dojo_id);
+        let mut tabs = WindowTabSet::new(first);
+        tabs.set_external_tab_count(MAX_WINDOW_TABS - 1);
+        assert_eq!(tabs.window_tab_count(), MAX_WINDOW_TABS);
+        assert_eq!(tabs.open_background(tab(2)), Err(TabLimitReached));
+        assert_eq!(tabs.open_or_activate(tab(3)), Err(TabLimitReached));
+        assert_eq!(
+            tabs.open_or_activate(DojoTab::new(lair, dojo, 4)),
+            Ok(OpenTabOutcome::ActivatedExisting)
+        );
+        assert_eq!(tabs.active().unwrap().value, 1);
+        tabs.set_external_tab_count(MAX_WINDOW_TABS - 2);
+        assert_eq!(tabs.open_background(tab(2)), Ok(true));
+        assert_eq!(tabs.window_tab_count(), MAX_WINDOW_TABS);
     }
 
     #[test]

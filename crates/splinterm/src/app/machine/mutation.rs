@@ -632,6 +632,8 @@ fn machine_mutation_request(
             topology_splint_location(topology, *first_splint_id)?;
             topology_splint_location(topology, *second_splint_id)?;
             Request::SwapSplints {
+                expected_first_incarnation: None,
+                expected_second_incarnation: None,
                 expected_topology_revision,
                 first_splint_id: *first_splint_id,
                 second_splint_id: *second_splint_id,
@@ -687,6 +689,7 @@ fn machine_mutation_request(
             topology_splint_location(topology, *source_splint_id)?;
             topology_splint_location(topology, *target_splint_id)?;
             Request::JoinSplintIntoDojo {
+                expected_target_incarnation: None,
                 expected_incarnation: *expected_incarnation,
                 expected_topology_revision,
                 source_splint_id: *source_splint_id,
@@ -849,11 +852,19 @@ fn topology_commit_envelope(
             false,
         ),
         MachineMutation::JoinSplintIntoDojo {
-            source_splint_id, ..
-        } => (
-            topology_identity(topology, *source_splint_id, revision, None)?,
-            false,
-        ),
+            source_splint_id,
+            target_splint_id,
+            ..
+        } => {
+            let destination = topology_identity(topology, *target_splint_id, revision, None)?;
+            (
+                MutationIdentityV2 {
+                    splint_id: Some(*source_splint_id),
+                    ..destination
+                },
+                false,
+            )
+        }
         MachineMutation::Focus { dojo_id, splint_id } => {
             let identity = topology_identity(topology, *splint_id, revision, None)?;
             if identity.dojo_id != Some(*dojo_id) {
@@ -899,16 +910,45 @@ fn layout_ids(node: &LayoutNode, ids: &mut Vec<SplintId>) {
     }
 }
 
+// Starting a process changes the runtime generation, never the layout revision.
+fn validate_process_start(
+    topology: &splinterm_protocol::TopologySnapshot,
+    splint_id: SplintId,
+    revision: TopologyRevision,
+    incarnation: u64,
+) -> Result<()> {
+    let previous = topology
+        .topology
+        .find_splint(splint_id)
+        .context("started Splint missing from reviewed topology")?
+        .last_incarnation
+        .unwrap_or(0);
+    if revision != topology.revision || incarnation <= previous {
+        bail!("inconsistent process start revision or incarnation");
+    }
+    Ok(())
+}
+
 fn validate_restore_results(
     topology: &splinterm_protocol::TopologySnapshot,
     mutation: &MachineMutation,
     topology_revision: TopologyRevision,
     results: &[splinterm_protocol::RestoreLeafResult],
 ) -> Result<()> {
-    if topology_revision < topology.revision {
-        bail!("restore response regressed topology revision");
+    if topology_revision != topology.revision {
+        bail!("restore response changed the topology revision");
     }
     let mut expected = Vec::new();
+    let mut include_dojo = |dojo: &splinterm_core::Dojo| {
+        layout_ids(&dojo.root, &mut expected);
+        expected.extend(
+            topology
+                .topology
+                .floating_splints(dojo.id)
+                .iter()
+                .map(|entry| entry.splint.id),
+        );
+    };
     match mutation {
         MachineMutation::RestoreDojo { dojo_id } => {
             let dojo = topology
@@ -917,16 +957,15 @@ fn validate_restore_results(
                 .flat_map(|dojo| &dojo.dojos)
                 .find(|dojo| dojo.id == *dojo_id)
                 .context("restore Dojo disappeared from reviewed topology")?;
-            layout_ids(&dojo.root, &mut expected);
+            include_dojo(dojo);
         }
         MachineMutation::RestoreLair { lair_id } => {
-            let dojo = topology
+            let lair = topology
                 .topology
-                .lairs()
-                .find(|dojo| dojo.id == *lair_id)
-                .context("restore Dojo disappeared from reviewed topology")?;
-            for dojo in &dojo.dojos {
-                layout_ids(&dojo.root, &mut expected);
+                .find_lair(*lair_id)
+                .context("restore Lair disappeared from reviewed topology")?;
+            for dojo in &lair.dojos {
+                include_dojo(dojo);
             }
         }
         _ => bail!("restore result validation used for non-aggregate mutation"),
@@ -938,6 +977,11 @@ fn validate_restore_results(
         .collect::<HashSet<_>>();
     if actual.len() != results.len() || actual != expected {
         bail!("restore response does not exactly cover the selected Splints");
+    }
+    for result in results {
+        if let Some(incarnation) = result.incarnation {
+            validate_process_start(topology, result.splint_id, topology_revision, incarnation)?;
+        }
     }
     Ok(())
 }
@@ -987,6 +1031,9 @@ fn mutation_response_envelope(
             },
         ) => {
             let revision = committed_revision(topology.revision, topology_revision)?;
+            if topology.topology.find_splint(splint_id).is_some() {
+                bail!("floating response reused an existing Splint identity");
+            }
             let lair_id = topology_dojo_location(topology, *dojo_id)?;
             created_mutation_envelope(
                 "add_floating_splint",
@@ -1008,6 +1055,14 @@ fn mutation_response_envelope(
             },
         ) if *splint_id == response_splint => {
             let revision = committed_revision(topology.revision, topology_revision)?;
+            if topology
+                .topology
+                .lairs()
+                .flat_map(|lair| &lair.dojos)
+                .any(|dojo| dojo.id == dojo_id)
+            {
+                bail!("break response reused an existing Dojo identity");
+            }
             let (lair_id, _) = topology_splint_location(topology, *splint_id)?;
             committed_mutation_envelope(
                 "break_splint_to_dojo",
@@ -1075,15 +1130,18 @@ fn mutation_response_envelope(
                 incarnation,
                 topology_revision,
             },
-        ) if *splint_id == response_id => process_started_envelope(
-            mutation.operation(),
-            topology_identity(
-                topology,
-                *splint_id,
-                committed_revision(topology.revision, topology_revision)?,
-                Some(incarnation),
-            )?,
-        ),
+        ) if *splint_id == response_id => {
+            validate_process_start(topology, *splint_id, topology_revision, incarnation)?;
+            process_started_envelope(
+                mutation.operation(),
+                topology_identity(
+                    topology,
+                    *splint_id,
+                    topology_revision.get(),
+                    Some(incarnation),
+                )?,
+            )
+        }
         (
             MachineMutation::RestoreSplint { splint_id },
             Response::RestoreCompleted {
@@ -1098,12 +1156,13 @@ fn mutation_response_envelope(
             let incarnation = result
                 .incarnation
                 .context("successful restore omitted process incarnation")?;
+            validate_process_start(topology, *splint_id, topology_revision, incarnation)?;
             process_started_envelope(
                 "restore_splint",
                 topology_identity(
                     topology,
                     *splint_id,
-                    committed_revision(topology.revision, topology_revision)?,
+                    topology_revision.get(),
                     Some(incarnation),
                 )?,
             )

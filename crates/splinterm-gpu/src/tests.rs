@@ -283,6 +283,7 @@ fn shelf_atlas_packs_without_overlap_grows_and_evicts_cleanly_at_hard_cap() {
         face_id: 1,
         glyph_id,
         scale_key,
+        raster_size_bits: 16_f32.to_bits(),
         generation,
     };
 
@@ -389,18 +390,30 @@ fn bounded_lru_image_cache_enforces_byte_and_entry_caps() {
     let k1 = ImageCacheKey {
         image_id: 1,
         generation: 1,
+        width: 1,
+        height: 1,
+        format: PixelFormat32::PremulBgra8,
     };
     let k2 = ImageCacheKey {
         image_id: 2,
         generation: 1,
+        width: 1,
+        height: 1,
+        format: PixelFormat32::PremulBgra8,
     };
     let k3 = ImageCacheKey {
         image_id: 3,
         generation: 1,
+        width: 1,
+        height: 1,
+        format: PixelFormat32::PremulBgra8,
     };
     let k4 = ImageCacheKey {
         image_id: 4,
         generation: 1,
+        width: 1,
+        height: 1,
+        format: PixelFormat32::PremulBgra8,
     };
 
     assert!(cache.insert(k1, "img1", 40).unwrap().is_empty());
@@ -641,6 +654,7 @@ fn populate_offscreen_fixtures(
         face_id: 0,
         glyph_id: 65,
         scale_key: 16,
+        raster_size_bits: 16_f32.to_bits(),
         generation: 1,
     };
     let mono_status = renderer
@@ -658,6 +672,7 @@ fn populate_offscreen_fixtures(
         face_id: 1,
         glyph_id: 1,
         scale_key: 16,
+        raster_size_bits: 16_f32.to_bits(),
         generation: 1,
     };
     let emoji_pixels: Vec<u8> = [0_u8, 200, 100, 255].repeat(16);
@@ -674,13 +689,13 @@ fn populate_offscreen_fixtures(
     let img_key = ImageCacheKey {
         image_id: 7,
         generation: 1,
+        width: 4,
+        height: 4,
+        format: PixelFormat32::PremulBgra8,
     };
     let bgra_blue: Vec<u8> = [255_u8, 0, 0, 255].repeat(16);
     let img_upload = ImageUpload {
         key: img_key,
-        width: 4,
-        height: 4,
-        format: PixelFormat32::PremulBgra8,
         pixels: &bgra_blue,
     };
     assert!(renderer.ensure_image(img_upload).unwrap());

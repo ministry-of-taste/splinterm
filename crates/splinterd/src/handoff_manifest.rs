@@ -336,6 +336,10 @@ pub struct ManifestDescriptor {
 pub struct ManifestSplint {
     pub lair_id: LairId,
     pub dojo_id: DojoId,
+    /// Only present when a live layout move changed the owning Dojo.
+    /// The original slice need no longer have a corresponding layout node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_dojo_id: Option<DojoId>,
     pub splint_id: SplintId,
     pub incarnation: u64,
     pub pty: ManifestPtyIdentity,
@@ -358,6 +362,10 @@ pub struct ManifestSplint {
 pub struct ManifestExcludedSplint {
     pub lair_id: LairId,
     pub dojo_id: DojoId,
+    /// Only present when a live layout move changed the owning Dojo.
+    /// The original slice need no longer have a corresponding layout node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_dojo_id: Option<DojoId>,
     pub splint_id: SplintId,
     pub incarnation: u64,
     pub child_pid: u32,
@@ -1185,6 +1193,7 @@ pub(crate) mod tests {
         let splint = ManifestSplint {
             lair_id: LairId::new(),
             dojo_id: DojoId::new(),
+            workload_dojo_id: None,
             splint_id: SplintId::new(),
             incarnation: 1,
             pty: ManifestPtyIdentity {
@@ -1985,6 +1994,7 @@ pub(crate) mod tests {
         ManifestExcludedSplint {
             lair_id: LairId::new(),
             dojo_id: DojoId::new(),
+            workload_dojo_id: None,
             splint_id: SplintId::new(),
             incarnation: 2,
             child_pid,

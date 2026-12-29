@@ -14,11 +14,12 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, PoisonError, Weak},
     task::Waker,
     time::Duration,
 };
 
+use splinterm_core::SplintId;
 use splinterm_protocol::ClipboardSelection;
 use tokio::sync::oneshot;
 
@@ -74,25 +75,68 @@ impl Osc52Policy {
     }
 }
 
+/// A live controller on one particular endpoint and process. The controller
+/// holds the only strong reference. Queued requests cannot extend its lease.
+#[derive(Debug)]
+pub struct Osc52Source {
+    endpoint: EndpointId,
+    splint_id: SplintId,
+    incarnation: u64,
+}
+
+impl Osc52Source {
+    #[must_use]
+    pub(crate) fn policy(
+        source: &Weak<Self>,
+        policies: EndpointOsc52Policies,
+        active: &EndpointId,
+        controlled_pane: Option<(SplintId, u64)>,
+    ) -> Osc52Policy {
+        let Some(source) = source.upgrade() else {
+            return Osc52Policy::Off;
+        };
+        if &source.endpoint != active
+            || controlled_pane != Some((source.splint_id, source.incarnation))
+        {
+            return Osc52Policy::Off;
+        }
+        policies.policy_for(&source.endpoint)
+    }
+}
+
 /// One program request for the frontend.
 #[derive(Debug)]
 pub enum Osc52Request {
     /// Publish `text` as `selection`.
     Set {
+        source: Weak<Osc52Source>,
         selection: ClipboardSelection,
         text: String,
     },
     /// Answer with `selection`'s text through `answer`; dropping it answers
     /// empty.
     Query {
+        source: Weak<Osc52Source>,
         selection: ClipboardSelection,
         answer: oneshot::Sender<Vec<u8>>,
+    },
+    /// A worker finished reading a selection. Only the frontend may release
+    /// the result, after checking the origin, current policy and focus again.
+    ReadCompleted {
+        source: Weak<Osc52Source>,
+        generation: u64,
+        answer: oneshot::Sender<Vec<u8>>,
+        read: Option<Vec<u8>>,
     },
 }
 
 impl Osc52Request {
-    fn sets(&self, selection: ClipboardSelection) -> bool {
-        matches!(self, Self::Set { selection: set, .. } if *set == selection)
+    pub(crate) fn source(&self) -> &Weak<Osc52Source> {
+        match self {
+            Self::Set { source, .. }
+            | Self::Query { source, .. }
+            | Self::ReadCompleted { source, .. } => source,
+        }
     }
 }
 
@@ -109,9 +153,39 @@ struct HubInner {
 #[derive(Clone, Debug, Default)]
 pub struct Osc52Hub {
     inner: Arc<HubInner>,
+    endpoint: EndpointId,
+    source: Option<Arc<Osc52Source>>,
 }
 
 impl Osc52Hub {
+    /// Route a different endpoint to this Window's same queue and waker.
+    #[must_use]
+    pub(crate) fn for_endpoint(&self, endpoint: EndpointId) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            endpoint,
+            source: None,
+        }
+    }
+
+    /// Mint an origin for the lifetime of one controller subscription.
+    #[must_use]
+    pub fn for_pane(&self, splint_id: SplintId, incarnation: u64) -> Self {
+        let source = Arc::new(Osc52Source {
+            endpoint: self.endpoint.clone(),
+            splint_id,
+            incarnation,
+        });
+        Self {
+            source: Some(source),
+            ..self.clone()
+        }
+    }
+
+    fn origin(&self) -> Weak<Osc52Source> {
+        self.source.as_ref().map_or_else(Weak::new, Arc::downgrade)
+    }
+
     /// Wakes the frontend's event loop whenever a request arrives.
     pub fn set_waker(&self, waker: Waker) {
         *self
@@ -131,7 +205,11 @@ impl Osc52Hub {
         else {
             return;
         };
-        self.push(Osc52Request::Set { selection, text });
+        self.push(Osc52Request::Set {
+            source: self.origin(),
+            selection,
+            text,
+        });
     }
 
     /// Hands a query to the frontend; the receiver yields its answer, or an
@@ -139,7 +217,11 @@ impl Osc52Hub {
     #[must_use]
     pub fn query(&self, selection: ClipboardSelection) -> oneshot::Receiver<Vec<u8>> {
         let (answer, receiver) = oneshot::channel();
-        self.push(Osc52Request::Query { selection, answer });
+        self.push(Osc52Request::Query {
+            source: self.origin(),
+            selection,
+            answer,
+        });
         receiver
     }
 
@@ -149,7 +231,7 @@ impl Osc52Hub {
         self.queue().drain(..).collect()
     }
 
-    fn push(&self, request: Osc52Request) {
+    pub(crate) fn push(&self, request: Osc52Request) {
         let waker = self
             .inner
             .waker
@@ -161,9 +243,14 @@ impl Osc52Hub {
         };
         {
             let mut queue = self.queue();
-            if let Osc52Request::Set { selection, .. } = &request {
-                let selection = *selection;
-                queue.retain(|queued| !queued.sets(selection));
+            if let Osc52Request::Set {
+                source, selection, ..
+            } = &request
+            {
+                queue.retain(|queued| {
+                    !matches!(queued, Osc52Request::Set { source: other, selection: set, .. }
+                    if set == selection && Weak::ptr_eq(source, other))
+                });
             }
             if queue.len() >= MAX_QUEUED_REQUESTS {
                 queue.pop_front();
@@ -316,8 +403,10 @@ mod tests {
             .drain()
             .into_iter()
             .map(|request| match request {
-                Osc52Request::Set { selection, text } => (selection, text),
-                Osc52Request::Query { .. } => panic!("no query was made"),
+                Osc52Request::Set {
+                    selection, text, ..
+                } => (selection, text),
+                _ => panic!("no query was made"),
             })
             .collect::<Vec<_>>();
         assert_eq!(
@@ -355,6 +444,52 @@ mod tests {
         for receiver in rest {
             assert_eq!(receiver.await.unwrap(), b"x");
         }
+    }
+
+    #[test]
+    fn mixed_queue_keeps_origin_until_delivery_and_rejects_stale_controllers() {
+        let (window, wakes) = hub();
+        let splint = SplintId::new();
+        let remote_a = EndpointId::remote("alpha").unwrap();
+        let remote_b = EndpointId::remote("beta").unwrap();
+        let a = window.for_endpoint(remote_a.clone()).for_pane(splint, 1);
+        let b = window.for_endpoint(remote_b.clone()).for_pane(splint, 1);
+        let local = window.for_pane(splint, 1);
+        let clipboard = ClipboardSelection::Clipboard;
+        a.set(clipboard, "YQ==");
+        b.set(clipboard, "Yg==");
+        let _pending = local.query(clipboard);
+        let _remote = a.query(clipboard);
+        let requests = window.drain();
+        assert_eq!(requests.len(), 4);
+        assert_eq!(*wakes.0.lock().unwrap(), 4);
+        let policies = EndpointOsc52Policies::default();
+        let policy = |i: usize, active, pane| {
+            Osc52Source::policy(requests[i].source(), policies, active, pane)
+        };
+        assert_eq!(policy(0, &remote_b, Some((splint, 1))), Osc52Policy::Off);
+        assert_eq!(policy(1, &remote_b, Some((splint, 1))), Osc52Policy::Copy);
+        assert_eq!(
+            policy(2, &EndpointId::Local, Some((splint, 1))),
+            Osc52Policy::CopyPaste
+        );
+        assert_eq!(policy(2, &remote_a, Some((splint, 1))), Osc52Policy::Off);
+        assert_eq!(
+            policy(3, &EndpointId::Local, Some((splint, 1))),
+            Osc52Policy::Off
+        );
+        assert_eq!(policy(3, &remote_a, Some((splint, 1))), Osc52Policy::Copy);
+        assert_eq!(
+            policy(2, &EndpointId::Local, Some((splint, 2))),
+            Osc52Policy::Off
+        );
+        assert_eq!(policy(2, &EndpointId::Local, None), Osc52Policy::Off);
+        drop(local);
+        let _new = window.for_pane(splint, 1);
+        assert_eq!(
+            policy(2, &EndpointId::Local, Some((splint, 1))),
+            Osc52Policy::Off
+        );
     }
 
     #[test]

@@ -61,6 +61,14 @@ local+remote Windows, role-scoped `MAX_POOLED_SUBSCRIPTIONS = 256` for
 `BinaryChunks`-only remote image transfer for verified outside-every-Splint
 `RemoteInteractive` connections.
 
+A connection negotiated at version 51 receives tiled topology and matching
+runtime metadata at the daemon's original revision. A layout change uses a
+generic snapshot refresh when its event kind requires 52. The writer omits
+OSC metadata and skips new semantic events before allocating sequence numbers.
+Clients reject unsupported operations, including regex searches, before sending
+them. Version 52 adds `Attach.omit_images` for text-only observation. The client
+also discards image metadata from older peers when images are disabled.
+
 Private protocol 51 reports the `all_workspaces` policy selector in the
 access inventory. The daemon checks the protected system adapter at
 connection time and evaluates the selector against live resources. See the
@@ -109,11 +117,13 @@ A program's OSC 52 clipboard set or query leaves its terminal actor as a
 bounded daemon event, never as terminal output or update history, and reaches
 only the control subscription of the Window connection, installed client or
 remote Window whose relay runs outside every Splint, that holds the pane's
-controller lease. The Window applies `clipboard.osc52`; a query nobody answers
-within two seconds gets the empty reply. The actor writes replies in the order
-the program asked, answers an owed query empty after three seconds or before a
-live-upgrade capture, and keeps at most 16 owed; no terminal reply is written
-into the middle of a partly written input chunk. Audit records hold byte
+controller lease. A shared Window queue ties each request to the source
+endpoint, pane, incarnation and controller lease. The Window checks the active source
+and the local or remote policy again when a delayed read completes. A query
+nobody answers within two seconds gets the empty reply. The actor writes
+replies in the order the program asked, answers an owed query empty after
+three seconds or before a live-upgrade capture, and keeps at most 16 owed.
+It never inserts a reply inside a partly written input chunk. Audit records hold byte
 counts, not contents, at most 16 a minute per Splint.
 Literal and bounded linear-time regex (`regex-lite`, zero backtracking / 256 KiB
 NFA cap) scrollback search runs inside the owning terminal actor with fixed
@@ -260,6 +270,12 @@ remote tab displays an unforgeable origin pill naming the local SSH profile
 name alongside the active-tab remote header bar, and `[bar] tab-template`
 cannot override or hide that badge.
 
+An endpoint reconnects independently. Before reporting success it replaces
+the observation pool, controllers and consent responder, even if the remote
+layout has the same revision. The registry counts pending and recovering tabs
+when deciding whether to close the Window. A restored remote tab can claim
+its saved selection only while the user has made no newer selection.
+
 ## Client module boundaries
 
 The `splinterm` binary entry point performs only Tokio runtime setup and calls
@@ -395,6 +411,13 @@ verification. Upgrading from `0.3.0` to `0.4.0` remains the final one-time
 confirmed restart boundary because `0.3.0` advertised exact version `51` /
 checkpoint `v2` only; compatible upgrades from `0.4.0` onward negotiate
 overlapping ranges live.
+
+A moved Splint keeps its launch Dojo's systemd slice. Its handoff record
+includes the launch Dojo when it differs from the layout. Forward adoption,
+rollback and a failed exec all use the original scope, while the layout keeps
+the move. A carried Window remains eligible for a later handoff only while
+its process and exact executable identity are still trusted. The daemon
+includes its pinned client snapshot in both prepare and acknowledgement checks.
 
 Handoff preserves the validated listening socket descriptor but disconnects
 accepted clients and expires connection-owned authority. Each eligible local

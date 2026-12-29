@@ -879,7 +879,10 @@ pub async fn resume_handed_off<A: WorkloadScopeAdopter>(
         });
         apply_captured_pixel_geometry(&mut terminal, size);
         drop(checkpoint);
-        pending.push((dojo_id, handed_off, terminal, config));
+        // A failed exec must recover by actual slice, including when the
+        // source Dojo disappeared from the layout after a join.
+        let slice = handed_off.evidence.workload_dojo_id.unwrap_or(dojo_id);
+        pending.push((slice, handed_off, terminal, config));
     }
 
     let identities = pending

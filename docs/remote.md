@@ -185,17 +185,18 @@ the takeover as `forced_transfer_confirmed_in_remote_window`, and a refusal as
 `forced_transfer_refused_inside_splint`, `forced_transfer_denied_in_remote_window`,
 or `forced_transfer_unroutable`.
 
-A single Window can hold tabs from both the local daemon and one or more remote
-profiles at the same time (`0.4.0`; `dojo.open-remote-tab` / `Ctrl+Shift+H` or
-via the Explorer / command palette). Each endpoint stays isolated inside its
-own `EndpointSlot` (separate SSH session, connection factory, consent responder,
-in-flight force table, and OSC 52 policy), and tabs are keyed by
-`(EndpointId, DojoId)`. Every remote tab renders an unforgeable fixed-position
-origin pill displaying the local SSH profile name in the `remote_marker` theme
-role alongside the active-tab remote header bar, so remote titles or custom
-`[bar] tab-template` strings cannot mimic a local tab. Local and remote
-recency files remain distinct, and profile names—not remote titles or CWDs—select
-the namespace.
+Press `Ctrl+Shift+H` (`dojo.open-remote-tab`) to open a profile in the
+current Window. Local and remote tabs share a limit of 32, including tabs
+waiting to reconnect. Each profile has its own SSH session, consent
+responder and clipboard routing. The profile name from your local
+configuration appears in the tab strip and in the active remote header.
+Terminal titles, working directories and custom tab templates cannot
+replace that label or change which recency file the Window uses.
+
+Explorer groups connected profiles by endpoint. An action uses the profile
+and topology revision of the selected row, even when another tab is active.
+If two hosts have a Lair with the same internal ID, Explorer refuses actions
+on ambiguous rows. Use the tab for the intended profile.
 
 Per-endpoint OSC 52 clipboard access is controlled separately for remote tabs
 through `[remote] osc52 = copy | off | copy-paste` (default `copy`: remote
@@ -515,13 +516,17 @@ affected remote tabs visible in a **"Reconnecting…"** state:
 - If non-interactive reconnection succeeds (for example via `ssh-agent` or an
   unencrypted key), the session bumps its reconnect epoch and automatically
   resnapshots every open tab and pane for that endpoint.
-- If interactive authentication is required, the slot transitions to
-  `NeedsInteractiveAuth` and shows an explicit **Reconnect** action; only
-  clicking or triggering it runs interactive authentication.
+- If reconnection fails, select the affected tab and click **Reconnect**
+  or press Enter or `r`. An explicit retry allows interactive authentication.
+  Input queued on the lost connection is discarded. Other profiles continue
+  to work while this one reconnects.
 - When a mixed local+remote Window re-execs during a local live daemon upgrade
   ([ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md)), `WindowResumeRecord`
   v2 preserves the remote tabs in exact order and reconnects them through the
-  same non-interactive path without terminating any remote shells.
+  same non-interactive path without terminating any remote shells. The
+  previously selected remote tab regains focus when ready unless you choose
+  a different tab. Select a tab labeled **Reconnect PROFILE** to retry a
+  failed connection before its first screen has arrived.
 
 ### Agent access prompts
 

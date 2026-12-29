@@ -18,10 +18,10 @@
 # Rust's linker needs native QuickJS objects for splinterm-mcp; disable GCC LTO.
 %global _lto_cflags %{nil}
 # Exact Cargo/SemVer version (keeps '-' for prereleases while Version uses '~').
-%global upstream_version 0.3.0
+%global upstream_version 0.4.0
 
 Name:           splinterm
-Version:        0.3.0
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Persistent Wayland terminal for humans and bounded automation
 
@@ -206,5 +206,8 @@ appstreamcli validate --no-net %{buildroot}%{_datadir}/metainfo/com.oldjobobo.sp
 %doc %{_docdir}/splinterm/mcp.md
 
 %changelog
+* Tue Dec 29 2026 OldJobobo <maintainers@splinterm.invalid> - 0.4.0-1
+- Prepare mixed remote tabs, pane editing and shell integration for 0.4.0.
+
 * Mon Dec 28 2026 OldJobobo <maintainers@splinterm.invalid> - 0.3.0-1
 - Add Fedora RPM specification for splinterm and optional splinterm-mcp on x86_64 and aarch64.
