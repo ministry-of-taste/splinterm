@@ -8,6 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [features]
+default = ["gpu"]
+gpu = ["dep:splinterm-gpu"]
 font-stack-spike = ["dep:fontdb"]
 
 [dependencies]
@@ -20,6 +22,7 @@ fontdb = { workspace = true, optional = true }
 libc.workspace = true
 nix = { workspace = true, features = ["fs", "process", "user"] }
 png.workspace = true
+regex-lite.workspace = true
 rustix = { workspace = true, features = ["system"] }
 serde.workspace = true
 serde_json.workspace = true
@@ -28,6 +31,7 @@ splinterm-automation-client = { path = "../splinterm-automation-client" }
 splinterm-core = { path = "../splinterm-core" }
 splinterm-filemap = { path = "../splinterm-filemap" }
 splinterm-freetype = { path = "../splinterm-freetype" }
+splinterm-gpu = { path = "../splinterm-gpu", optional = true }
 splinterm-graphical-relay = { path = "../splinterm-graphical-relay" }
 splinterm-inherited-fd = { path = "../splinterm-inherited-fd" }
 splinterm-policy = { path = "../splinterm-policy" }
