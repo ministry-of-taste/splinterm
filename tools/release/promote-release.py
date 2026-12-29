@@ -29,6 +29,7 @@ EXPECTED_KINDS = {
     "release-notes-draft": 1,
 }
 RELEASE_BRANCHES = {"main", "maint/0.1"}
+SUPPORTED_ARCHITECTURES = {"x86_64", "aarch64"}
 PROMOTION_WORKFLOW = ".github/workflows/promote-release.yml"
 RECEIPT_WORKFLOWS = {
     PROMOTION_WORKFLOW,
@@ -150,11 +151,15 @@ def validate_source_run(
     return artifact_id, commit
 
 
-def expected_assets(commit: str, version: str) -> dict[str, str]:
+def expected_assets(
+    commit: str, version: str, architecture: str = "x86_64"
+) -> dict[str, str]:
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise ValueError("candidate architecture is unsupported")
     return {
         f"splinterm-{version}.tar.gz": "source-archive",
-        f"splinterm-{commit}-x86_64.pkg.tar.zst": "arch-package",
-        f"splinterm-mcp-{commit}-x86_64.pkg.tar.zst": "arch-package",
+        f"splinterm-{commit}-{architecture}.pkg.tar.zst": "arch-package",
+        f"splinterm-mcp-{commit}-{architecture}.pkg.tar.zst": "arch-package",
         "aur-source/PKGBUILD": "aur-source-draft",
         "aur-source/.SRCINFO": "aur-source-draft",
         "aur-source/splinterm.install": "aur-source-draft",
@@ -203,7 +208,8 @@ def verify_candidate(
         raise ValueError("candidate version is malformed")
     if manifest["package_version"] != version.replace("-", ""):
         raise ValueError("candidate package version does not match")
-    if manifest["tag"] != f"v{version}" or manifest["architecture"] != "x86_64":
+    architecture = manifest["architecture"]
+    if manifest["tag"] != f"v{version}" or architecture not in SUPPORTED_ARCHITECTURES:
         raise ValueError("candidate tag or architecture does not match")
     previous = manifest["previous_version_tag"]
     if not isinstance(previous, str) or not previous.startswith("v") or SEMVER.fullmatch(previous[1:]) is None:
@@ -244,7 +250,7 @@ def verify_candidate(
     ):
         raise ValueError("candidate CI provenance run identity is malformed")
 
-    expected = expected_assets(commit, version)
+    expected = expected_assets(commit, version, architecture)
     records = manifest["assets"]
     if not isinstance(records, list) or len(records) != len(expected):
         raise ValueError("candidate asset set is not exact")

@@ -1,0 +1,4 @@
+usr/bin/splinterm-xdg-terminal-exec usr/bin/splinterm-dojos
+usr/bin/splinterm-xdg-terminal-exec usr/bin/splinterm-sessions
+usr/bin/splinterm-xdg-terminal-exec usr/bin/splinterm-reopen
+usr/bin/splinterm-dojo-picker usr/bin/splinterm-session-picker

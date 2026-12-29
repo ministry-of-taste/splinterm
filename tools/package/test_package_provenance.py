@@ -317,6 +317,48 @@ class PackageProvenanceTests(unittest.TestCase):
             "a4a4cef437c25147d8b10c08fd3d5715b6fcbc53274e81f8d4efa700ad4f7cac",
         )
 
+    def test_supports_x86_64_and_aarch64_and_rejects_unsupported_architectures(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            daemon = root / "splinterd"
+            client = root / "splinterm"
+            daemon.write_bytes(b"daemon")
+            client.write_bytes(b"client")
+            for arch in ("x86_64", "aarch64"):
+                output = root / f"record-{arch}.json"
+                subprocess.run(
+                    [
+                        sys.executable,
+                        str(SOURCE),
+                        "--commit",
+                        COMMIT,
+                        "--provenance",
+                        "nix-store",
+                        "--version",
+                        "0.3.0",
+                        "--architecture",
+                        arch,
+                        "--daemon",
+                        str(daemon),
+                        "--client",
+                        str(client),
+                        "--output",
+                        str(output),
+                    ],
+                    check=True,
+                )
+                record = json.loads(output.read_text(encoding="utf-8"))
+                self.assertEqual(record["architecture"], arch)
+            with self.assertRaisesRegex(ValueError, "architecture is unsupported"):
+                MODULE.generate(
+                    COMMIT,
+                    "nix-store",
+                    "0.3.0",
+                    daemon,
+                    client,
+                    architecture="riscv64",
+                )
+
     def test_aur_srcinfo_keeps_the_recipe_options(self) -> None:
         # Records hash the installed binaries, so stripping must stay off.
         # release-doctor checks .SRCINFO only where makepkg exists; this

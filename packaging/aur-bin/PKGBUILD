@@ -6,6 +6,8 @@ pkgver=0.3.0
 # Candidate tooling must bind the commit and checksums.
 pkgrel=1
 _commit=7bba5a91fd4624f2f2699dd95af01d97d6200bc2
+# Prebuilt GitHub release packages are currently published for x86_64 only;
+# source builds (packaging/PKGBUILD, packaging/aur/PKGBUILD) support x86_64 and aarch64.
 arch=('x86_64')
 url='https://github.com/ministry-of-taste/splinterm'
 license=('MIT' 'Apache-2.0')

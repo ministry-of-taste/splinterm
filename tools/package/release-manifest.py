@@ -19,6 +19,7 @@ PACKAGE_PROVENANCE_KEYS = {
     "schema", "package", "architecture", "provenance", "source_commit",
     "build_version", "pair_build_identity", "daemon_sha256", "client_sha256",
 }
+SUPPORTED_ARCHITECTURES = {"x86_64", "aarch64"}
 
 
 def load_json(path: Path) -> Any:
@@ -82,7 +83,11 @@ def select_release(repository: str, path: Path) -> list[str]:
     return [tag, checksum]
 
 
-def inspect_manifest(repository: str, tag: str, path: Path) -> list[str]:
+def inspect_manifest(
+    repository: str, tag: str, path: Path, architecture: str = "x86_64"
+) -> list[str]:
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise ValueError("requested release architecture is unsupported")
     repository = parse_repository(repository)
     tag_match = SEMVER_TAG.fullmatch(tag)
     if tag_match is None:
@@ -98,15 +103,15 @@ def inspect_manifest(repository: str, tag: str, path: Path) -> list[str]:
         raise ValueError("release manifest repository does not match this installer")
     if manifest.get("tag") != tag or manifest.get("version") != tag_match.group(1):
         raise ValueError("release manifest version and tag do not match the selected release")
-    if manifest.get("architecture") != "x86_64":
+    if manifest.get("architecture") != architecture:
         raise ValueError("release manifest architecture is unsupported")
     commit = manifest.get("commit")
     if not isinstance(commit, str) or COMMIT.fullmatch(commit) is None:
         raise ValueError("release manifest commit is malformed")
 
     expected = {
-        f"splinterm-{commit}-x86_64.pkg.tar.zst": None,
-        f"splinterm-mcp-{commit}-x86_64.pkg.tar.zst": None,
+        f"splinterm-{commit}-{architecture}.pkg.tar.zst": None,
+        f"splinterm-mcp-{commit}-{architecture}.pkg.tar.zst": None,
     }
     assets = manifest.get("assets")
     if not isinstance(assets, list):
@@ -125,12 +130,16 @@ def inspect_manifest(repository: str, tag: str, path: Path) -> list[str]:
     if any(checksum is None for checksum in expected.values()):
         raise ValueError("release manifest package set is incomplete")
 
-    main = f"splinterm-{commit}-x86_64.pkg.tar.zst"
-    mcp = f"splinterm-mcp-{commit}-x86_64.pkg.tar.zst"
+    main = f"splinterm-{commit}-{architecture}.pkg.tar.zst"
+    mcp = f"splinterm-mcp-{commit}-{architecture}.pkg.tar.zst"
     return [commit, tag, tag_match.group(1), main, expected[main], mcp, expected[mcp]]
 
 
-def inspect_package_provenance(commit: str, version: str, path: Path) -> list[str]:
+def inspect_package_provenance(
+    commit: str, version: str, path: Path, architecture: str = "x86_64"
+) -> list[str]:
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise ValueError("requested release architecture is unsupported")
     if COMMIT.fullmatch(commit) is None or SEMVER_TAG.fullmatch(f"v{version}") is None:
         raise ValueError("expected release commit or version is malformed")
     record = load_json(path)
@@ -139,7 +148,7 @@ def inspect_package_provenance(commit: str, version: str, path: Path) -> list[st
     if (
         record.get("schema") != 1
         or record.get("package") != "splinterm"
-        or record.get("architecture") != "x86_64"
+        or record.get("architecture") != architecture
         or record.get("provenance") != "release-candidate"
         or record.get("source_commit") != commit
         or record.get("build_version") != version
@@ -161,10 +170,12 @@ def parser() -> argparse.ArgumentParser:
     inspect = commands.add_parser("inspect")
     inspect.add_argument("--repository", required=True)
     inspect.add_argument("--tag", required=True)
+    inspect.add_argument("--architecture", default="x86_64")
     inspect.add_argument("manifest", type=Path)
     provenance = commands.add_parser("inspect-package-provenance")
     provenance.add_argument("--commit", required=True)
     provenance.add_argument("--version", required=True)
+    provenance.add_argument("--architecture", default="x86_64")
     provenance.add_argument("record", type=Path)
     return result
 
@@ -175,10 +186,18 @@ def main() -> int:
         if arguments.command == "select":
             output = select_release(arguments.repository, arguments.index)
         elif arguments.command == "inspect":
-            output = inspect_manifest(arguments.repository, arguments.tag, arguments.manifest)
+            output = inspect_manifest(
+                arguments.repository,
+                arguments.tag,
+                arguments.manifest,
+                architecture=arguments.architecture,
+            )
         else:
             output = inspect_package_provenance(
-                arguments.commit, arguments.version, arguments.record
+                arguments.commit,
+                arguments.version,
+                arguments.record,
+                architecture=arguments.architecture,
             )
     except ValueError as error:
         print(error, file=sys.stderr)

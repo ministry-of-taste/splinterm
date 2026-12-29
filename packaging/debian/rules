@@ -1,0 +1,106 @@
+#!/usr/bin/make -f
+# Debian/Ubuntu build rules for Splinterm.
+# Honest packaging contract: never modifies user home directories, /etc, or
+# Omarchy configs, never restarts running user splinterd instances, and keeps
+# release binaries unstripped after provenance hashing.
+
+include /usr/share/dpkg/architecture.mk
+include /usr/share/dpkg/pkg-info.mk
+
+export CARGO_TARGET_DIR = $(CURDIR)/target
+export RUSTFLAGS := $(if $(RUSTFLAGS),$(RUSTFLAGS) ,)-D warnings
+
+ifeq ($(DEB_HOST_ARCH),amd64)
+SPLINTERM_ARCH := x86_64
+else ifeq ($(DEB_HOST_ARCH),arm64)
+SPLINTERM_ARCH := aarch64
+else
+$(error Unsupported DEB_HOST_ARCH for Splinterm: $(DEB_HOST_ARCH))
+endif
+
+SPLINTERM_BUILD_PROVENANCE ?= release-candidate
+# Map Debian's tilde prerelease separator back to Cargo/SemVer hyphen for provenance.
+SPLINTERM_UPSTREAM_VERSION := $(subst ~,-,$(DEB_VERSION_UPSTREAM))
+
+%:
+	dh $@
+
+override_dh_auto_build:
+	@test -n "$(SPLINTERM_BUILD_COMMIT)" || { echo "SPLINTERM_BUILD_COMMIT is required for packaged provenance" >&2; exit 1; }
+	SPLINTERM_BUILD_COMMIT="$(SPLINTERM_BUILD_COMMIT)" \
+	SPLINTERM_BUILD_PROVENANCE="$(SPLINTERM_BUILD_PROVENANCE)" \
+	cargo build --frozen --release \
+		-p splinterm -p splinterd -p splinterm-relay -p splinterm-pty -p splinterm-mcp
+
+override_dh_auto_install:
+	@test -n "$(SPLINTERM_BUILD_COMMIT)" || { echo "SPLINTERM_BUILD_COMMIT is required for packaged provenance" >&2; exit 1; }
+	install -Dm0755 target/release/splinterm debian/tmp/usr/bin/splinterm
+	install -Dm0755 target/release/splinterd debian/tmp/usr/bin/splinterd
+	install -Dm0755 target/release/splinterm-relay debian/tmp/usr/bin/splinterm-relay
+	install -Dm0755 target/release/splinterm-pty-child debian/tmp/usr/bin/splinterm-pty-child
+	install -Dm0755 target/release/splinterm-mcp debian/tmp/usr/bin/splinterm-mcp
+	python3 tools/package/generate-package-provenance.py \
+		--commit "$(SPLINTERM_BUILD_COMMIT)" \
+		--provenance "$(SPLINTERM_BUILD_PROVENANCE)" \
+		--version "$(SPLINTERM_UPSTREAM_VERSION)" \
+		--architecture "$(SPLINTERM_ARCH)" \
+		--daemon debian/tmp/usr/bin/splinterd \
+		--client debian/tmp/usr/bin/splinterm \
+		--output debian/tmp/usr/share/splinterm/package-provenance-v1.json
+	install -Dm0755 dist/bin/splinterm-xdg-terminal-exec \
+		debian/tmp/usr/bin/splinterm-xdg-terminal-exec
+	install -Dm0755 tools/automation/splinterm-dojo-picker.py \
+		debian/tmp/usr/bin/splinterm-dojo-picker
+	install -Dm0644 dist/applications/com.oldjobobo.splinterm.desktop \
+		debian/tmp/usr/share/applications/com.oldjobobo.splinterm.desktop
+	install -Dm0644 dist/applications/com.oldjobobo.splinterm.remotes.desktop \
+		debian/tmp/usr/share/applications/com.oldjobobo.splinterm.remotes.desktop
+	install -Dm0644 dist/metainfo/com.oldjobobo.splinterm.metainfo.xml \
+		debian/tmp/usr/share/metainfo/com.oldjobobo.splinterm.metainfo.xml
+	install -Dm0644 dist/icons/com.oldjobobo.splinterm.svg \
+		debian/tmp/usr/share/icons/hicolor/scalable/apps/com.oldjobobo.splinterm.svg
+	install -Dm0644 dist/systemd/user/splinterd.service \
+		debian/tmp/usr/lib/systemd/user/splinterd.service
+	install -Dm0644 dist/systemd/user/app-splinterm.slice \
+		debian/tmp/usr/lib/systemd/user/app-splinterm.slice
+	install -Dm0644 README.md debian/tmp/usr/share/doc/splinterm/README.md
+	install -Dm0644 config/splinterm/config.ini debian/tmp/usr/share/doc/splinterm/config.ini
+	install -Dm0644 config/splinterm/presets.toml \
+		debian/tmp/usr/share/doc/splinterm/presets.example.toml
+	install -Dm0644 config/splinterm/theme.json debian/tmp/usr/share/doc/splinterm/theme.json
+	install -Dm0644 dist/xdg-terminals.list debian/tmp/usr/share/doc/splinterm/xdg-terminals.list
+	install -Dm0644 THIRD_PARTY.md debian/tmp/usr/share/doc/splinterm/THIRD_PARTY.md
+	install -Dm0644 THIRD_PARTY.md debian/tmp/usr/share/doc/splinterm-mcp/THIRD_PARTY.md
+	for doc in \
+		accessibility.md \
+		automation.md \
+		cli.md \
+		configuration.md \
+		headless.md \
+		images.md \
+		integrations.md \
+		mcp.md \
+		packaging.md \
+		presets.md \
+		remote.md \
+		usage.md; do \
+		install -Dm0644 "docs/$$doc" "debian/tmp/usr/share/doc/splinterm/$$doc"; \
+	done
+	desktop-file-validate debian/tmp/usr/share/applications/com.oldjobobo.splinterm.desktop
+	desktop-file-validate debian/tmp/usr/share/applications/com.oldjobobo.splinterm.remotes.desktop
+	appstreamcli validate --no-net debian/tmp/usr/share/metainfo/com.oldjobobo.splinterm.metainfo.xml
+
+# Cargo's release profile already strips symbols; post-install ELF mutation
+# would invalidate package-provenance-v1.json digests.
+override_dh_strip:
+	@:
+
+override_dh_dwz:
+	@:
+
+# Never enable, start, stop, or restart user systemd services on install/upgrade.
+override_dh_installsystemduser:
+	dh_installsystemduser --no-enable --no-start --no-restart-after-upgrade --no-stop-on-upgrade
+
+override_dh_auto_test:
+	@:

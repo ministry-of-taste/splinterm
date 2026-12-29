@@ -140,6 +140,51 @@ class ReleaseManifestTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "package set"):
                 MODULE.inspect_manifest(REPOSITORY, "v1.2.3-alpha4", manifest)
 
+    def test_inspects_aarch64_manifest_and_provenance(self) -> None:
+        main_arm = f"splinterm-{COMMIT}-aarch64.pkg.tar.zst"
+        mcp_arm = f"splinterm-mcp-{COMMIT}-aarch64.pkg.tar.zst"
+        contents = self.manifest()
+        contents["architecture"] = "aarch64"
+        contents["assets"] = [
+            {"kind": "arch-package", "path": main_arm, "sha256": "b" * 64},
+            {"kind": "arch-package", "path": mcp_arm, "sha256": "c" * 64},
+            {"kind": "source-archive", "path": "source.tar.gz", "sha256": "d" * 64},
+        ]
+        provenance = {
+            "schema": 1,
+            "package": "splinterm",
+            "architecture": "aarch64",
+            "provenance": "release-candidate",
+            "source_commit": COMMIT,
+            "build_version": "1.2.3-alpha4",
+            "pair_build_identity": "a" * 64,
+            "daemon_sha256": "b" * 64,
+            "client_sha256": "c" * 64,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            manifest = self.write_json(directory, "manifest-arm.json", contents)
+            self.assertEqual(
+                MODULE.inspect_manifest(
+                    REPOSITORY, "v1.2.3-alpha4", manifest, architecture="aarch64"
+                ),
+                [COMMIT, "v1.2.3-alpha4", "1.2.3-alpha4", main_arm, "b" * 64, mcp_arm, "c" * 64],
+            )
+            record = self.write_json(directory, "provenance-arm.json", provenance)
+            self.assertEqual(
+                MODULE.inspect_package_provenance(
+                    COMMIT, "1.2.3-alpha4", record, architecture="aarch64"
+                ),
+                [COMMIT, "1.2.3-alpha4", "a" * 64],
+            )
+            with self.assertRaisesRegex(ValueError, "architecture is unsupported"):
+                MODULE.inspect_manifest(
+                    REPOSITORY, "v1.2.3-alpha4", manifest, architecture="riscv64"
+                )
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                MODULE.inspect_package_provenance(
+                    COMMIT, "1.2.3-alpha4", record, architecture="x86_64"
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
