@@ -1,5 +1,5 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ffi::OsString,
     io::{self, Read, Write},
     mem::size_of,
@@ -16,17 +16,22 @@ use std::{
 use std::os::fd::AsRawFd;
 
 use splinterm_core::SplintId;
-use splinterm_protocol::perf_trace::{PerfTraceEvent, emit_perf_trace, perf_trace_enabled};
+use splinterm_protocol::{
+    MAX_HYPERLINKS_PER_SNAPSHOT, TerminalHyperlink, TerminalHyperlinkRun,
+    perf_trace::{PerfTraceEvent, emit_perf_trace, perf_trace_enabled},
+};
 use splinterm_pty::{
     AdoptableLinuxPtySession, LinuxPtyBackend, LinuxPtyIdentity, LinuxPtySession, PtyCommand,
     PtyError, PtySession, PtySignal, PtySize,
 };
 use splinterm_terminal::{
-    ActiveScreen, CellAttributesSnapshot, CellSnapshotContent, ClipboardSelection, CursorSnapshot,
-    Dimensions, ImageContent, ImageContentId, ImageContentMetadata, ImagePlacement,
-    OSC52_MAX_BYTES, ReplyTerminator, ScrollDirection, ScrollRegion, ScrollbackSnapshot,
-    SearchFrom, SearchPage, SnapshotRequest, Terminal, TerminalConfig, TerminalDamage,
-    TerminalEvent, TerminalModes, TerminalRevision, TerminalUpdate, osc52_reply,
+    ActiveScreen, CHECKPOINT_SCHEMA_MAX, CellAttributesSnapshot, CellSnapshotContent,
+    ClipboardSelection, CommandOutputSpan, CursorSnapshot, Dimensions, ImageContent,
+    ImageContentId, ImageContentMetadata, ImagePlacement, OSC52_MAX_BYTES, ProgressReport,
+    ReplyTerminator, ScrollDirection, ScrollRegion, ScrollbackSnapshot, SearchError, SearchFrom,
+    SearchMode, SearchPage, SemanticPromptMark, SemanticPromptState, SnapshotRequest, Terminal,
+    TerminalConfig, TerminalDamage, TerminalEvent, TerminalModes, TerminalRevision, TerminalUpdate,
+    WorkingDirectory, osc52_reply,
 };
 use thiserror::Error;
 use tokio::{
@@ -241,6 +246,8 @@ pub struct LiveRow {
     pub row_id: Option<u64>,
     pub linebreak: bool,
     pub cells: Vec<LiveCell>,
+    pub prompt_mark: Option<SemanticPromptMark>,
+    pub hyperlinks: Vec<TerminalHyperlinkRun>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -263,6 +270,10 @@ pub struct LiveSnapshot {
     pub scrollback_rows: Vec<LiveRow>,
     pub scrollback: ScrollbackSnapshot,
     pub exited: Option<ProcessExit>,
+    pub prompt_state: SemanticPromptState,
+    pub cwd: Option<WorkingDirectory>,
+    pub progress: ProgressReport,
+    pub hyperlinks: Vec<TerminalHyperlink>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -274,6 +285,7 @@ pub struct LiveScrollbackPage {
     pub newest_available_row_id: Option<u64>,
     pub rows: Vec<LiveRow>,
     pub has_older: bool,
+    pub hyperlinks: Vec<TerminalHyperlink>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -282,6 +294,22 @@ pub struct LiveSearchPage {
     pub history_generation: u64,
     pub title: String,
     pub page: SearchPage,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LivePromptJump {
+    pub terminal_revision: TerminalRevision,
+    pub history_generation: u64,
+    pub title: String,
+    pub row_id: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LiveCommandOutput {
+    pub terminal_revision: TerminalRevision,
+    pub history_generation: u64,
+    pub title: String,
+    pub span: Option<CommandOutputSpan>,
 }
 
 /// Plan 0074 M2: what a Splint's program asked of the clipboard through
@@ -429,6 +457,8 @@ struct CompactLiveRow {
     row_id: Option<u64>,
     linebreak: bool,
     cells: Vec<CompactLiveCell>,
+    prompt_mark: Option<SemanticPromptMark>,
+    hyperlinks: Vec<TerminalHyperlinkRun>,
 }
 
 impl Clone for CompactLiveRow {
@@ -437,6 +467,8 @@ impl Clone for CompactLiveRow {
             row_id: self.row_id,
             linebreak: self.linebreak,
             cells: self.cells.clone(),
+            prompt_mark: self.prompt_mark,
+            hyperlinks: self.hyperlinks.clone(),
         }
     }
 
@@ -449,6 +481,14 @@ impl Clone for CompactLiveRow {
             let mut cells = Vec::with_capacity(source.cells.len());
             cells.extend(source.cells.iter().cloned());
             self.cells = cells;
+        }
+        self.prompt_mark = source.prompt_mark;
+        if self.hyperlinks.capacity() >= source.hyperlinks.len() {
+            self.hyperlinks.clone_from(&source.hyperlinks);
+        } else {
+            let mut hyperlinks = Vec::with_capacity(source.hyperlinks.len());
+            hyperlinks.extend(source.hyperlinks.iter().copied());
+            self.hyperlinks = hyperlinks;
         }
     }
 }
@@ -463,6 +503,8 @@ impl CompactLiveRow {
                 .into_iter()
                 .map(CompactLiveCell::into_live)
                 .collect(),
+            prompt_mark: self.prompt_mark,
+            hyperlinks: self.hyperlinks,
         }
     }
 }
@@ -995,6 +1037,23 @@ fn sparse_capture_semantic_bytes(
         }
     }
     total = total.checked_add(metadata.title.capacity())?;
+    if let Some(cwd) = &metadata.cwd {
+        total = total.checked_add(cwd.path.capacity())?;
+        if let Some(host) = &cwd.host {
+            total = total.checked_add(host.capacity())?;
+        }
+    }
+    checked_owned_bytes(
+        &mut total,
+        metadata.hyperlinks.capacity(),
+        size_of::<TerminalHyperlink>(),
+    )?;
+    for link in &metadata.hyperlinks {
+        total = total.checked_add(link.uri.capacity())?;
+        if let Some(id) = &link.id {
+            total = total.checked_add(id.capacity())?;
+        }
+    }
     checked_owned_bytes(
         &mut total,
         metadata.image_contents.capacity(),
@@ -1023,6 +1082,11 @@ fn compact_row_nested_bytes(row: &CompactLiveRow) -> Option<usize> {
     for cell in &row.cells {
         total = total.checked_add(cell.content.owned_string_bytes())?;
     }
+    checked_owned_bytes(
+        &mut total,
+        row.hyperlinks.capacity(),
+        size_of::<TerminalHyperlinkRun>(),
+    )?;
     Some(total)
 }
 
@@ -1046,6 +1110,23 @@ fn compact_snapshot_semantic_bytes(snapshot: &CompactLiveSnapshot) -> Option<u64
         total = total.checked_add(compact_row_nested_bytes(row)?)?;
     }
     total = total.checked_add(snapshot.metadata.title.capacity())?;
+    if let Some(cwd) = &snapshot.metadata.cwd {
+        total = total.checked_add(cwd.path.capacity())?;
+        if let Some(host) = &cwd.host {
+            total = total.checked_add(host.capacity())?;
+        }
+    }
+    checked_owned_bytes(
+        &mut total,
+        snapshot.metadata.hyperlinks.capacity(),
+        size_of::<TerminalHyperlink>(),
+    )?;
+    for link in &snapshot.metadata.hyperlinks {
+        total = total.checked_add(link.uri.capacity())?;
+        if let Some(id) = &link.id {
+            total = total.checked_add(id.capacity())?;
+        }
+    }
     checked_owned_bytes(
         &mut total,
         snapshot.metadata.image_contents.capacity(),
@@ -1102,6 +1183,14 @@ fn compact_materialization_clone_bound(
                 });
             total = total.checked_add(retained_bytes.max(source_bytes))?;
         }
+        let hyperlinks_capacity = current_row.map_or(source_row.hyperlinks.len(), |row| {
+            row.hyperlinks.capacity().max(source_row.hyperlinks.len())
+        });
+        checked_owned_bytes(
+            &mut total,
+            hyperlinks_capacity,
+            size_of::<TerminalHyperlinkRun>(),
+        )?;
     }
     u64::try_from(total).ok()
 }
@@ -1142,6 +1231,23 @@ fn sparse_frame_semantic_bytes(
         }
     }
     total = total.checked_add(metadata.title.capacity())?;
+    if let Some(cwd) = &metadata.cwd {
+        total = total.checked_add(cwd.path.capacity())?;
+        if let Some(host) = &cwd.host {
+            total = total.checked_add(host.capacity())?;
+        }
+    }
+    checked_owned_bytes(
+        &mut total,
+        metadata.hyperlinks.capacity(),
+        size_of::<TerminalHyperlink>(),
+    )?;
+    for link in &metadata.hyperlinks {
+        total = total.checked_add(link.uri.capacity())?;
+        if let Some(id) = &link.id {
+            total = total.checked_add(id.capacity())?;
+        }
+    }
     checked_owned_bytes(
         &mut total,
         metadata.image_contents.capacity(),
@@ -2617,6 +2723,8 @@ pub enum LiveError {
     Io(#[from] io::Error),
     #[error("live Splint checkpoint capture failed: {0}")]
     Checkpoint(#[from] CheckpointStorageError),
+    #[error("scrollback search failed: {0}")]
+    Search(#[from] SearchError),
     #[error("live Splint state is not representable at the handoff boundary")]
     HandoffStateUnsupported,
     #[error("live Splint checkpoint would pass the handoff checkpoint budget")]
@@ -2966,16 +3074,23 @@ enum Command {
     Search(
         String,
         bool,
+        SearchMode,
         SearchFrom,
         usize,
         Duration,
         Reply<LiveSearchPage>,
     ),
+    JumpPrompt(Option<u64>, bool, Reply<LivePromptJump>),
+    LastCommandOutput(Option<u64>, Reply<LiveCommandOutput>),
     Subscribe(usize, usize, Reply<Subscription>),
     Attach(usize, usize, Reply<(LiveSnapshot, Subscription)>),
     SubscribeCompact(usize, usize, Reply<CompactSubscription>),
     AttachCompact(usize, usize, Reply<(LiveSnapshot, CompactSubscription)>),
-    PreparePtyHandoff(Option<HandoffCheckpointBudget>, Reply<PreparedPtyHandoff>),
+    PreparePtyHandoff(
+        Option<HandoffCheckpointBudget>,
+        u16,
+        Reply<PreparedPtyHandoff>,
+    ),
     Shutdown(oneshot::Sender<()>),
 }
 
@@ -3786,10 +3901,55 @@ impl LiveSplintHandle {
         max_results: usize,
         deadline: Duration,
     ) -> Result<LiveSearchPage, LiveError> {
+        self.search_with_mode(
+            query,
+            case_sensitive,
+            SearchMode::Literal,
+            from,
+            max_results,
+            deadline,
+        )
+        .await
+    }
+
+    pub async fn search_with_mode(
+        &self,
+        query: String,
+        case_sensitive: bool,
+        mode: SearchMode,
+        from: SearchFrom,
+        max_results: usize,
+        deadline: Duration,
+    ) -> Result<LiveSearchPage, LiveError> {
         self.request(|reply| {
-            Command::Search(query, case_sensitive, from, max_results, deadline, reply)
+            Command::Search(
+                query,
+                case_sensitive,
+                mode,
+                from,
+                max_results,
+                deadline,
+                reply,
+            )
         })
         .await
+    }
+
+    pub async fn jump_prompt(
+        &self,
+        from_row_id: Option<u64>,
+        next: bool,
+    ) -> Result<LivePromptJump, LiveError> {
+        self.request(|reply| Command::JumpPrompt(from_row_id, next, reply))
+            .await
+    }
+
+    pub async fn last_command_output(
+        &self,
+        prompt_row_id: Option<u64>,
+    ) -> Result<LiveCommandOutput, LiveError> {
+        self.request(|reply| Command::LastCommandOutput(prompt_row_id, reply))
+            .await
     }
 
     pub async fn attach(&self) -> Result<(LiveSnapshot, Subscription), LiveError> {
@@ -3889,7 +4049,7 @@ impl LiveSplintHandle {
     /// Returns a PTY identity/exit error when the live session cannot be safely
     /// converted, or [`LiveError::Closed`] when the actor has ended.
     pub async fn prepare_pty_handoff(&self) -> Result<PreparedPtyHandoff, LiveError> {
-        self.request(|reply| Command::PreparePtyHandoff(None, reply))
+        self.request(|reply| Command::PreparePtyHandoff(None, CHECKPOINT_SCHEMA_MAX, reply))
             .await
     }
 
@@ -3906,8 +4066,23 @@ impl LiveSplintHandle {
         &self,
         budget: &HandoffCheckpointBudget,
     ) -> Result<PreparedPtyHandoff, LiveError> {
+        self.prepare_pty_handoff_within_schema(budget, CHECKPOINT_SCHEMA_MAX)
+            .await
+    }
+
+    /// [`Self::prepare_pty_handoff_within`] encoding the terminal checkpoint
+    /// using the negotiated `schema` (`2` or `3`).
+    ///
+    /// # Errors
+    /// As [`Self::prepare_pty_handoff_within`], plus checkpoint encoding
+    /// errors when `schema` is unsupported.
+    pub async fn prepare_pty_handoff_within_schema(
+        &self,
+        budget: &HandoffCheckpointBudget,
+        schema: u16,
+    ) -> Result<PreparedPtyHandoff, LiveError> {
         let budget = budget.clone();
-        self.request(|reply| Command::PreparePtyHandoff(Some(budget), reply))
+        self.request(|reply| Command::PreparePtyHandoff(Some(budget), schema, reply))
             .await
     }
 
@@ -4948,6 +5123,7 @@ async fn run_actor_body(
     let mut io = Some(io);
     let mut pending_handoff = None::<Reply<PreparedPtyHandoff>>;
     let mut pending_budget = None::<HandoffCheckpointBudget>;
+    let mut pending_checkpoint_schema = CHECKPOINT_SCHEMA_MAX;
 
     loop {
         if pending_handoff
@@ -4962,6 +5138,7 @@ async fn run_actor_body(
                 .take()
                 .expect("pending PTY handoff checked as present");
             let budget = pending_budget.take();
+            let checkpoint_schema = pending_checkpoint_schema;
             // A shutdown in progress owns escalation and waiting replies that a
             // checkpoint cannot carry. A Splint claimed by an unused close is
             // already retiring and is never captured as live.
@@ -5001,7 +5178,7 @@ async fn run_actor_body(
                     continue;
                 }
             };
-            let bytes = match terminal.encode_checkpoint() {
+            let bytes = match terminal.encode_checkpoint_for_schema(checkpoint_schema) {
                 Ok(bytes) => bytes,
                 Err(error) => {
                     let _ = reply.send(Err(CheckpointStorageError::from(error).into()));
@@ -5202,13 +5379,14 @@ async fn run_actor_body(
                 pending_budget = None;
             }
             command = commands.recv(), if commands_open && pending_handoff.is_none() => {
-                if let Some(Command::PreparePtyHandoff(budget, reply)) = command {
+                if let Some(Command::PreparePtyHandoff(budget, schema, reply)) = command {
                     // The adopted runtime owes the program nothing: every
                     // query still waiting is answered empty first.
                     clipboard.answer_all_empty();
                     clipboard.flush(&mut user_writes, config.input_byte_limit, metrics);
                     pending_handoff = Some(reply);
                     pending_budget = budget;
+                    pending_checkpoint_schema = schema;
                 } else if let Some(command) = command {
                     handle_command(
                         command,
@@ -5514,28 +5692,81 @@ fn handle_command(
                 before_row_id,
                 max_rows.min(config.max_scrollback_snapshot_rows),
             );
+            let mut hyperlinks = HyperlinkCollector::default();
+            let rows = page
+                .rows
+                .into_iter()
+                .map(|row| owned_row(row, &mut hyperlinks))
+                .collect();
             let _ = reply.send(Ok(LiveScrollbackPage {
                 terminal_revision: page.terminal_revision,
                 history_generation: page.history_generation,
                 title: snapshot.title().to_owned(),
                 oldest_available_row_id: scrollback.oldest_available_row_id,
                 newest_available_row_id: scrollback.newest_available_row_id,
-                rows: page.rows.into_iter().map(owned_row).collect(),
+                rows,
                 has_older: page.has_older,
+                hyperlinks: hyperlinks.into_vec(),
             }));
         }
-        Command::Search(query, case_sensitive, from, maximum_results, deadline, reply) => {
+        Command::Search(query, case_sensitive, mode, from, maximum_results, deadline, reply) => {
             let snapshot = terminal.snapshot(SnapshotRequest {
                 max_scrollback_rows: 0,
             });
             let title = snapshot.title().to_owned();
-            let page =
-                terminal.search_normal(&query, case_sensitive, from, maximum_results, deadline);
-            let _ = reply.send(Ok(LiveSearchPage {
-                terminal_revision: page.terminal_revision,
-                history_generation: page.history_generation,
+            let result = terminal
+                .search_normal_with_mode(
+                    &query,
+                    mode,
+                    case_sensitive,
+                    from,
+                    maximum_results,
+                    deadline,
+                )
+                .map(|page| LiveSearchPage {
+                    terminal_revision: page.terminal_revision,
+                    history_generation: page.history_generation,
+                    title,
+                    page,
+                })
+                .map_err(LiveError::Search);
+            let _ = reply.send(result);
+        }
+        Command::JumpPrompt(from_row_id, next, reply) => {
+            let snapshot = terminal.snapshot(SnapshotRequest {
+                max_scrollback_rows: 0,
+            });
+            let terminal_revision = snapshot.revision();
+            let history_generation = snapshot.scrollback().history_generation;
+            let title = snapshot.title().to_owned();
+            let row_id = if next {
+                terminal.next_prompt_row(from_row_id)
+            } else {
+                terminal.previous_prompt_row(from_row_id)
+            };
+            let _ = reply.send(Ok(LivePromptJump {
+                terminal_revision,
+                history_generation,
                 title,
-                page,
+                row_id,
+            }));
+        }
+        Command::LastCommandOutput(prompt_row_id, reply) => {
+            let snapshot = terminal.snapshot(SnapshotRequest {
+                max_scrollback_rows: 0,
+            });
+            let terminal_revision = snapshot.revision();
+            let history_generation = snapshot.scrollback().history_generation;
+            let title = snapshot.title().to_owned();
+            let span = match prompt_row_id {
+                Some(row_id) => terminal.command_output_span_for_prompt(row_id),
+                None => terminal.last_command_output_span(),
+            };
+            let _ = reply.send(Ok(LiveCommandOutput {
+                terminal_revision,
+                history_generation,
+                title,
+                span,
             }));
         }
         Command::Subscribe(capacity, max_rows, reply) => {
@@ -6390,6 +6621,15 @@ fn owned_snapshot(
     let snapshot = terminal.snapshot(SnapshotRequest {
         max_scrollback_rows: max_rows,
     });
+    let mut hyperlinks = HyperlinkCollector::default();
+    let visible_rows: Vec<LiveRow> = snapshot
+        .visible_rows()
+        .map(|row| owned_row(row, &mut hyperlinks))
+        .collect();
+    let scrollback_rows: Vec<LiveRow> = snapshot
+        .scrollback_rows()
+        .map(|row| owned_row(row, &mut hyperlinks))
+        .collect();
     let owned = LiveSnapshot {
         splint_id,
         incarnation,
@@ -6405,10 +6645,14 @@ fn owned_snapshot(
         default_colors: *snapshot.default_colors(),
         image_contents: snapshot.image_contents().collect(),
         image_placements: snapshot.image_placements().collect(),
-        visible_rows: snapshot.visible_rows().map(owned_row).collect(),
-        scrollback_rows: snapshot.scrollback_rows().map(owned_row).collect(),
+        visible_rows,
+        scrollback_rows,
         scrollback: snapshot.scrollback(),
         exited,
+        prompt_state: snapshot.semantic_prompt(),
+        cwd: snapshot.cwd().cloned(),
+        progress: snapshot.progress(),
+        hyperlinks: hyperlinks.into_vec(),
     };
     emit_owned_snapshot_trace(
         trace_started,
@@ -6555,15 +6799,24 @@ fn compact_snapshot_with_history(
     let snapshot = terminal.snapshot(SnapshotRequest {
         max_scrollback_rows: requested_rows,
     });
+    let mut hyperlinks = HyperlinkCollector::default();
     let mut visible_rows = Vec::with_capacity(snapshot.dimensions().rows);
-    visible_rows.extend(snapshot.visible_rows().map(compact_row));
+    visible_rows.extend(
+        snapshot
+            .visible_rows()
+            .map(|row| compact_row(row, &mut hyperlinks)),
+    );
     let mut scrollback_rows = if history_policy == CompactHistoryPolicy::NoHistory {
         Vec::new()
     } else {
         Vec::with_capacity(snapshot.scrollback().returned_rows)
     };
     if history_policy != CompactHistoryPolicy::NoHistory {
-        scrollback_rows.extend(snapshot.scrollback_rows().map(compact_row));
+        scrollback_rows.extend(
+            snapshot
+                .scrollback_rows()
+                .map(|row| compact_row(row, &mut hyperlinks)),
+        );
     }
     let rows = visible_rows.len() + scrollback_rows.len();
     let cells = visible_rows
@@ -6603,6 +6856,10 @@ fn compact_snapshot_with_history(
         scrollback_rows: Vec::new(),
         scrollback,
         exited,
+        prompt_state: snapshot.semantic_prompt(),
+        cwd: snapshot.cwd().cloned(),
+        progress: snapshot.progress(),
+        hyperlinks: hyperlinks.into_vec(),
     };
     emit_owned_snapshot_trace(
         trace_started,
@@ -6705,55 +6962,130 @@ fn record_publication_snapshot(metrics: &RuntimeMetrics, attribution: SnapshotAt
     );
 }
 
-fn owned_row(row: splinterm_terminal::RowSnapshot<'_>) -> LiveRow {
-    LiveRow {
-        row_id: row.id(),
-        linebreak: row.linebreak(),
-        cells: row
-            .cells()
-            .map(|cell| {
-                let (content, spacer_remaining) = match cell.content() {
-                    CellSnapshotContent::Empty => (String::new(), None),
-                    CellSnapshotContent::Scalar(character) => (character.to_string(), None),
-                    CellSnapshotContent::Composed(characters) => {
-                        (characters.iter().collect(), None)
-                    }
-                    CellSnapshotContent::Spacer { remaining } => (String::new(), Some(remaining)),
-                };
-                LiveCell {
-                    content,
-                    spacer_remaining,
-                    attributes: cell.attributes(),
-                }
-            })
-            .collect(),
+#[derive(Default)]
+struct HyperlinkCollector {
+    entries: BTreeMap<u32, TerminalHyperlink>,
+}
+
+impl HyperlinkCollector {
+    fn intern(&mut self, cell: splinterm_terminal::CellSnapshot<'_>) -> Option<u32> {
+        let link_id = cell.hyperlink_id()?;
+        let wire_id = link_id.value();
+        if self.entries.contains_key(&wire_id) {
+            return Some(wire_id);
+        }
+        if self.entries.len() >= MAX_HYPERLINKS_PER_SNAPSHOT {
+            return None;
+        }
+        let link = cell.hyperlink()?;
+        let entry = TerminalHyperlink {
+            hyperlink_id: wire_id,
+            id: link.id.clone(),
+            uri: link.uri.clone(),
+        };
+        if entry.validate().is_err() {
+            return None;
+        }
+        self.entries.insert(wire_id, entry);
+        Some(wire_id)
+    }
+
+    fn into_vec(self) -> Vec<TerminalHyperlink> {
+        self.entries.into_values().collect()
     }
 }
 
-fn compact_row(row: splinterm_terminal::RowSnapshot<'_>) -> CompactLiveRow {
-    let mut source_cells = row.cells();
-    let mut cells = Vec::with_capacity(source_cells.len());
-    cells.extend(source_cells.by_ref().map(|cell| CompactLiveCell {
-        content: match cell.content() {
-            CellSnapshotContent::Empty => CompactCellContent::Empty,
-            CellSnapshotContent::Scalar(character) => CompactCellContent::Scalar(character),
-            CellSnapshotContent::Composed(characters) => {
-                let required = characters
-                    .iter()
-                    .map(|character| character.len_utf8())
-                    .sum();
-                let mut content = String::with_capacity(required);
-                content.extend(characters.iter());
-                CompactCellContent::Composed(content)
+fn push_hyperlink_column(
+    runs: &mut Vec<TerminalHyperlinkRun>,
+    column: usize,
+    hyperlink_id: Option<u32>,
+) {
+    let Some(hyperlink_id) = hyperlink_id else {
+        return;
+    };
+    if let Some(last) = runs.last_mut()
+        && last.hyperlink_id == hyperlink_id
+        && last.start_column + last.length == column
+    {
+        last.length += 1;
+        return;
+    }
+    runs.push(TerminalHyperlinkRun {
+        start_column: column,
+        length: 1,
+        hyperlink_id,
+    });
+}
+
+fn owned_row(
+    row: splinterm_terminal::RowSnapshot<'_>,
+    hyperlinks: &mut HyperlinkCollector,
+) -> LiveRow {
+    let mut link_runs = Vec::new();
+    let cells = row
+        .cells()
+        .enumerate()
+        .map(|(column, cell)| {
+            let link_id = hyperlinks.intern(cell);
+            push_hyperlink_column(&mut link_runs, column, link_id);
+            let (content, spacer_remaining) = match cell.content() {
+                CellSnapshotContent::Empty => (String::new(), None),
+                CellSnapshotContent::Scalar(character) => (character.to_string(), None),
+                CellSnapshotContent::Composed(characters) => (characters.iter().collect(), None),
+                CellSnapshotContent::Spacer { remaining } => (String::new(), Some(remaining)),
+            };
+            LiveCell {
+                content,
+                spacer_remaining,
+                attributes: cell.attributes(),
             }
-            CellSnapshotContent::Spacer { remaining } => CompactCellContent::Spacer { remaining },
-        },
-        attributes: cell.attributes(),
-    }));
+        })
+        .collect();
+    LiveRow {
+        row_id: row.id(),
+        linebreak: row.linebreak(),
+        cells,
+        prompt_mark: row.semantic_prompt(),
+        hyperlinks: link_runs,
+    }
+}
+
+fn compact_row(
+    row: splinterm_terminal::RowSnapshot<'_>,
+    hyperlinks: &mut HyperlinkCollector,
+) -> CompactLiveRow {
+    let source_cells = row.cells();
+    let mut cells = Vec::with_capacity(source_cells.len());
+    let mut link_runs = Vec::new();
+    for (column, cell) in source_cells.enumerate() {
+        let link_id = hyperlinks.intern(cell);
+        push_hyperlink_column(&mut link_runs, column, link_id);
+        cells.push(CompactLiveCell {
+            content: match cell.content() {
+                CellSnapshotContent::Empty => CompactCellContent::Empty,
+                CellSnapshotContent::Scalar(character) => CompactCellContent::Scalar(character),
+                CellSnapshotContent::Composed(characters) => {
+                    let required = characters
+                        .iter()
+                        .map(|character| character.len_utf8())
+                        .sum();
+                    let mut content = String::with_capacity(required);
+                    content.extend(characters.iter());
+                    CompactCellContent::Composed(content)
+                }
+                CellSnapshotContent::Spacer { remaining } => {
+                    CompactCellContent::Spacer { remaining }
+                }
+            },
+            attributes: cell.attributes(),
+        });
+    }
     CompactLiveRow {
         row_id: row.id(),
         linebreak: row.linebreak(),
         cells,
+        prompt_mark: row.semantic_prompt(),
+        hyperlinks: link_runs,
     }
 }
 
@@ -8624,6 +8956,8 @@ mod tests {
                         row_id: Some(id),
                         linebreak: false,
                         cells: Vec::new(),
+                        prompt_mark: None,
+                        hyperlinks: Vec::new(),
                     };
                     let mut rows = (0..retained).map(make_row).collect::<Vec<_>>();
                     let source = (retained..retained + appended)
@@ -8653,6 +8987,8 @@ mod tests {
                 row_id: Some(id),
                 linebreak: false,
                 cells: Vec::new(),
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             })
             .collect::<Vec<_>>();
         let source = (retained..retained + appended)
@@ -8660,6 +8996,8 @@ mod tests {
                 row_id: Some(id),
                 linebreak: false,
                 cells: Vec::new(),
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             })
             .collect::<Vec<_>>();
         let start = std::time::Instant::now();

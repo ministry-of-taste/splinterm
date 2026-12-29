@@ -207,6 +207,40 @@ impl RetainedRollbackExecutables {
         capture_rollback_executables(source, &daemon, policy)
     }
 
+    /// Retains an already-sealed executable pair across a live handoff commit
+    /// so the adopted generation can perform subsequent chained live upgrades.
+    ///
+    /// Both descriptors must be immutable sealed executable memfds whose
+    /// kernel stat, seal set, and SHA-256 digest match the authenticated
+    /// manifest's recorded snapshot identities and whose source paths live in
+    /// `install_prefix`.
+    ///
+    /// # Errors
+    /// Rejects invalid paths, missing seals, writable mappings, or any size,
+    /// device, inode, or digest mismatch.
+    pub fn from_adopted_pair(
+        install_prefix: &Path,
+        daemon_descriptor: OwnedFd,
+        daemon_source: ExecutableSourceIdentity,
+        daemon_expected: ExecutableSnapshotIdentity,
+        client_descriptor: OwnedFd,
+        client_source: ExecutableSourceIdentity,
+        client_expected: ExecutableSnapshotIdentity,
+    ) -> Result<Self, ExecutableSnapshotError> {
+        let pair_paths =
+            ExecutableSourcePair::new(daemon_source.path.clone(), client_source.path.clone())?;
+        if pair_paths.daemon() != install_prefix.join("splinterd")
+            || pair_paths.client() != install_prefix.join("splinterm")
+        {
+            return Err(ExecutableSnapshotError::InvalidPair);
+        }
+        let daemon = verify_adopted_snapshot(daemon_descriptor, daemon_source, daemon_expected)?;
+        let client = verify_adopted_snapshot(client_descriptor, client_source, client_expected)?;
+        Ok(Self {
+            pair: SealedExecutablePair { daemon, client },
+        })
+    }
+
     /// Captures a declared executable pair for isolated test binaries.
     ///
     /// # Errors
@@ -507,6 +541,49 @@ fn validate_path(path: &Path) -> Result<(), ExecutableSnapshotError> {
         return Err(ExecutableSnapshotError::InvalidPath);
     }
     Ok(())
+}
+
+fn verify_adopted_snapshot(
+    descriptor: OwnedFd,
+    source: ExecutableSourceIdentity,
+    expected: ExecutableSnapshotIdentity,
+) -> Result<SealedExecutableSnapshot, ExecutableSnapshotError> {
+    let stat = fstat(&descriptor)
+        .map_err(errno_error)
+        .map_err(ExecutableSnapshotError::VerifySnapshot)?;
+    let size = u64::try_from(stat.st_size).map_err(|error| {
+        ExecutableSnapshotError::VerifySnapshot(io::Error::new(io::ErrorKind::InvalidData, error))
+    })?;
+    let seals = fcntl_get_seals(&descriptor)
+        .map_err(errno_error)
+        .map_err(ExecutableSnapshotError::VerifySnapshot)?;
+    if stat.st_dev != expected.device
+        || stat.st_ino != expected.inode
+        || size == 0
+        || size > MAX_EXECUTABLE_SNAPSHOT_BYTES
+        || size != expected.size
+        || size != source.size
+        || stat.st_mode & 0o111 == 0
+        || !seals.contains(REQUIRED_EXECUTABLE_SEALS)
+        || seals != expected.seals
+        || expected.sha256 != source.sha256
+    {
+        return Err(ExecutableSnapshotError::SnapshotMismatch);
+    }
+    let digest = hash_descriptor(&descriptor, size)?;
+    if digest != expected.sha256 {
+        return Err(ExecutableSnapshotError::SnapshotMismatch);
+    }
+    let len = usize::try_from(size).map_err(|error| {
+        ExecutableSnapshotError::VerifySnapshot(io::Error::new(io::ErrorKind::InvalidData, error))
+    })?;
+    splinterm_filemap::verify_writable_shared_mapping_rejected(descriptor.as_fd(), len)
+        .map_err(ExecutableSnapshotError::VerifySnapshot)?;
+    Ok(SealedExecutableSnapshot {
+        source,
+        snapshot: expected,
+        descriptor,
+    })
 }
 
 fn capture_rollback_executables(

@@ -115,6 +115,9 @@ pub(crate) struct CandidateStagedAuthorities {
     pub(crate) image_listener: OwnedFd,
     pub(crate) current_manifest_descriptor: OwnedFd,
     pub(crate) counterpart_manifest_descriptor: OwnedFd,
+    /// Verified `/proc/self/exe` sealed daemon memfd retained across commit for
+    /// chained live upgrades (`None` only in synthetic unit-test stages).
+    pub(crate) running_daemon: Option<OwnedFd>,
     pub(crate) forward_client: OwnedFd,
     pub(crate) rollback_daemon: OwnedFd,
     pub(crate) rollback_client: OwnedFd,
@@ -291,6 +294,9 @@ pub(crate) struct RuntimeStageForTest {
     pub(crate) image_listener: OwnedFd,
     pub(crate) current_manifest_descriptor: OwnedFd,
     pub(crate) counterpart_manifest_descriptor: OwnedFd,
+    /// Verified `/proc/self/exe` sealed daemon memfd retained across commit for
+    /// chained live upgrades (`None` only in synthetic unit-test stages).
+    pub(crate) running_daemon: Option<OwnedFd>,
     pub(crate) forward_client: OwnedFd,
     pub(crate) rollback_daemon: OwnedFd,
     pub(crate) rollback_client: OwnedFd,
@@ -371,6 +377,7 @@ impl CandidateRuntimeStage {
                 image_listener: parts.image_listener,
                 current_manifest_descriptor: parts.current_manifest_descriptor,
                 counterpart_manifest_descriptor: parts.counterpart_manifest_descriptor,
+                running_daemon: parts.running_daemon,
                 forward_client: parts.forward_client,
                 rollback_daemon: parts.rollback_daemon,
                 rollback_client: parts.rollback_client,
@@ -425,6 +432,7 @@ impl CandidateStageFailure {
 #[derive(Debug)]
 struct VerifiedCandidate {
     counterpart_manifest: HandoffManifestV1,
+    running_daemon: OwnedFd,
     terminals: Vec<(Terminal, LinuxPtyIdentity, HandoffDescriptorSlot)>,
     /// Whether each carried Window's process is live, by index.
     windows: BTreeMap<u8, bool>,
@@ -628,10 +636,11 @@ impl CandidateBootstrap {
             image_listener_path,
         )?;
         self.verify_compiled_generation()?;
-        self.verify_executables()?;
+        let running_daemon = self.verify_executables()?;
         let terminals = self.verify_splints(shared_image_budget, shared_kitty_upload_budget)?;
         Ok(VerifiedCandidate {
             counterpart_manifest,
+            running_daemon,
             terminals,
             windows,
         })
@@ -829,7 +838,7 @@ impl CandidateBootstrap {
     }
 
     /// Rebinds the executing image and every retained executable snapshot.
-    fn verify_executables(&self) -> Result<(), CandidateBootstrapError> {
+    fn verify_executables(&self) -> Result<OwnedFd, CandidateBootstrapError> {
         let pairs = &self.manifest.executable_pairs;
         let current_image = match self.manifest.kind {
             ManifestKind::Forward => &pairs.forward.daemon,
@@ -849,7 +858,8 @@ impl CandidateBootstrap {
         verify_executable(
             self.required(HandoffDescriptorSlot::RollbackClient)?,
             &pairs.rollback.client,
-        )
+        )?;
+        Ok(OwnedFd::from(current_executable))
     }
 
     /// Restores every checkpoint and checks it and its PTY against the
@@ -919,6 +929,7 @@ impl CandidateBootstrap {
             image_listener: self.take_verified(HandoffDescriptorSlot::ImageListener),
             current_manifest_descriptor: self.take_verified(current_manifest_slot),
             counterpart_manifest_descriptor: self.take_verified(counterpart_manifest_slot),
+            running_daemon: Some(verified.running_daemon),
             forward_client: self.take_verified(HandoffDescriptorSlot::ForwardClient),
             rollback_daemon: self.take_verified(HandoffDescriptorSlot::RollbackDaemon),
             rollback_client: self.take_verified(HandoffDescriptorSlot::RollbackClient),
@@ -971,11 +982,14 @@ fn stage_splint(
     if Terminal::validate_checkpoint_encoding(&checkpoint_bytes)? != checkpoint_schema {
         return Err(CandidateBootstrapError::TerminalMismatch);
     }
-    let terminal = Terminal::restore_handoff_checkpoint(
+    let (terminal, decoded_schema) = Terminal::restore_handoff_checkpoint_with_schema(
         &checkpoint_bytes,
         shared_image_budget.clone(),
         shared_kitty_upload_budget.clone(),
     )?;
+    if decoded_schema != checkpoint_schema {
+        return Err(CandidateBootstrapError::TerminalMismatch);
+    }
     if !terminal_matches_manifest_state(
         &terminal,
         splint.size,

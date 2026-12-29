@@ -1032,12 +1032,15 @@ fn restore_terminal(
         MAX_TERMINAL_CHECKPOINT_BYTES,
     )
     .ok()?;
-    let terminal = Terminal::restore_handoff_checkpoint(
+    let (terminal, decoded_schema) = Terminal::restore_handoff_checkpoint_with_schema(
         &bytes,
         budgets.image.clone(),
         budgets.kitty_upload.clone(),
     )
     .ok()?;
+    if decoded_schema != checkpoint.body().identity().schema {
+        return None;
+    }
     let dimensions = terminal
         .snapshot(splinterm_terminal::SnapshotRequest {
             max_scrollback_rows: 0,
