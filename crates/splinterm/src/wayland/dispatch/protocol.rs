@@ -1,8 +1,9 @@
 use super::super::{
     App, BackgroundCapability, BackgroundEffectCommitMode, BackgroundManagerEvent, Connection,
     Dispatch, ExtBackgroundEffectManagerV1, ExtBackgroundEffectSurfaceV1, Proxy, QueueHandle,
-    WaylandSurface, WindowCommand, WpFractionalScaleManagerV1, WpFractionalScaleV1, WpViewport,
-    WpViewporter, ZwpTextInputManagerV3, ZwpTextInputV3, background_effect_capability_bits,
+    WaylandSurface, WindowCommand, WpCursorShapeDeviceV1, WpCursorShapeManagerV1,
+    WpFractionalScaleManagerV1, WpFractionalScaleV1, WpViewport, WpViewporter,
+    ZwpTextInputManagerV3, ZwpTextInputV3, background_effect_capability_bits,
     ext_background_effect_surface_v1, wp_fractional_scale_v1, zwp_text_input_v3,
 };
 
@@ -96,6 +97,30 @@ impl Dispatch<ZwpTextInputManagerV3, ()> for App {
         _state: &mut Self,
         _proxy: &ZwpTextInputManagerV3,
         _event: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _data: &(),
+        _connection: &Connection,
+        _queue_handle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpCursorShapeManagerV1, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCursorShapeManagerV1,
+        _event: <WpCursorShapeManagerV1 as Proxy>::Event,
+        _data: &(),
+        _connection: &Connection,
+        _queue_handle: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<WpCursorShapeDeviceV1, ()> for App {
+    fn event(
+        _state: &mut Self,
+        _proxy: &WpCursorShapeDeviceV1,
+        _event: <WpCursorShapeDeviceV1 as Proxy>::Event,
         _data: &(),
         _connection: &Connection,
         _queue_handle: &QueueHandle<Self>,

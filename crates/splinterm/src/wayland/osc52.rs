@@ -1,4 +1,4 @@
-//! The Window side of OSC 52 (Plan 0074 M2).
+//! The Window side of OSC 52 (Plan 0074 M2, amended for mixed local+remote tabs).
 //!
 //! The panes this Window controls hand it their programs' clipboard sets
 //! and queries through its [`crate::osc52::Osc52Hub`]. Once per event-loop
@@ -6,7 +6,12 @@
 //! its newest input serial, and answers each query from its clipboard or
 //! primary selection: text only, read off the event loop within a bound.
 //! A selection this Window owns is answered from its own copy, with no
-//! read at all. What `clipboard.osc52` refuses is answered empty.
+//! read at all.
+//!
+//! In a mixed local+remote Window, OSC 52 is strictly gated per endpoint via
+//! [`crate::osc52::EndpointOsc52Policies`]: local tabs use `[clipboard] osc52`,
+//! while remote tabs use `[remote] osc52` (default `copy`, preventing remote
+//! programs from silently reading local clipboard secrets).
 
 use std::{os::fd::OwnedFd, sync::Arc};
 
@@ -14,7 +19,13 @@ use splinterm_protocol::ClipboardSelection;
 use tokio::sync::oneshot;
 use wayland_client::QueueHandle;
 
-use crate::osc52::{Osc52Hub, Osc52Policy, Osc52Request, QUERY_READ_TIMEOUT, query_answer};
+use crate::{
+    endpoint::EndpointId,
+    osc52::{
+        EndpointOsc52Policies, Osc52Hub, Osc52Policy, Osc52Request, QUERY_READ_TIMEOUT,
+        query_answer,
+    },
+};
 
 use super::{
     App,
@@ -24,13 +35,31 @@ use super::{
     },
 };
 
+/// Resolves the effective OSC 52 policy for `endpoint` under `policies`.
+#[must_use]
+pub(super) const fn effective_osc52_policy(
+    policies: EndpointOsc52Policies,
+    endpoint: &EndpointId,
+) -> Osc52Policy {
+    policies.policy_for(endpoint)
+}
+
 impl App {
-    /// Serves the OSC 52 requests that arrived since the last turn.
+    /// Returns the effective OSC 52 policy for the currently active tab's endpoint.
+    pub(super) fn active_osc52_policy(&self) -> Osc52Policy {
+        effective_osc52_policy(
+            self.clipboard.osc52_policies,
+            &self.tab_state.active_endpoint,
+        )
+    }
+
+    /// Serves the OSC 52 requests that arrived since the last turn, strictly
+    /// enforcing per-endpoint OSC 52 isolation (`EndpointOsc52Policies`).
     pub(super) fn apply_osc52_requests(&mut self, queue_handle: &QueueHandle<Self>) {
         let Some(requests) = self.clipboard.osc52.as_ref().map(Osc52Hub::drain) else {
             return;
         };
-        let policy = self.clipboard.osc52_policy;
+        let policy = self.active_osc52_policy();
         for request in requests {
             match request {
                 Osc52Request::Set { selection, text } => {
@@ -140,5 +169,30 @@ mod tests {
         assert_eq!(own_answer(Osc52Policy::CopyPaste, &large), Some(Vec::new()));
         // Owning nothing, the Window reads the compositor's selection.
         assert_eq!(own_answer::<()>(Osc52Policy::CopyPaste, &[]), None);
+    }
+
+    #[test]
+    fn mixed_tab_osc52_policy_isolates_remote_reads_from_local_clipboard() {
+        let policies = EndpointOsc52Policies::default();
+        let local = EndpointId::Local;
+        let remote = EndpointId::remote("wintermute").unwrap();
+        let own_secret = [((), Arc::<[u8]>::from(&b"local-secret"[..]))];
+
+        let local_policy = effective_osc52_policy(policies, &local);
+        let remote_policy = effective_osc52_policy(policies, &remote);
+        assert_eq!(local_policy, Osc52Policy::CopyPaste);
+        assert_eq!(remote_policy, Osc52Policy::Copy);
+
+        assert!(local_policy.allows_set() && local_policy.allows_read());
+        assert!(remote_policy.allows_set() && !remote_policy.allows_read());
+        assert_eq!(
+            own_answer(local_policy, &own_secret),
+            Some(b"local-secret".to_vec())
+        );
+        assert_eq!(
+            own_answer(remote_policy, &own_secret),
+            Some(Vec::new()),
+            "remote tab must never read local clipboard secrets by default"
+        );
     }
 }

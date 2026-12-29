@@ -103,6 +103,10 @@ use splinterm_protocol::{
 use splinterm_protocol::{HistoryTransition, TerminalUpdate};
 
 use smithay_client_toolkit::reexports::protocols::wp::{
+    cursor_shape::v1::client::{
+        wp_cursor_shape_device_v1::{Shape as CursorShape, WpCursorShapeDeviceV1},
+        wp_cursor_shape_manager_v1::WpCursorShapeManagerV1,
+    },
     fractional_scale::v1::client::{
         wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
         wp_fractional_scale_v1::{self, WpFractionalScaleV1},
@@ -187,14 +191,19 @@ mod agent_status;
 mod chrome;
 mod clipboard;
 mod clipboard_image;
+mod csd;
 mod damage;
 mod dispatch;
+mod features;
 mod file_drop;
+mod gpu;
 mod handoff;
 mod input;
 mod osc52;
+mod quick_select;
 mod selection;
 mod staged;
+mod sync_input;
 mod tabs;
 mod terminal_state;
 #[cfg(test)]
@@ -235,7 +244,7 @@ use input::{
 };
 use selection::{
     CellPosition, CopyModeState, CopyMotion, CopyMoveOutcome, Selection, SelectionEndpoint,
-    copy_mode_enter, copy_mode_is_valid, move_copy_cursor, selection_display_bounds,
+    SelectionKind, copy_mode_enter, copy_mode_is_valid, move_copy_cursor, selection_display_bounds,
     selection_endpoint, selection_is_retained, selection_text, transient_overlay_rows, url_at,
 };
 pub use staged::{CloseSignal, PhaseEnd, WindowSurface, run_window_on};
@@ -243,8 +252,8 @@ use staged::{key_repeat_reaches_phase, phase_end_parks};
 #[cfg(test)]
 use tabs::DEFAULT_TAB_STRIP_LOGICAL_HEIGHT;
 use tabs::{
-    DojoTabView, TabHitTarget, TabsState, tab_context_target, tab_strip_hit_test,
-    tab_strip_logical_height, tab_text_maximum_cell_height,
+    DojoTabView, TabKeyHitTarget, TabsState, tab_context_target, tab_strip_hit_test,
+    tab_strip_hit_test_key, tab_strip_logical_height, tab_text_maximum_cell_height,
 };
 #[cfg(test)]
 use terminal_state::snapshot_is_newer;
@@ -317,6 +326,7 @@ const fn final_tab_removal_action(
 /// `ready` holds for it, or else the first other tab for which it holds. When
 /// no other tab is ready the usual neighbour is returned, so activating it
 /// reports the problem.
+#[cfg(test)]
 fn tab_after_close<T>(
     tabs: &WindowTabSet<T>,
     closing: DojoId,
@@ -881,6 +891,9 @@ impl WaylandSession {
             .input_method
             .then(|| bind_text_input_manager(globals, queue_handle))
             .flatten();
+        let cursor_shape_manager = globals
+            .bind::<WpCursorShapeManagerV1, _, _>(queue_handle, 1..=2, ())
+            .ok();
         let surface = compositor.create_surface(queue_handle);
         let window = shell.create_window(surface, WindowDecorations::RequestServer, queue_handle);
         let fractional_scale = fractional_scale_manager
@@ -912,6 +925,18 @@ impl WaylandSession {
 
         let pool_size = bounded_window_backing_len(initial_width, initial_height)?;
         let pool = SlotPool::new(pool_size, &shm).context("create SHM pool")?;
+        let short_lived_dialog = options.trusted_consent.is_some()
+            || options.session_picker.is_some()
+            || options.connection_status_screen;
+        let backend = gpu::SurfaceBackend::initialize(
+            options.renderer_backend,
+            short_lived_dialog,
+            options.capture.is_some(),
+            &self.connection,
+            window.wl_surface(),
+            initial_width,
+            initial_height,
+        );
         let background_effect_manager = globals
             .bind::<ExtBackgroundEffectManagerV1, _, _>(queue_handle, 1..=1, ())
             .ok();
@@ -939,6 +964,7 @@ impl WaylandSession {
             data_device_manager,
             primary_selection_manager,
             text_input_manager,
+            cursor_shape_manager,
             shm,
             loop_handle: self.event_loop.handle(),
             update_waker: self.update_waker.clone(),
@@ -960,6 +986,9 @@ impl WaylandSession {
             pool,
             buffers: Vec::new(),
             backing: Vec::new(),
+            gpu_overlay: Vec::new(),
+            backend,
+            csd: csd::CsdState::default(),
             logical_width: initial_width,
             logical_height: initial_height,
             configured: false,
@@ -1148,8 +1177,18 @@ fn assemble_app(
             search_text_cache: SessionPickerTextCache::default(),
             history_text_cache: SessionPickerTextCache::default(),
             control_notice_text_cache: SessionPickerTextCache::default(),
+            floating_text_cache: SessionPickerTextCache::default(),
+            sync_banner_text_cache: SessionPickerTextCache::default(),
+            hint_text_cache: SessionPickerTextCache::default(),
+            bar: options.bar,
+            status_bar: options.status_bar,
+            hints_config: options.hints,
+            progress_started_at: Instant::now(),
             painted_search_panel: None,
             painted_control_notices: Vec::new(),
+            painted_floating_bounds: Vec::new(),
+            painted_sync_banner: None,
+            painted_remote_banner: None,
             explorer_visible_start: 0,
             explorer_agents_start: 0,
             explorer_pressed: None,
@@ -1179,10 +1218,14 @@ fn assemble_app(
             keyboard_seat: None,
             pointer: None,
             pointer_seat: None,
+            cursor_shape_device: None,
+            last_cursor_shape: None,
             last_pointer_serial: None,
             last_input_serial: None,
             pressed_buttons: HashMap::new(),
             divider_drag: None,
+            last_divider_click: None,
+            sync_input: sync_input::SyncInputState::default(),
             vertical_wheel: WheelAccumulator::default(),
             scrollback_wheel: WheelAccumulator::default(),
             cursor_blink_visible: true,
@@ -1202,6 +1245,7 @@ fn assemble_app(
             image_directory: options.clipboard_image_directory,
             middle_click_paste: options.middle_click_paste,
             osc52_policy: options.osc52_policy,
+            osc52_policies: options.osc52_policies,
             osc52: options.osc52.take(),
             local_endpoint: options.local_endpoint,
             image_request: None,
@@ -1256,6 +1300,8 @@ fn assemble_app(
                 hovered_url: None,
             },
             inactive_panes,
+            floating: options.floating_splints,
+            floating_panes: Vec::new(),
             layout: options.layout,
             restored_frontend_needs_resize: false,
             pending_exited_splints: HashSet::new(),
@@ -1268,7 +1314,13 @@ fn assemble_app(
         access: agent_access::WindowAccess::default(),
         handoff: HandoffFrontend::new(options.handoff_status.take(), update_waker),
         tab_state: TabsState {
-            tabs: WindowTabSet::new(DojoTab::new(initial_lair_id, initial_dojo_id, None)),
+            tabs: WindowTabSet::new(DojoTab::for_endpoint(
+                options.endpoint.clone(),
+                initial_lair_id,
+                initial_dojo_id,
+                None,
+            )),
+            active_endpoint: options.endpoint,
             active_identity: initial_identity,
             managed_tabs,
             tab_strip_visible: options.initial_tab_strip_visible,
@@ -1280,6 +1332,10 @@ fn assemble_app(
             tab_label_cache: HashMap::new(),
             tab_close_text: None,
             tab_new_text: None,
+            pill_text_cache: SessionPickerTextCache::default(),
+            remote_statuses: HashMap::new(),
+            pending_remote_tabs: HashMap::new(),
+            remote_reconnect_button: None,
             topology_updates: options.topology_updates,
             topology_commands: options.topology_commands,
             topology_settings: options.topology_settings,
@@ -1295,6 +1351,8 @@ fn assemble_app(
             trusted_consent,
             trusted_layout: chrome::TrustedDialogLayout::new(fixed_size),
             copy_mode: None,
+            copy_mode_search: None,
+            quick_select: None,
             binding_help: None,
             agent_access: None,
             command_palette: None,
@@ -1332,6 +1390,7 @@ fn assemble_app(
             session_picker_retry_command: None,
             deferred_picker_theme: None,
             remote_profiles: None,
+            remote_profile_open_in_tab: false,
         },
         scheduling: SchedulingState {
             signoff,
@@ -1450,6 +1509,8 @@ fn note_output_leave<T: Eq>(entered: &mut Vec<T>, output: &T) -> bool {
 struct SearchUiState {
     input: Option<BoundedTextEditor>,
     query: String,
+    case_sensitive: bool,
+    mode: splinterm_protocol::SearchMode,
     matches: Vec<SearchMatch>,
     selected: usize,
     next_cursor: Option<String>,
@@ -1466,6 +1527,16 @@ struct SearchUiState {
 }
 
 impl SearchUiState {
+    fn toggle_case_sensitive(&mut self) {
+        self.case_sensitive = !self.case_sensitive;
+    }
+
+    fn toggle_regex(&mut self) {
+        self.mode = match self.mode {
+            splinterm_protocol::SearchMode::Literal => splinterm_protocol::SearchMode::Regex,
+            splinterm_protocol::SearchMode::Regex => splinterm_protocol::SearchMode::Literal,
+        };
+    }
     /// Takes one search page. A page that ran out of time before finding
     /// anything returns the cursor to read the next one with, while the
     /// page answers the latest search and the query is unchanged. Daemon
@@ -2536,12 +2607,31 @@ impl PaneView {
             } else {
                 BackgroundUpdateImpact::NONE
             }),
+            WindowUpdate::SemanticPrompt { event } => {
+                if let Some(snapshot) = self.snapshot.as_mut() {
+                    let state = snapshot.prompt_state.get_or_insert_with(Default::default);
+                    match event {
+                        splinterm_protocol::SemanticPromptEvent::PromptStart => {
+                            state.zone = splinterm_protocol::SemanticPromptZone::Prompt;
+                        }
+                        splinterm_protocol::SemanticPromptEvent::CommandStart => {
+                            state.zone = splinterm_protocol::SemanticPromptZone::Input;
+                        }
+                        splinterm_protocol::SemanticPromptEvent::OutputStart => {
+                            state.zone = splinterm_protocol::SemanticPromptZone::Output;
+                        }
+                        splinterm_protocol::SemanticPromptEvent::CommandFinished { exit_code } => {
+                            state.zone = splinterm_protocol::SemanticPromptZone::None;
+                            state.last_exit_code = exit_code;
+                        }
+                    }
+                }
+                Ok(BackgroundUpdateImpact::NONE)
+            }
             WindowUpdate::Theme(_)
             | WindowUpdate::Font(_)
-            // Wave 4 wayland-ui will handle semantic prompts, command output, and notifications.
             | WindowUpdate::PromptJumped { .. }
             | WindowUpdate::LastCommandOutput { .. }
-            | WindowUpdate::SemanticPrompt { .. }
             | WindowUpdate::TerminalNotification(_) => Ok(BackgroundUpdateImpact::NONE),
             WindowUpdate::InputDropped => {
                 eprintln!("splinterm: {INPUT_DROPPED_NOTICE}");
@@ -2709,6 +2799,7 @@ struct PlatformState {
     data_device_manager: DataDeviceManagerState,
     primary_selection_manager: Option<PrimarySelectionManagerState>,
     text_input_manager: Option<ZwpTextInputManagerV3>,
+    cursor_shape_manager: Option<WpCursorShapeManagerV1>,
     shm: Shm,
     loop_handle: LoopHandle<'static, App>,
     update_waker: Waker,
@@ -2732,6 +2823,11 @@ struct SurfaceState {
     pool: SlotPool,
     buffers: Vec<ShmFrameBuffer>,
     backing: Vec<u8>,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    gpu_overlay: Vec<u8>,
+    #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
+    backend: gpu::SurfaceBackend,
+    csd: csd::CsdState,
     logical_width: u32,
     logical_height: u32,
     configured: bool,
@@ -2812,6 +2908,13 @@ struct PresentationState {
     search_text_cache: SessionPickerTextCache,
     history_text_cache: SessionPickerTextCache,
     control_notice_text_cache: SessionPickerTextCache,
+    floating_text_cache: SessionPickerTextCache,
+    sync_banner_text_cache: SessionPickerTextCache,
+    hint_text_cache: SessionPickerTextCache,
+    bar: crate::config::BarConfig,
+    status_bar: crate::config::StatusBarConfig,
+    hints_config: crate::hints::HintScannerConfig,
+    progress_started_at: Instant,
     /// Where the last committed frame drew the terminal search strip and its
     /// shadow, in buffer pixels; the next frame damages it if the strip
     /// closes or moves.
@@ -2820,6 +2923,9 @@ struct PresentationState {
     /// and their shadows, buffer px; the next frame damages any that clear
     /// or move (Plan 0067 M4).
     painted_control_notices: Vec<Rect>,
+    painted_floating_bounds: Vec<Rect>,
+    painted_sync_banner: Option<Rect>,
+    painted_remote_banner: Option<Rect>,
     explorer_visible_start: usize,
     /// The agents section's first row in view, kept as the tree's start is.
     explorer_agents_start: usize,
@@ -2879,12 +2985,16 @@ struct InputState {
     keyboard_seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_seat: Option<wl_seat::WlSeat>,
+    cursor_shape_device: Option<WpCursorShapeDeviceV1>,
+    last_cursor_shape: Option<CursorShape>,
     last_pointer_serial: Option<u32>,
     /// The newest key, keyboard focus, or button serial, which an OSC 52 set
     /// from a program publishes its selection with (Plan 0074 M2).
     last_input_serial: Option<u32>,
     pressed_buttons: HashMap<u32, PressOwner>,
     divider_drag: Option<DividerDrag>,
+    last_divider_click: Option<(Instant, PaneSplit)>,
+    sync_input: sync_input::SyncInputState,
     vertical_wheel: WheelAccumulator,
     scrollback_wheel: WheelAccumulator,
     cursor_blink_visible: bool,
@@ -2904,6 +3014,8 @@ struct ClipboardState {
     middle_click_paste: bool,
     /// `[clipboard] osc52`; configuration reload applies it (Plan 0074 M2).
     osc52_policy: Osc52Policy,
+    /// Per-endpoint OSC 52 policies (`local` + per-remote-profile overrides, defaulting remote to `copy`).
+    osc52_policies: crate::osc52::EndpointOsc52Policies,
     /// The OSC 52 requests of this Window's panes, when its client routes
     /// them here.
     osc52: Option<Osc52Hub>,
@@ -2924,6 +3036,8 @@ struct ClipboardState {
 struct PanesState {
     pane: PaneView,
     inactive_panes: Vec<PaneView>,
+    floating: Vec<splinterm_core::FloatingSplint>,
+    floating_panes: Vec<PaneView>,
     layout: Option<LayoutNode>,
     restored_frontend_needs_resize: bool,
     pending_exited_splints: HashSet<SplintId>,
@@ -2940,6 +3054,8 @@ struct ModalState {
     /// The trusted dialog's fixed size and current layout.
     trusted_layout: chrome::TrustedDialogLayout,
     copy_mode: Option<CopyModeState>,
+    copy_mode_search: Option<features::CopyModeSearchState>,
+    quick_select: Option<quick_select::QuickSelectState>,
     binding_help: Option<BindingHelpUi>,
     /// The **Agent access** list, shown in the open command palette.
     agent_access: Option<AgentAccessUi>,
@@ -2983,6 +3099,9 @@ struct ModalState {
     /// The profile names behind the command palette's remote pop-up, while it
     /// is the open inline picker.
     remote_profiles: Option<Vec<String>>,
+    /// Whether choosing a remote profile attaches a remote tab inside this Window
+    /// (`OpenRemoteTab`) instead of launching a separate remote Window.
+    remote_profile_open_in_tab: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -3120,6 +3239,7 @@ impl ModalState {
 
     fn input_modal_open(&self) -> bool {
         self.copy_mode.is_some()
+            || self.quick_select.is_some()
             || self.binding_help.is_some()
             || self.inline_picker_open()
             || self.command_palette.is_some()
@@ -4146,7 +4266,20 @@ fn window_app_id(trusted_dialog: bool, app_id: &str) -> &str {
 /// The title a Window maps with, before any snapshot or modal updates it.
 fn initial_window_title(options: &WindowOptions) -> String {
     if let Some(consent) = &options.trusted_consent {
-        consent.kind.window_title().to_owned()
+        if let Some(profile) = options.endpoint.remote_profile() {
+            format!(
+                "{} — Remote profile: {profile}",
+                consent.kind.window_title()
+            )
+        } else if let Some(identity) = &options.remote_display_identity {
+            format!(
+                "{} — Remote profile: {}",
+                consent.kind.window_title(),
+                identity.label()
+            )
+        } else {
+            consent.kind.window_title().to_owned()
+        }
     } else if let Some(picker) = &options.session_picker {
         picker.standalone_title().to_owned()
     } else {
@@ -4791,18 +4924,33 @@ fn tab_strip_left_of(explorer: Option<&LairExplorerLayout>) -> u32 {
 
 impl App {
     fn base_content_rect(&self) -> Rect {
-        let y = tab_strip_height(
+        let csd_h = self.surface.csd.titlebar_height();
+        let strip_h = tab_strip_height(
             self.tab_state.managed_tabs,
             self.tab_state.tab_strip_visible,
-            self.tab_state.remote_display_identity.is_some(),
+            self.active_remote_header_label().is_some(),
             self.tab_strip_logical_height(),
-            self.surface.logical_height,
+            self.surface.logical_height.saturating_sub(csd_h),
         );
+        let mut y = csd_h.saturating_add(strip_h);
+        let mut height = self.surface.logical_height.saturating_sub(y);
+        if let Some(status) = self.status_bar_layout() {
+            match status.position {
+                crate::config::StatusBarPosition::Top => {
+                    let h = status.rect.height.min(height);
+                    y = y.saturating_add(h);
+                    height = height.saturating_sub(h);
+                }
+                crate::config::StatusBarPosition::Bottom => {
+                    height = height.saturating_sub(status.rect.height);
+                }
+            }
+        }
         Rect {
             x: 0,
             y,
             width: self.surface.logical_width,
-            height: self.surface.logical_height.saturating_sub(y),
+            height,
         }
     }
 
@@ -4984,7 +5132,10 @@ impl App {
         view: &mut DojoTabView,
         pending_input: &VecDeque<PendingTerminalInput>,
     ) {
-        for pane in std::iter::once(&mut view.pane).chain(view.inactive_panes.iter_mut()) {
+        for pane in std::iter::once(&mut view.pane)
+            .chain(view.inactive_panes.iter_mut())
+            .chain(view.floating_panes.iter_mut())
+        {
             let input_pending = terminal_input_pending_for(pending_input, pane.commands.as_ref());
             Self::request_pane_control_release(pane, input_pending);
         }
@@ -5039,8 +5190,9 @@ impl App {
     }
 
     fn release_visible_pane_controllers(&mut self) {
-        for pane in
-            std::iter::once(&mut self.panes.pane).chain(self.panes.inactive_panes.iter_mut())
+        for pane in std::iter::once(&mut self.panes.pane)
+            .chain(self.panes.inactive_panes.iter_mut())
+            .chain(self.panes.floating_panes.iter_mut())
         {
             let input_pending = terminal_input_pending_for(
                 &self.input.pending_terminal_input,
@@ -5053,16 +5205,17 @@ impl App {
     /// Removes a tab the topology manager closed, switching first to the tab
     /// that follows it when it was the active one. Returns whether the Window
     /// changed.
-    fn remove_tab_locally(&mut self, dojo_id: DojoId) -> Result<bool> {
+    fn remove_tab_locally_key(&mut self, key: &crate::tab::WindowTabKey) -> Result<bool> {
         let mut changed = false;
-        if self.tab_state.active_dojo_id() == dojo_id {
-            if let Some(selected) = self.tab_after_close(dojo_id) {
-                changed |= self.activate_tab(selected)?;
+        self.tab_state.pending_remote_tabs.remove(key);
+        if self.tab_state.active_tab_key() == *key {
+            if let Some(selected) = self.tab_after_close_key(key) {
+                changed |= self.activate_tab_key(&selected)?;
             } else {
                 self.release_visible_pane_controllers();
             }
         }
-        let mut removed = self.tab_state.tabs.close(dojo_id);
+        let mut removed = self.tab_state.tabs.close_key(key);
         let removal_action = final_tab_removal_action(
             removed.is_some(),
             self.tab_state.tabs.len(),
@@ -5093,23 +5246,58 @@ impl App {
         Ok(changed)
     }
 
-    /// The tab to show once `dojo_id` closes: the usual neighbour when its
+    /// The tab to show once `key` closes: the usual neighbour when its
     /// panes are ready to show, or else the first other tab whose panes are.
-    fn tab_after_close(&self, dojo_id: DojoId) -> Option<DojoId> {
-        tab_after_close(&self.tab_state.tabs, dojo_id, |tab| tab.value.is_some())
+    fn tab_after_close_key(
+        &self,
+        key: &crate::tab::WindowTabKey,
+    ) -> Option<crate::tab::WindowTabKey> {
+        if let Some(candidate) = self.tab_state.tabs.selection_after_close_key(key)
+            && self
+                .tab_state
+                .tabs
+                .get_by_key(&candidate)
+                .is_some_and(|tab| tab.value.is_some())
+        {
+            return Some(candidate);
+        }
+        self.tab_state
+            .tabs
+            .iter()
+            .find(|tab| tab.key() != *key && tab.value.is_some())
+            .map(crate::tab::DojoTab::key)
     }
 
     fn activate_tab(&mut self, dojo_id: DojoId) -> Result<bool> {
+        let key = self
+            .tab_state
+            .tabs
+            .get_by_key(&crate::tab::WindowTabKey::new(
+                self.tab_state.active_endpoint.clone(),
+                dojo_id,
+            ))
+            .or_else(|| self.tab_state.tabs.get(dojo_id))
+            .map_or_else(
+                || crate::tab::WindowTabKey::new(self.tab_state.active_endpoint.clone(), dojo_id),
+                crate::tab::DojoTab::key,
+            );
+        self.activate_tab_key(&key)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn activate_tab_key(&mut self, key: &crate::tab::WindowTabKey) -> Result<bool> {
         let started = Instant::now();
-        let previous_id = self.tab_state.active_dojo_id();
-        if previous_id == dojo_id {
+        let previous_key = self.tab_state.active_tab_key();
+        if &previous_key == key {
             return Ok(false);
         }
         self.close_copy_mode();
+        self.close_quick_select();
+        self.input.sync_input.disengage();
         anyhow::ensure!(
             self.tab_state
                 .tabs
-                .get(dojo_id)
+                .get_by_key(key)
                 .is_some_and(|tab| tab.value.is_some()),
             "activated Dojo tab has no hidden frontend"
         );
@@ -5125,13 +5313,16 @@ impl App {
         let next = self
             .tab_state
             .tabs
-            .get_mut(dojo_id)
+            .get_by_key_mut(key)
             .and_then(|tab| tab.value.take())
             .context("validated Dojo tab frontend disappeared")?;
         let previous = DojoTabView {
+            endpoint: std::mem::replace(&mut self.tab_state.active_endpoint, next.endpoint),
             identity: std::mem::replace(&mut self.tab_state.active_identity, next.identity),
             pane: std::mem::replace(&mut self.panes.pane, next.pane),
             inactive_panes: std::mem::replace(&mut self.panes.inactive_panes, next.inactive_panes),
+            floating: std::mem::replace(&mut self.panes.floating, next.floating),
+            floating_panes: std::mem::replace(&mut self.panes.floating_panes, next.floating_panes),
             layout: std::mem::replace(&mut self.panes.layout, next.layout),
             pending_exited_splints: std::mem::replace(
                 &mut self.panes.pending_exited_splints,
@@ -5149,11 +5340,11 @@ impl App {
         };
         self.tab_state
             .tabs
-            .get_mut(previous_id)
+            .get_by_key_mut(&previous_key)
             .context("previous Dojo tab disappeared")?
             .value = Some(previous);
         anyhow::ensure!(
-            self.tab_state.tabs.activate(dojo_id),
+            self.tab_state.tabs.activate_key(key),
             "activated Dojo tab is absent"
         );
         self.sync_graphical_focus();
@@ -5163,6 +5354,13 @@ impl App {
             &self.presentation.render_context,
         )?;
         for pane in &mut self.panes.inactive_panes {
+            rebuild_pane_scaled_frame_with_context(
+                pane,
+                self.surface.scale_120,
+                &self.presentation.render_context,
+            )?;
+        }
+        for pane in &mut self.panes.floating_panes {
             rebuild_pane_scaled_frame_with_context(
                 pane,
                 self.surface.scale_120,
@@ -5331,6 +5529,7 @@ impl App {
     fn pane_for_splint(&self, splint_id: SplintId) -> Option<&PaneView> {
         std::iter::once(&self.panes.pane)
             .chain(self.panes.inactive_panes.iter())
+            .chain(self.panes.floating_panes.iter())
             .find(|pane| {
                 pane.snapshot
                     .as_ref()
@@ -5368,6 +5567,10 @@ impl App {
     }
 
     fn splint_at_point(&self, point: (f64, f64)) -> Option<SplintId> {
+        // Floating scratchpad panes sit above tiled panes in z-order.
+        if let Some(floating_id) = self.floating_pane_at_point(point) {
+            return Some(floating_id);
+        }
         let layout = self.computed_pane_layout()?;
         layout.panes.into_iter().find_map(|pane| {
             let right = pane.rect.x.checked_add(pane.rect.width)?;
@@ -5388,6 +5591,7 @@ impl App {
         let pending_remote = is_pending_remote_splint(&self.panes.pending_remote_splits, splint_id);
         let matches = std::iter::once(&self.panes.pane)
             .chain(&self.panes.inactive_panes)
+            .chain(&self.panes.floating_panes)
             .filter_map(|pane| pane.snapshot.as_ref())
             .any(|snapshot| {
                 snapshot.splint_id == splint_id
@@ -5406,28 +5610,51 @@ impl App {
         if self.panes.focused_splint() == Some(splint_id) {
             return false;
         }
-        let Some(index) = self.panes.inactive_panes.iter().position(|pane| {
+        let current_is_floating = self
+            .panes
+            .focused_splint()
+            .is_some_and(|id| self.is_floating_splint(id));
+        if let Some(index) = self.panes.inactive_panes.iter().position(|pane| {
             pane.snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.splint_id == splint_id)
-        }) else {
-            return false;
-        };
-        if self.presentation.zoomed_splint.is_some() {
-            self.presentation.zoomed_splint = None;
-            self.panes.restored_frontend_needs_resize = true;
+        }) {
+            if self.presentation.zoomed_splint.is_some() {
+                self.presentation.zoomed_splint = None;
+                self.panes.restored_frontend_needs_resize = true;
+            }
+            if matches!(
+                self.pane_layout_fit(),
+                Ok(Some((_, LayoutFit::FocusedOnly)))
+            ) {
+                self.panes.restored_frontend_needs_resize = true;
+            }
+            if current_is_floating {
+                let next = self.panes.inactive_panes.swap_remove(index);
+                let previous = std::mem::replace(&mut self.panes.pane, next);
+                self.panes.floating_panes.push(previous);
+            } else {
+                std::mem::swap(&mut self.panes.pane, &mut self.panes.inactive_panes[index]);
+            }
+            self.focused_pane_changed();
+            return true;
         }
-        // A Window showing only the focused Splint shows the newly focused
-        // one over the whole area, so its PTY takes that size.
-        if matches!(
-            self.pane_layout_fit(),
-            Ok(Some((_, LayoutFit::FocusedOnly)))
-        ) {
-            self.panes.restored_frontend_needs_resize = true;
+        if let Some(index) = self.panes.floating_panes.iter().position(|pane| {
+            pane.snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.splint_id == splint_id)
+        }) {
+            if current_is_floating {
+                std::mem::swap(&mut self.panes.pane, &mut self.panes.floating_panes[index]);
+            } else {
+                let next = self.panes.floating_panes.swap_remove(index);
+                let previous = std::mem::replace(&mut self.panes.pane, next);
+                self.panes.inactive_panes.push(previous);
+            }
+            self.focused_pane_changed();
+            return true;
         }
-        std::mem::swap(&mut self.panes.pane, &mut self.panes.inactive_panes[index]);
-        self.focused_pane_changed();
-        true
+        false
     }
 
     fn focused_pane_changed(&mut self) {
@@ -6206,8 +6433,10 @@ impl App {
         })() else {
             return false;
         };
+        self.input.sync_input.disengage();
         self.clear_selection();
         self.modal.copy_mode = Some(state);
+        self.modal.copy_mode_search = None;
         self.panes.pane.selection = Some(state.overlay_selection());
         self.panes.pane.selecting = false;
         self.input.prefix_state.clear();
@@ -6222,6 +6451,7 @@ impl App {
         if self.modal.copy_mode.take().is_none() {
             return false;
         }
+        self.modal.copy_mode_search = None;
         self.clear_selection();
         self.input.input_generation = self.input.input_generation.saturating_add(1);
         self.update_window_title();
@@ -6265,6 +6495,10 @@ impl App {
         self.close_copy_mode();
     }
 
+    #[allow(
+        clippy::too_many_lines,
+        reason = "vi copy mode handles character/line/block selection, gg/G/H/M/L/^ motions, and in-copy-mode / ? n N search"
+    )]
     fn handle_copy_mode_key(
         &mut self,
         event: &KeyEvent,
@@ -6284,8 +6518,64 @@ impl App {
             self.close_copy_mode();
             return;
         }
+        // In-copy-mode `/` or `?` incremental search prompt input.
+        if let Some(search_state) = self.modal.copy_mode_search.as_mut()
+            && search_state.editing()
+        {
+            match event.keysym {
+                Keysym::Escape => {
+                    search_state.editor = None;
+                    self.surface.window.set_title("Splinterm — COPY");
+                    self.presentation.full_redraw = true;
+                }
+                Keysym::Return | Keysym::KP_Enter => {
+                    let query = search_state
+                        .editor
+                        .take()
+                        .map_or_else(String::new, |editor| editor.text().to_owned());
+                    let forward = search_state.forward;
+                    search_state.last_query.clone_from(&query);
+                    search_state.last_forward = forward;
+                    self.surface.window.set_title("Splinterm — COPY");
+                    if !query.is_empty() {
+                        self.panes.pane.search.query = query;
+                        self.panes.pane.search.matches.clear();
+                        self.panes.pane.search.next_cursor = None;
+                        self.submit_search(None);
+                    }
+                    self.presentation.full_redraw = true;
+                }
+                Keysym::BackSpace => {
+                    if let Some(editor) = search_state.editor.as_mut() {
+                        editor.backspace();
+                        let prefix = if search_state.forward { '/' } else { '?' };
+                        self.surface
+                            .window
+                            .set_title(format!("Splinterm — COPY {prefix}{}", editor.text()));
+                    }
+                    self.presentation.full_redraw = true;
+                }
+                _ if !self.input.modifiers.ctrl && !self.input.modifiers.alt => {
+                    if let (Some(editor), Some(text)) = (
+                        search_state.editor.as_mut(),
+                        Self::editable_field_text(event.utf8.as_deref()),
+                    ) {
+                        editor.insert(text);
+                        let prefix = if search_state.forward { '/' } else { '?' };
+                        self.surface
+                            .window
+                            .set_title(format!("Splinterm — COPY {prefix}{}", editor.text()));
+                        self.presentation.full_redraw = true;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         let plain =
             !self.input.modifiers.ctrl && !self.input.modifiers.alt && !self.input.modifiers.logo;
+        let ctrl_only =
+            self.input.modifiers.ctrl && !self.input.modifiers.alt && !self.input.modifiers.logo;
         match copy_mode_desktop_action(event.keysym, self.input.modifiers) {
             Some(CopyModeDesktopAction::CopySelection) => {
                 self.publish_copy_mode_selection_and_close(state, queue_handle, serial);
@@ -6294,19 +6584,99 @@ impl App {
             Some(CopyModeDesktopAction::Consume) => return,
             None => {}
         }
+        // Second `g` completes `gg` (DocumentTop); any other key cancels pending `g`.
+        if state.pending_g {
+            state.pending_g = false;
+            if plain && event.keysym == Keysym::g {
+                let outcome = self
+                    .panes
+                    .pane
+                    .snapshot
+                    .as_ref()
+                    .map_or(CopyMoveOutcome::default(), |snapshot| {
+                        move_copy_cursor(snapshot, &mut state, CopyMotion::DocumentTop)
+                    });
+                if outcome.request_older {
+                    self.request_older_history();
+                }
+                self.apply_copy_mode_state(state, outcome.moved);
+                return;
+            }
+            self.modal.copy_mode = Some(state);
+        }
         match event.keysym {
             Keysym::Escape => {
                 self.close_copy_mode();
                 return;
             }
-            Keysym::v | Keysym::V if plain => {
-                state.begin_selection();
+            Keysym::v if plain => {
+                state.toggle_selection_kind(SelectionKind::Character);
+                self.apply_copy_mode_state(state, true);
+                return;
+            }
+            Keysym::V if plain => {
+                state.toggle_selection_kind(SelectionKind::Line);
+                self.apply_copy_mode_state(state, true);
+                return;
+            }
+            Keysym::v | Keysym::V if ctrl_only => {
+                state.toggle_selection_kind(SelectionKind::Block);
+                self.apply_copy_mode_state(state, true);
+                return;
+            }
+            Keysym::g if plain => {
+                state.pending_g = true;
                 self.modal.copy_mode = Some(state);
-                self.dirty_selection(self.panes.pane.selection);
-                self.panes.pane.selection = Some(state.overlay_selection());
-                self.panes.pane.selecting = true;
-                self.dirty_selection(self.panes.pane.selection);
+                return;
+            }
+            Keysym::slash if plain => {
+                self.modal.copy_mode_search = Some(features::CopyModeSearchState::begin(true));
+                self.surface.window.set_title("Splinterm — COPY /");
                 self.presentation.full_redraw = true;
+                return;
+            }
+            Keysym::question if plain => {
+                self.modal.copy_mode_search = Some(features::CopyModeSearchState::begin(false));
+                self.surface.window.set_title("Splinterm — COPY ?");
+                self.presentation.full_redraw = true;
+                return;
+            }
+            Keysym::n | Keysym::N if plain => {
+                let forward = event.keysym == Keysym::n;
+                let last_forward = self
+                    .modal
+                    .copy_mode_search
+                    .as_ref()
+                    .is_none_or(|s| s.last_forward);
+                let step_forward = if forward { last_forward } else { !last_forward };
+                if !self.panes.pane.search.matches.is_empty() {
+                    if step_forward {
+                        if self.panes.pane.search.selected + 1
+                            < self.panes.pane.search.matches.len()
+                        {
+                            self.panes.pane.search.selected += 1;
+                        } else if let Some(cursor) = self.panes.pane.search.next_cursor.clone() {
+                            self.submit_search(Some(cursor));
+                            return;
+                        } else {
+                            self.panes.pane.search.selected = 0;
+                        }
+                    } else if self.panes.pane.search.selected > 0 {
+                        self.panes.pane.search.selected -= 1;
+                    } else {
+                        self.panes.pane.search.selected =
+                            self.panes.pane.search.matches.len().saturating_sub(1);
+                    }
+                    self.panes.pane.search.pending_reveal = self
+                        .panes
+                        .pane
+                        .search
+                        .matches
+                        .get(self.panes.pane.search.selected)
+                        .cloned();
+                    self.reveal_pending_search_match();
+                    self.presentation.full_redraw = true;
+                }
                 return;
             }
             Keysym::y | Keysym::Y if plain => {
@@ -6317,8 +6687,8 @@ impl App {
         }
         let page = self.panes.pane.history_page_rows();
         let motion = match event.keysym {
-            Keysym::h | Keysym::H | Keysym::Left if plain => Some(CopyMotion::Left),
-            Keysym::l | Keysym::L | Keysym::Right if plain => Some(CopyMotion::Right),
+            Keysym::h | Keysym::Left if plain => Some(CopyMotion::Left),
+            Keysym::l | Keysym::Right if plain => Some(CopyMotion::Right),
             Keysym::k | Keysym::K | Keysym::Up if plain => Some(CopyMotion::Up(1)),
             Keysym::j | Keysym::J | Keysym::Down if plain => Some(CopyMotion::Down(1)),
             Keysym::w | Keysym::W if plain => Some(CopyMotion::WordForward),
@@ -6327,7 +6697,27 @@ impl App {
             Keysym::Page_Up => Some(CopyMotion::Up(page)),
             Keysym::Page_Down => Some(CopyMotion::Down(page)),
             Keysym::_0 | Keysym::Home if plain => Some(CopyMotion::LineStart),
+            Keysym::asciicircum if plain => Some(CopyMotion::FirstNonBlank),
             Keysym::dollar | Keysym::End if plain => Some(CopyMotion::LineEnd),
+            Keysym::G if plain => Some(CopyMotion::DocumentBottom),
+            Keysym::H | Keysym::M | Keysym::L if plain => {
+                self.panes.pane.snapshot.as_ref().and_then(|snapshot| {
+                    let display = self.panes.display_snapshot_cow()?;
+                    let top_row = selection::viewport_top_loaded_row(snapshot, &display);
+                    let visible_rows = snapshot.rows;
+                    Some(match event.keysym {
+                        Keysym::H => CopyMotion::ViewportTop { top_row },
+                        Keysym::M => CopyMotion::ViewportMiddle {
+                            top_row,
+                            visible_rows,
+                        },
+                        _ => CopyMotion::ViewportBottom {
+                            top_row,
+                            visible_rows,
+                        },
+                    })
+                })
+            }
             _ => None,
         };
         let Some(motion) = motion else {
@@ -6344,7 +6734,11 @@ impl App {
         if outcome.request_older {
             self.request_older_history();
         }
-        if outcome.moved {
+        self.apply_copy_mode_state(state, outcome.moved);
+    }
+
+    fn apply_copy_mode_state(&mut self, state: CopyModeState, moved: bool) {
+        if moved {
             self.dirty_selection(self.panes.pane.selection);
             if let Some(snapshot) = self.panes.pane.snapshot.as_ref() {
                 self.panes
@@ -6377,10 +6771,7 @@ impl App {
             return false;
         };
         self.dirty_selection(self.panes.pane.selection);
-        let selection = Selection {
-            anchor: endpoint,
-            end: endpoint,
-        };
+        let selection = Selection::character(endpoint, endpoint);
         self.panes.pane.selection = Some(selection);
         self.panes.pane.selecting = true;
         self.panes.pane.history_selection_pin_blocked = false;
@@ -6415,10 +6806,10 @@ impl App {
 
     fn pointer_cell_at(&self, position: (f64, f64)) -> Option<CellPosition> {
         let frame = self.panes.pane.snapshot_frame.as_ref()?;
-        let pane_rect = self.panes.focused_splint().and_then(|splint_id| {
-            self.computed_pane_layout()
-                .and_then(|layout| layout.rect(splint_id))
-        });
+        let pane_rect = self
+            .panes
+            .focused_splint()
+            .and_then(|splint_id| self.pane_rect_for_splint(splint_id));
         let content = self.content_rect();
         let (logical_width, logical_height, x, y) = pane_rect.map_or(
             (
@@ -7128,7 +7519,7 @@ impl App {
         let Some((_, _, url)) = &self.panes.pane.hovered_url else {
             return;
         };
-        let _ = crate::child_spawn::spawn(|| Command::new("xdg-open").arg(url).spawn());
+        Self::open_validated_url(url);
     }
 
     fn settle_terminal_presses_for_picker(&mut self) {
@@ -7325,9 +7716,14 @@ impl App {
                 self.presentation
                     .theme_colors
                     .reload(loaded.config.theme_colors());
+                let osc52_policies = loaded.config.osc52_policies();
                 self.clipboard.image_directory = loaded.config.clipboard_image_directory;
                 self.clipboard.middle_click_paste = loaded.config.middle_click_paste;
                 self.clipboard.osc52_policy = loaded.config.osc52;
+                self.clipboard.osc52_policies = osc52_policies;
+                self.presentation.bar = loaded.config.bar;
+                self.presentation.status_bar = loaded.config.status;
+                self.presentation.hints_config = loaded.config.hints;
                 if self.input.forced_control_follows_remote_prompts {
                     // Plan 0072 M3: only while this Window can confirm one.
                     self.input.forced_control_transfer = loaded.config.remote_agent_prompts;
@@ -8568,6 +8964,18 @@ impl App {
             // through `send_input` and file drops through the drop target
             // check. All three share `pty_input_blocked`.
             if !self.pty_input_blocked() {
+                self.reconcile_sync_input();
+                if self.input.sync_input.is_active() {
+                    let targets = self.sync_broadcast_targets();
+                    if targets.len() >= 2 {
+                        for (_, commands) in targets {
+                            self.queue_terminal_input_for(Some(&commands), bytes.clone());
+                        }
+                        return;
+                    }
+                    self.input.sync_input.disengage();
+                    self.presentation.full_redraw = true;
+                }
                 self.queue_terminal_input(bytes);
             }
             return;
@@ -9146,6 +9554,7 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn handle_pane_divider_pointer(&mut self, event: &PointerEvent) -> Result<bool> {
         if let Some(mut drag) = self.input.divider_drag {
             match event.kind {
@@ -9185,12 +9594,15 @@ impl App {
                 PointerEventKind::Release { button, .. } if button == BTN_LEFT => {
                     self.input.divider_drag = None;
                     if let Some(ratio) = drag.ratio {
-                        let sent = self.send_topology_command(WindowTopologyCommand::SetRatio {
-                            dojo_id: self.tab_state.active_identity.dojo_id,
-                            target: drag.split.target,
-                            ancestor: drag.split.ancestor,
-                            ratio,
-                        });
+                        let sent = self.send_topology_command(
+                            WindowTopologyCommand::SetRatio {
+                                dojo_id: self.tab_state.active_identity.dojo_id,
+                                target: drag.split.target,
+                                ancestor: drag.split.ancestor,
+                                ratio,
+                            }
+                            .with_endpoint(self.tab_state.active_endpoint.clone()),
+                        );
                         if let Err(error) = sent {
                             // The manager kept its ratio, so the Window shows
                             // it again rather than the unsent preview.
@@ -9219,10 +9631,35 @@ impl App {
                 ..
             }
         ) {
+            // A visible floating scratchpad pane sits above tiled dividers.
+            if self.floating_pane_at_point(event.position).is_some() {
+                return Ok(false);
+            }
             let split = self
                 .computed_pane_layout()
                 .and_then(|layout| layout.split_at(event.position, 6));
             if let Some(split) = split {
+                // Double-clicking a divider equalizes that split to 500/500.
+                if !self.handoff_paused()
+                    && features::divider_double_click_equalize(
+                        &mut self.input.last_divider_click,
+                        split,
+                        Instant::now(),
+                    )
+                {
+                    let _ = self.send_topology_command(
+                        WindowTopologyCommand::SetRatio {
+                            dojo_id: self.tab_state.active_identity.dojo_id,
+                            target: split.target,
+                            ancestor: split.ancestor,
+                            ratio: SplitRatio::new(500).expect("500 is a valid split ratio"),
+                        }
+                        .with_endpoint(self.tab_state.active_endpoint.clone()),
+                    );
+                    self.panes.pane.pointer_cell = None;
+                    self.panes.pane.hovered_url = None;
+                    return Ok(true);
+                }
                 // A layout change waits out a daemon handoff: the press is
                 // consumed without starting a drag.
                 if !self.handoff_paused() {
@@ -9246,7 +9683,7 @@ impl App {
         let Some(layout) = self.tab_state.tab_strip_layout.as_ref() else {
             return Ok(false);
         };
-        let target = tab_strip_hit_test(layout, event.position);
+        let target = tab_strip_hit_test_key(layout, event.position);
         let in_strip = rect_contains(layout.rect, event.position);
         match event.kind {
             PointerEventKind::Press { button, .. }
@@ -9254,8 +9691,8 @@ impl App {
             {
                 let target = if button == BTN_RIGHT {
                     target
-                        .and_then(tab_context_target)
-                        .map(TabHitTarget::Activate)
+                        .and_then(TabKeyHitTarget::context_target)
+                        .map(TabKeyHitTarget::Activate)
                 } else {
                     target
                 };
@@ -9280,29 +9717,40 @@ impl App {
                     .expect("matching chrome press remains present");
                 let release_target = if button == BTN_RIGHT {
                     target
-                        .and_then(tab_context_target)
-                        .map(TabHitTarget::Activate)
+                        .and_then(TabKeyHitTarget::context_target)
+                        .map(TabKeyHitTarget::Activate)
                 } else {
                     target
                 };
-                if Some(pressed_target) == release_target {
-                    if let (BTN_RIGHT, TabHitTarget::Activate(dojo_id)) = (button, pressed_target) {
+                if Some(pressed_target.clone()) == release_target {
+                    if let (BTN_RIGHT, TabKeyHitTarget::Activate(key)) =
+                        (button, pressed_target.clone())
+                    {
                         return Ok(consume_context_menu_request(|| {
-                            self.show_tab_context_menu(dojo_id, event.position)
+                            self.show_tab_context_menu(key.dojo_id, event.position)
                         }));
                     }
                     let command = match (button, pressed_target) {
-                        (BTN_LEFT, TabHitTarget::Activate(dojo_id)) => {
-                            Some(WindowTopologyCommand::ActivateTab { dojo_id })
-                        }
-                        (BTN_LEFT | BTN_MIDDLE, TabHitTarget::Close(dojo_id))
-                        | (BTN_MIDDLE, TabHitTarget::Activate(dojo_id)) => {
-                            Some(WindowTopologyCommand::CloseTab { dojo_id })
-                        }
-                        (BTN_LEFT, TabHitTarget::New) => Some(WindowTopologyCommand::NewDojo {
-                            lair_id: self.tab_state.active_identity.lair_id,
-                            source_splint_id: self.focused_cwd_source()?,
-                        }),
+                        (BTN_LEFT, TabKeyHitTarget::Activate(key)) => Some(
+                            WindowTopologyCommand::ActivateTab {
+                                dojo_id: key.dojo_id,
+                            }
+                            .with_endpoint(key.endpoint),
+                        ),
+                        (BTN_LEFT | BTN_MIDDLE, TabKeyHitTarget::Close(key))
+                        | (BTN_MIDDLE, TabKeyHitTarget::Activate(key)) => Some(
+                            WindowTopologyCommand::CloseTab {
+                                dojo_id: key.dojo_id,
+                            }
+                            .with_endpoint(key.endpoint),
+                        ),
+                        (BTN_LEFT, TabKeyHitTarget::New) => Some(
+                            WindowTopologyCommand::NewDojo {
+                                lair_id: self.tab_state.active_identity.lair_id,
+                                source_splint_id: self.focused_cwd_source()?,
+                            }
+                            .with_endpoint(self.tab_state.active_endpoint.clone()),
+                        ),
                         _ => None,
                     };
                     if let Some(command) = command {
@@ -10166,18 +10614,32 @@ impl App {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn decide_session_picker(&mut self, decision: SessionPickerDecision) {
         if self.modal.inline_picker_open()
             && let Some(names) = self.modal.remote_profiles.take()
         {
+            let open_in_tab = std::mem::take(&mut self.modal.remote_profile_open_in_tab);
             self.close_inline_session_picker();
             let SessionPickerDecision::Open(index) = decision else {
                 return;
             };
-            if let Err(error) = crate::remote_launch::chosen_profile(&names, index)
-                .and_then(|profile| crate::remote_launch::open_remote_window(&profile))
-            {
-                eprintln!("splinterm remote launch failed: {error:#}");
+            match crate::remote_launch::chosen_profile(&names, index) {
+                Ok(profile) if open_in_tab && self.tab_state.topology_commands.is_some() => {
+                    if let Err(error) = self
+                        .send_topology_command(WindowTopologyCommand::OpenRemoteProfile { profile })
+                    {
+                        self.scheduling.fail(error);
+                    }
+                }
+                Ok(profile) => {
+                    if let Err(error) = crate::remote_launch::open_remote_window(&profile) {
+                        eprintln!("splinterm remote launch failed: {error:#}");
+                    }
+                }
+                Err(error) => {
+                    eprintln!("splinterm remote launch failed: {error:#}");
+                }
             }
             return;
         }
@@ -10445,10 +10907,14 @@ impl App {
                 row_id: item.row_id,
                 column,
             };
-            self.panes.pane.selection = Some(Selection {
-                anchor: endpoint(item.start_column),
-                end: endpoint(item.end_column.saturating_sub(1)),
-            });
+            let anchor = endpoint(item.start_column);
+            let end = endpoint(item.end_column.saturating_sub(1));
+            if let Some(copy_state) = self.modal.copy_mode.as_mut() {
+                copy_state.jump_to(anchor.row_id, anchor.column);
+                self.panes.pane.selection = Some(copy_state.overlay_selection());
+            } else {
+                self.panes.pane.selection = Some(Selection::character(anchor, end));
+            }
             self.panes.pane.search.pending_reveal = None;
             self.panes.pane.viewport_dirty = true;
             self.presentation.full_redraw = true;
@@ -10541,13 +11007,16 @@ impl App {
         } else {
             (snapshot.revision, snapshot.history_generation)
         };
+        let case_sensitive = self.panes.pane.search.case_sensitive;
+        let mode = self.panes.pane.search.mode;
         let sent = try_advisory_command(
             commands,
-            WindowCommand::Search {
+            WindowCommand::SearchWithMode {
                 terminal_revision,
                 history_generation,
                 query: query.clone(),
-                case_sensitive: false,
+                case_sensitive,
+                mode,
                 cursor,
             },
         );
@@ -10875,6 +11344,29 @@ impl App {
             return;
         }
         if self.panes.pane.search.input.is_some() {
+            let alt_only = self.input.modifiers.alt
+                && !self.input.modifiers.ctrl
+                && !self.input.modifiers.logo;
+            if alt_only && matches!(event.keysym, Keysym::c | Keysym::C) {
+                self.panes.pane.search.toggle_case_sensitive();
+                if !self.panes.pane.search.query.is_empty() {
+                    self.panes.pane.search.matches.clear();
+                    self.panes.pane.search.next_cursor = None;
+                    self.submit_search(None);
+                }
+                self.refresh_search_overlay(queue_handle);
+                return;
+            }
+            if alt_only && matches!(event.keysym, Keysym::r | Keysym::R) {
+                self.panes.pane.search.toggle_regex();
+                if !self.panes.pane.search.query.is_empty() {
+                    self.panes.pane.search.matches.clear();
+                    self.panes.pane.search.next_cursor = None;
+                    self.submit_search(None);
+                }
+                self.refresh_search_overlay(queue_handle);
+                return;
+            }
             if self.input.modifiers.ctrl && matches!(event.keysym, Keysym::n | Keysym::N) {
                 if self.panes.pane.search.selected + 1 < self.panes.pane.search.matches.len() {
                     self.panes.pane.search.selected += 1;
@@ -10973,6 +11465,7 @@ impl App {
                 return;
             }
             Some(ActionId::SearchScrollback) => {
+                self.input.sync_input.disengage();
                 self.input.input_generation = self.input.input_generation.saturating_add(1);
                 self.panes.pane.search.input = Some(new_search_editor());
                 self.panes.pane.search.matches.clear();
@@ -11523,21 +12016,24 @@ impl App {
 
     fn apply_targeted_topology_replacement(
         &mut self,
+        endpoint: &crate::endpoint::EndpointId,
         dojo_id: DojoId,
         layout: LayoutNode,
         added: Vec<WindowPaneOptions>,
         removed: Vec<SplintId>,
         focused: Option<SplintId>,
     ) -> Result<bool> {
-        if dojo_id == self.tab_state.active_dojo_id() {
+        let key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
+        if key == self.tab_state.active_tab_key() {
             self.apply_topology_replacement(layout, added, removed, focused)?;
+            self.reconcile_sync_input();
             return Ok(true);
         }
         let theme = self.presentation.theme;
         let scale_120 = self.surface.scale_120;
         self.tab_state
             .tabs
-            .get_mut(dojo_id)
+            .get_by_key_mut(&key)
             .and_then(|tab| tab.value.as_mut())
             .context("updated Dojo tab has no hidden frontend")?
             .apply_topology(
@@ -11578,19 +12074,27 @@ impl App {
         }
         let mut changed = false;
         let mut next_theme = None;
-        while let Some(update) = pending.pop_front() {
+        while let Some(raw_update) = pending.pop_front() {
             // A reconnection's resnapshot must land before input resumes, and
             // a picker opened before it shows stale state: it closes the
             // picker and applies every deferred update in order first.
-            let reconnected = matches!(&update, WindowTopologyUpdate::Reconnected { .. });
+            let reconnected = matches!(
+                &raw_update,
+                WindowTopologyUpdate::Reconnected { .. }
+                    | WindowTopologyUpdate::Endpoint { .. }
+                        if matches!(
+                            &raw_update,
+                            WindowTopologyUpdate::Reconnected { .. }
+                        )
+            );
             let defer_for_picker = self.modal.inline_picker_open()
-                && (reconnected || update.defers_for_inline_picker());
+                && (reconnected || raw_update.defers_for_inline_picker());
             if defer_for_picker {
                 if !reconnected
                     && self.tab_state.deferred_topology_updates.len()
                         < MAX_DEFERRED_TOPOLOGY_UPDATES
                 {
-                    self.tab_state.deferred_topology_updates.push(update);
+                    self.tab_state.deferred_topology_updates.push(raw_update);
                     continue;
                 }
                 self.close_inline_session_picker();
@@ -11598,12 +12102,16 @@ impl App {
                 let mut replay = VecDeque::from(std::mem::take(
                     &mut self.tab_state.deferred_topology_updates,
                 ));
-                replay.push_back(update);
+                replay.push_back(raw_update);
                 replay.append(&mut pending);
                 pending = replay;
                 changed = true;
                 continue;
             }
+            let (endpoint, update) = match raw_update {
+                WindowTopologyUpdate::Endpoint { endpoint, update } => (endpoint, *update),
+                other => (crate::endpoint::EndpointId::Local, other),
+            };
             let refresh_explorer = self.explorer.visible()
                 && matches!(
                     &update,
@@ -11614,6 +12122,7 @@ impl App {
                         | WindowTopologyUpdate::RemoveTab { .. }
                         | WindowTopologyUpdate::UpdateIdentity(_)
                         | WindowTopologyUpdate::LairExplorerInvalidated
+                        | WindowTopologyUpdate::FloatingUpdated { .. }
                 );
             match update {
                 WindowTopologyUpdate::Apply {
@@ -11632,7 +12141,8 @@ impl App {
                             added,
                             removed,
                             focused,
-                        };
+                        }
+                        .with_endpoint(endpoint);
                         if self.tab_state.deferred_topology_updates.len()
                             < MAX_DEFERRED_TOPOLOGY_UPDATES
                         {
@@ -11652,7 +12162,7 @@ impl App {
                         }
                     } else {
                         changed |= self.apply_targeted_topology_replacement(
-                            dojo_id, layout, added, removed, focused,
+                            &endpoint, dojo_id, layout, added, removed, focused,
                         )?;
                         if let Some(diagnostics) = diagnostics() {
                             diagnostics
@@ -11672,7 +12182,9 @@ impl App {
                     let topology_revision = identity.topology_revision;
                     let dojo_id = identity.dojo_id;
                     let lair_id = identity.lair_id;
+                    let tab_key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
                     let view = match DojoTabView::from_open(
+                        endpoint.clone(),
                         identity,
                         layout,
                         panes,
@@ -11692,15 +12204,25 @@ impl App {
                             continue;
                         }
                     };
+                    self.tab_state.pending_remote_tabs.remove(&tab_key);
                     if !activate {
                         // Plan 0067 M3: an agent's Dojo joins the strip behind
                         // the active tab, which keeps its history and keyboard
                         // focus; popups and tabs never take focus.
-                        let opened = self.tab_state.tabs.open_background(DojoTab::new(
-                            lair_id,
-                            dojo_id,
-                            Some(view),
-                        ));
+                        // If a pending placeholder tab already exists for this
+                        // key, replace its value in place to preserve tab order.
+                        let opened =
+                            if let Some(existing) = self.tab_state.tabs.get_by_key_mut(&tab_key) {
+                                existing.value = Some(view);
+                                Ok(true)
+                            } else {
+                                self.tab_state.tabs.open_background(DojoTab::for_endpoint(
+                                    endpoint.clone(),
+                                    lair_id,
+                                    dojo_id,
+                                    Some(view),
+                                ))
+                            };
                         let result = opened.map(|_| ()).map_err(|error| error.to_string());
                         let _ = acknowledged.send(result);
                         if opened.is_ok() {
@@ -11717,18 +12239,27 @@ impl App {
                         }
                         continue;
                     }
-                    let previous_id = self.tab_state.active_dojo_id();
-                    self.tab_state
-                        .tabs
-                        .open_or_activate(DojoTab::new(lair_id, dojo_id, Some(view)))
-                        .map_err(anyhow::Error::from)?;
-                    anyhow::ensure!(
-                        self.tab_state.tabs.activate(previous_id),
-                        "active Dojo tab disappeared while opening another"
-                    );
+                    let previous_key = self.tab_state.active_tab_key();
+                    if let Some(existing) = self.tab_state.tabs.get_by_key_mut(&tab_key) {
+                        existing.value = Some(view);
+                    } else {
+                        self.tab_state
+                            .tabs
+                            .open_or_activate(DojoTab::for_endpoint(
+                                endpoint.clone(),
+                                lair_id,
+                                dojo_id,
+                                Some(view),
+                            ))
+                            .map_err(anyhow::Error::from)?;
+                        anyhow::ensure!(
+                            self.tab_state.tabs.activate_key(&previous_key),
+                            "active Dojo tab disappeared while opening another"
+                        );
+                    }
                     self.tab_state.session_switch_pending = false;
                     self.modal.session_picker_retry_command = None;
-                    changed |= self.activate_tab(dojo_id)?;
+                    changed |= self.activate_tab_key(&tab_key)?;
                     if explorer_target
                         .is_some_and(|target| self.explorer.finish_activation(target, true))
                     {
@@ -11743,9 +12274,10 @@ impl App {
                     dojo_id,
                     explorer_target,
                 } => {
+                    let tab_key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
                     self.tab_state.session_switch_pending = false;
                     self.modal.session_picker_retry_command = None;
-                    changed |= self.activate_tab(dojo_id)?;
+                    changed |= self.activate_tab_key(&tab_key)?;
                     if explorer_target
                         .is_some_and(|target| self.explorer.finish_activation(target, true))
                     {
@@ -11758,8 +12290,9 @@ impl App {
                     live_incarnation,
                     explorer_target,
                 } => {
+                    let tab_key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
                     self.tab_state.session_switch_pending = false;
-                    changed |= self.activate_tab(dojo_id)?;
+                    changed |= self.activate_tab_key(&tab_key)?;
                     if let Some(focus_changed) =
                         self.focus_splint_at_incarnation(splint_id, live_incarnation)
                     {
@@ -11785,7 +12318,8 @@ impl App {
                     // The topology manager waits for this acknowledgement and
                     // stops without it, so it is sent even when removing the
                     // tab here fails.
-                    let removed = self.remove_tab_locally(dojo_id);
+                    let tab_key = crate::tab::WindowTabKey::new(endpoint.clone(), dojo_id);
+                    let removed = self.remove_tab_locally_key(&tab_key);
                     let _ = acknowledged.send(());
                     changed |= removed?;
                 }
@@ -11794,13 +12328,13 @@ impl App {
                         diagnostics
                             .update_topology(identity.topology_revision, self.tab_state.tabs.len());
                     }
-                    let dojo_id = identity.dojo_id;
-                    if dojo_id == self.tab_state.active_dojo_id() {
+                    let tab_key = crate::tab::WindowTabKey::new(endpoint.clone(), identity.dojo_id);
+                    if tab_key == self.tab_state.active_tab_key() {
                         self.tab_state.active_identity = identity;
                     } else if let Some(view) = self
                         .tab_state
                         .tabs
-                        .get_mut(dojo_id)
+                        .get_by_key_mut(&tab_key)
                         .and_then(|tab| tab.value.as_mut())
                     {
                         view.identity = identity;
@@ -11864,12 +12398,69 @@ impl App {
                     changed = true;
                 }
                 WindowTopologyUpdate::LairExplorerInvalidated
-                // Wave 4 wayland-ui will handle mixed-endpoint, floating, remote status, and editor updates.
-                | WindowTopologyUpdate::Endpoint { .. }
-                | WindowTopologyUpdate::FloatingUpdated { .. }
-                | WindowTopologyUpdate::RemoteStatus { .. }
-                | WindowTopologyUpdate::RemoteTabPending { .. }
-                | WindowTopologyUpdate::ScrollbackEditorFailed(_) => {}
+                | WindowTopologyUpdate::Endpoint { .. } => {}
+                WindowTopologyUpdate::FloatingUpdated {
+                    endpoint: floating_endpoint,
+                    topology_revision,
+                    dojo_id,
+                    floating,
+                    added,
+                    removed,
+                    focused,
+                } => {
+                    changed |= self.apply_floating_updated(
+                        floating_endpoint,
+                        dojo_id,
+                        floating,
+                        added,
+                        removed,
+                        focused,
+                    )?;
+                    if let Some(diagnostics) = diagnostics() {
+                        diagnostics.update_topology(topology_revision, self.tab_state.tabs.len());
+                    }
+                }
+                WindowTopologyUpdate::RemoteStatus {
+                    endpoint: status_endpoint,
+                    status,
+                } => {
+                    self.tab_state
+                        .remote_statuses
+                        .insert(status_endpoint.clone(), status);
+                    self.presentation.full_redraw = true;
+                    changed = true;
+                }
+                WindowTopologyUpdate::RemoteTabPending {
+                    endpoint: pending_endpoint,
+                    lair_id,
+                    dojo_id,
+                    focus: _,
+                    status,
+                } => {
+                    let key = crate::tab::WindowTabKey::new(pending_endpoint.clone(), dojo_id);
+                    self.tab_state
+                        .remote_statuses
+                        .insert(pending_endpoint.clone(), status.clone());
+                    self.tab_state.pending_remote_tabs.insert(key, status);
+                    let _ = self.tab_state.tabs.open_background(DojoTab::for_endpoint(
+                        pending_endpoint,
+                        lair_id,
+                        dojo_id,
+                        None,
+                    ));
+                    self.tab_state.tab_label_cache.clear();
+                    self.presentation.full_redraw = true;
+                    changed = true;
+                }
+                WindowTopologyUpdate::ScrollbackEditorFailed(message) => {
+                    eprintln!("splinterm scrollback editor failed: {message}");
+                    if self.explorer.visible() {
+                        self.explorer
+                            .set_notice(&format!("Edit scrollback failed: {message}"));
+                        self.presentation.full_redraw = true;
+                        changed = true;
+                    }
+                }
                 WindowTopologyUpdate::AgentStatus(status) => {
                     if self.apply_window_agent_status(status) {
                         self.presentation.full_redraw = true;
@@ -12794,11 +13385,55 @@ impl App {
                         return Ok(());
                     }
                 }
-                // Wave 4 wayland-ui will handle semantic prompts, command output, and notifications.
-                WindowUpdate::PromptJumped { .. }
-                | WindowUpdate::LastCommandOutput { .. }
-                | WindowUpdate::SemanticPrompt { .. }
-                | WindowUpdate::TerminalNotification(_) => {}
+                WindowUpdate::PromptJumped { row_id } => {
+                    if let (Some(row_id), Some(snapshot)) =
+                        (row_id, self.panes.pane.snapshot.as_ref())
+                    {
+                        if self
+                            .panes
+                            .pane
+                            .scrollback_viewport
+                            .reveal_row(row_id, snapshot)
+                        {
+                            self.panes.pane.viewport_dirty = true;
+                            visual_changed = true;
+                            focused_visual_changed = true;
+                            self.presentation.full_redraw = true;
+                        } else {
+                            self.request_older_history();
+                        }
+                    }
+                }
+                WindowUpdate::LastCommandOutput { span: _, text } => {
+                    if let Some(serial) = self.input.last_input_serial {
+                        self.publish_text_to_clipboard(text, queue_handle, serial);
+                    } else if !text.is_empty() {
+                        self.panes.pane.selected_text = Some(text.into_bytes());
+                    }
+                }
+                WindowUpdate::SemanticPrompt { event } => {
+                    if let Some(snapshot) = self.panes.pane.snapshot.as_mut() {
+                        let state = snapshot.prompt_state.get_or_insert_with(Default::default);
+                        match event {
+                            splinterm_protocol::SemanticPromptEvent::PromptStart => {
+                                state.zone = splinterm_protocol::SemanticPromptZone::Prompt;
+                            }
+                            splinterm_protocol::SemanticPromptEvent::CommandStart => {
+                                state.zone = splinterm_protocol::SemanticPromptZone::Input;
+                            }
+                            splinterm_protocol::SemanticPromptEvent::OutputStart => {
+                                state.zone = splinterm_protocol::SemanticPromptZone::Output;
+                            }
+                            splinterm_protocol::SemanticPromptEvent::CommandFinished {
+                                exit_code,
+                            } => {
+                                state.zone = splinterm_protocol::SemanticPromptZone::None;
+                                state.last_exit_code = exit_code;
+                            }
+                        }
+                    }
+                }
+                WindowUpdate::TerminalNotification(_) => {}
             }
         }
         if focused_stream_lost {
@@ -13329,6 +13964,16 @@ impl App {
             (Some(timeout), Some(notice)) => Some(timeout.min(notice)),
             (timeout, _) => timeout,
         };
+        // Wake to animate indeterminate OSC 9;4 progress bars when visible.
+        let timeout = if self.has_indeterminate_progress() {
+            let tick = Duration::from_millis(50);
+            match timeout {
+                Some(current) => Some(current.min(tick)),
+                None => Some(tick),
+            }
+        } else {
+            timeout
+        };
         // Wake to count a trusted dialog's time left down.
         match (timeout, self.trusted_countdown_timeout()) {
             (Some(timeout), Some(countdown)) => Some(timeout.min(countdown)),
@@ -13513,6 +14158,15 @@ impl App {
                 self.presentation.full_redraw = true;
             }
         }
+        for pane in &mut self.panes.floating_panes {
+            if rebuild_dirty_pane_viewport_frame_with_context(
+                pane,
+                self.surface.scale_120,
+                &self.presentation.render_context,
+            )? {
+                self.presentation.full_redraw = true;
+            }
+        }
         let explorer_layout = self.take_explorer_layout();
         if let Some(layout) = &explorer_layout {
             self.presentation.explorer_visible_start = layout.visible_start;
@@ -13539,11 +14193,9 @@ impl App {
             .map_or((1, 1), |frame| (frame.cell_width(), frame.cell_height()));
         self.prepare_frame_titles(pane_layout.as_ref(), pane_cell_width, pane_cell_height)?;
         let active_splint = self.panes.focused_splint();
-        let active_rect = active_splint.and_then(|splint_id| {
-            pane_layout
-                .as_ref()
-                .and_then(|layout| layout.rect(splint_id))
-        });
+        let active_is_floating =
+            active_splint.is_some_and(|splint_id| self.is_floating_splint(splint_id));
+        let active_rect = active_splint.and_then(|splint_id| self.pane_rect_for_splint(splint_id));
         let window_geometry = if let Some(rect) = active_rect {
             Self::pane_geometry(&self.panes.pane, rect, self.surface.scale_120)
         } else {
@@ -13578,7 +14230,7 @@ impl App {
         let (width, height, stride) = window_buffer_dimensions(
             pane_layout.is_some(),
             self.tab_state.managed_tabs,
-            self.tab_state.remote_display_identity.is_some(),
+            self.active_remote_header_label().is_some(),
             (self.surface.logical_width, self.surface.logical_height),
             self.surface.scale_120,
             window_geometry,
@@ -13709,13 +14361,17 @@ impl App {
         let tab_layout = self.current_tab_strip_layout();
         let content_rect = self.content_rect();
         let content_buffer_rect = Self::buffer_rect(content_rect, self.surface.scale_120)?;
-        let active_dojo = self.tab_state.active_dojo_id();
+        let active_key = self.tab_state.active_tab_key();
         if let Some(layout) = &tab_layout {
             self.prepare_tab_strip_text(layout)?;
         }
         self.tab_state.tab_strip_layout.clone_from(&tab_layout);
         let terminal_cursor_blink = presented_cursor_visible(
-            inline_picker_open || command_palette_open || dojo_prompt_open || tab_context_menu_open,
+            inline_picker_open
+                || command_palette_open
+                || dojo_prompt_open
+                || tab_context_menu_open
+                || self.modal.quick_select.is_some(),
             self.input.cursor_blink_visible,
         );
         let terminal_keyboard_focused = self.input.keyboard_focused
@@ -13723,8 +14379,421 @@ impl App {
             && !command_palette_open
             && !dojo_prompt_open
             && !tab_context_menu_open
+            && self.modal.quick_select.is_none()
             && !self.explorer.focused();
         let backing_len = bounded_window_backing_len(width, height)?;
+        let floating_layout = self.computed_floating_layout();
+        let status_layout = self.status_bar_layout();
+        let progress_phase = self.progress_phase_millis();
+        let csd_layout = self.surface.csd.titlebar_layout(self.surface.logical_width);
+        let csd_title = csd_layout.as_ref().map(|_| {
+            self.terminal_window_title()
+                .unwrap_or_else(|| "Splinterm".to_owned())
+        });
+        let tab_progress_map: HashMap<crate::tab::WindowTabKey, crate::renderer::ProgressBarState> =
+            tab_layout
+                .as_ref()
+                .map(|layout| {
+                    layout
+                        .tabs
+                        .iter()
+                        .filter_map(|tab| {
+                            let key = tab.key();
+                            self.tab_progress_state(&key).map(|state| (key, state))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+        let reconnecting_endpoints: HashSet<crate::endpoint::EndpointId> = tab_layout
+            .as_ref()
+            .map(|layout| {
+                layout
+                    .tabs
+                    .iter()
+                    .filter(|tab| self.tab_state.endpoint_reconnecting(&tab.endpoint))
+                    .map(|tab| tab.endpoint.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        self.reconcile_sync_input();
+        let sync_target_ids: Vec<SplintId> = if self.input.sync_input.is_active() {
+            let targets: Vec<SplintId> = self
+                .sync_broadcast_targets()
+                .into_iter()
+                .map(|(id, _)| id)
+                .collect();
+            if targets.len() < 2 {
+                self.input.sync_input.disengage();
+                Vec::new()
+            } else {
+                targets
+            }
+        } else {
+            Vec::new()
+        };
+        let sync_toggle_key = {
+            let key = self
+                .input
+                .keymap
+                .primary_shortcut(ActionId::ToggleSyncInput);
+            (!key.is_empty()).then(|| key.to_owned())
+        };
+        #[cfg(feature = "gpu")]
+        if self.surface.backend.is_gpu()
+            && self.presentation.capture.is_none()
+            && self.modal.trusted_consent.is_none()
+        {
+            let hovered_url = self
+                .panes
+                .pane
+                .hovered_url
+                .as_ref()
+                .map(|(start, end, _)| ((start.row, start.column), (end.row, end.column)));
+            let mut gpu_overlay = std::mem::take(&mut self.surface.gpu_overlay);
+            gpu_overlay.resize(backing_len, 0);
+            gpu_overlay.fill(0);
+            let scale_120 = self.surface.scale_120;
+            if let Some(layout) = pane_layout.as_ref()
+                && let Some(frame) = &self.panes.pane.snapshot_frame
+            {
+                paint_pane_chrome(
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    layout,
+                    active_splint,
+                    self.presentation.theme,
+                    frame.cell_width(),
+                    frame.cell_height(),
+                    scale_120,
+                    &self.presentation.frame_titles,
+                )?;
+            }
+            Self::paint_tiled_progress_bars_parts(
+                &self.panes,
+                self.presentation.theme,
+                scale_120,
+                progress_phase,
+                content_rect,
+                &mut gpu_overlay,
+                width,
+                height,
+                pane_layout.as_ref(),
+            )?;
+            if let Some(floating_layout) = floating_layout.as_ref() {
+                let palette = chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup);
+                for geom in &floating_layout.panes {
+                    let panel = Self::buffer_rect(geom.allocation, scale_120)?;
+                    let title = self
+                        .panes
+                        .floating
+                        .iter()
+                        .find(|item| item.splint.id == geom.splint_id)
+                        .map_or("scratchpad", |item| {
+                            if item.splint.title.is_empty() {
+                                "scratchpad"
+                            } else {
+                                item.splint.title.as_str()
+                            }
+                        })
+                        .to_owned();
+                    let _ = crate::renderer::paint_floating_pane_frame(
+                        &mut self.presentation.floating_text_cache,
+                        &self.presentation.render_context,
+                        &mut gpu_overlay,
+                        width,
+                        height,
+                        panel,
+                        scale_120,
+                        self.presentation.renderer_generation,
+                        palette,
+                        crate::renderer::FloatingPaneFrame {
+                            title: &title,
+                            focused: active_splint == Some(geom.splint_id),
+                            right_label: Some("floating"),
+                            legend: &[],
+                        },
+                    )?;
+                }
+            }
+            if let (Some(csd_layout), Some(title)) = (csd_layout, csd_title.as_deref()) {
+                csd::paint_csd_titlebar(
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    csd_layout,
+                    scale_120,
+                    self.presentation.theme,
+                    self.input.keyboard_focused,
+                    title,
+                    &self.presentation.render_context,
+                )?;
+            }
+            if let Some(layout) = tab_layout.as_ref() {
+                Self::paint_tab_strip_mixed(
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    layout,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    self.presentation.theme,
+                    self.tab_state.agent.colors(),
+                    &active_key,
+                    |key| self.tab_state.tab_label_cache.get(key),
+                    |key| tab_progress_map.get(key).copied(),
+                    |ep| reconnecting_endpoints.contains(ep),
+                    &mut self.tab_state.pill_text_cache,
+                    &self.presentation.render_context,
+                    self.tab_state.tab_close_text.as_ref().map(|(_, text)| text),
+                    self.tab_state.tab_new_text.as_ref().map(|(_, text)| text),
+                    self.tab_state
+                        .remote_host_clipped
+                        .as_ref()
+                        .map(|cached| &cached.text),
+                    tabs::tab_strip_shows_border(
+                        self.presentation.tab_strip_border,
+                        self.tab_state.managed_tabs,
+                        self.tab_state.tab_strip_visible,
+                    )
+                    .then_some((pane_cell_width, pane_cell_height)),
+                )?;
+            }
+            let _ = Self::paint_status_bar_parts(
+                status_layout,
+                &self.panes,
+                &self.tab_state,
+                &self.presentation,
+                &self.modal,
+                self.input.sync_input.is_active(),
+                scale_120,
+                &mut gpu_overlay,
+                width,
+                height,
+            )?;
+            if let Some(layout) = explorer_layout.as_ref() {
+                let rows = self.explorer.rows();
+                let agents = self.explorer.agent_rows();
+                paint_lair_explorer(
+                    &mut self.presentation.explorer_text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    layout,
+                    crate::renderer::lair_explorer_palette(
+                        self.presentation.theme,
+                        self.tab_state.agent.colors(),
+                    ),
+                    &rows,
+                    self.explorer.tree_selected(),
+                    (&agents, self.explorer.agent_selected()),
+                    self.explorer.query(),
+                    self.explorer.status_message(),
+                    self.explorer.focused(),
+                    self.explorer.filter(),
+                    self.explorer.search_active(),
+                    self.presentation.explorer_current_marker,
+                )?;
+                Self::paint_explorer_endpoint_sections_parts(
+                    &self.explorer,
+                    &mut self.tab_state,
+                    &self.presentation,
+                    scale_120,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    layout,
+                )?;
+            }
+            let _ = Self::paint_sync_overlays_parts(
+                &mut self.presentation,
+                &sync_target_ids,
+                active_splint,
+                sync_toggle_key.as_deref(),
+                scale_120,
+                &mut gpu_overlay,
+                width,
+                height,
+                pane_layout.as_ref(),
+                content_buffer_rect,
+                None,
+            )?;
+            let _ = Self::paint_remote_reconnect_banner_parts(
+                &mut self.tab_state,
+                &self.presentation,
+                scale_120,
+                &mut gpu_overlay,
+                width,
+                height,
+                content_rect,
+            )?;
+            Self::paint_quick_select_overlay_parts(
+                self.modal.quick_select.as_ref(),
+                &mut self.presentation,
+                scale_120,
+                &mut gpu_overlay,
+                width,
+                height,
+                window_geometry.as_ref(),
+            )?;
+            if let Some(input) = self.panes.pane.search.input.as_ref()
+                && let Some(terminal) = search_paint_rect(content_rect, explorer_layout.as_ref())
+            {
+                let terminal = Self::buffer_rect(terminal, scale_120)?;
+                paint_search_overlay(
+                    &mut self.presentation.search_text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    terminal,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup),
+                    SearchStrip {
+                        input: input.text(),
+                        searched_query: &self.panes.pane.search.query,
+                        matches: self.panes.pane.search.matches.len(),
+                        selected: self.panes.pane.search.selected,
+                        searching: self.panes.pane.search.searching,
+                        pending: self.panes.pane.search.in_flight > 0,
+                    },
+                    self.input.keyboard_focused,
+                )?;
+                if let Some(panel) = search_overlay_panel(terminal, scale_120) {
+                    Self::paint_search_mode_indicator_parts(
+                        self.panes.pane.search.case_sensitive,
+                        self.panes.pane.search.mode,
+                        &self.presentation,
+                        scale_120,
+                        &mut gpu_overlay,
+                        width,
+                        height,
+                        panel,
+                    );
+                }
+            }
+            if let (Some(layout), Some(picker)) =
+                (picker_layout.as_ref(), self.modal.session_picker.as_ref())
+            {
+                paint_session_picker(
+                    &mut self.modal.session_picker_text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    content_rect,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    layout,
+                    chrome_panel_palette(self.presentation.theme, ChromeSurface::Menu),
+                    picker,
+                    picker
+                        .purpose()
+                        .unwrap_or(session_picker_purpose(self.modal.selector_kind)),
+                    self.modal.session_picker_pressed,
+                    self.input.keyboard_focused,
+                )?;
+            }
+            if let (Some(layout), Some(palette)) = (
+                command_palette_layout.as_ref(),
+                self.modal.command_palette.as_ref(),
+            ) {
+                paint_command_palette(
+                    &mut self.modal.command_palette_text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    content_rect,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    layout,
+                    chrome_panel_palette(self.presentation.theme, ChromeSurface::Menu),
+                    palette,
+                    &self.input.keymap,
+                    self.modal.command_palette_pressed,
+                    self.input.keyboard_focused,
+                    if let Some(access) = self.modal.agent_access.as_ref() {
+                        PaletteBody::AgentAccess(access)
+                    } else if let Some(help) = self.modal.binding_help.as_ref() {
+                        PaletteBody::BindingHelp(help)
+                    } else {
+                        PaletteBody::Commands
+                    },
+                )?;
+            }
+            if let (Some(layout), Some(prompt)) =
+                (dojo_prompt_layout.as_ref(), self.modal.dojo_prompt.as_ref())
+            {
+                paint_dojo_prompt(
+                    &mut self.modal.dojo_prompt_text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    content_rect,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    layout,
+                    chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup),
+                    prompt,
+                    self.input.keyboard_focused,
+                )?;
+            }
+            if let (Some(layout), Some(menu)) = (
+                tab_context_menu_layout.as_ref(),
+                self.modal.tab_context_menu.as_ref(),
+            ) {
+                paint_tab_context_menu(
+                    &mut self.modal.tab_context_menu_text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    layout,
+                    chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup),
+                    menu,
+                    self.modal.tab_context_menu_pressed,
+                    self.input.keyboard_focused,
+                )?;
+            }
+            let gpu_handled = self.try_present_gpu_frame(
+                width,
+                height,
+                pane_layout.as_ref(),
+                window_geometry.as_ref(),
+                active_rect,
+                terminal_cursor_blink,
+                terminal_keyboard_focused,
+                resolved_selection,
+                hovered_url,
+                Some(&gpu_overlay),
+            )?;
+            self.surface.gpu_overlay = gpu_overlay;
+            if gpu_handled {
+                self.modal.command_palette_layout = command_palette_layout;
+                self.modal.dojo_prompt_layout = dojo_prompt_layout;
+                self.modal.tab_context_menu_layout = tab_context_menu_layout;
+                self.presentation.full_redraw = false;
+                self.panes.pane.raster_dirty_rows.fill(false);
+                self.panes.pane.surface_dirty_rows.fill(false);
+                self.panes.pane.pending_scrolls.clear();
+                self.panes.dirty_inactive_panes.clear();
+                if let Some(diagnostics) = diagnostics() {
+                    diagnostics.mark_window_mapped();
+                }
+                if let Some(mapped) = self.surface.mapped_notify.take() {
+                    let _ = mapped.send(());
+                }
+                return Ok(());
+            }
+        }
         let choice = choose_draw_buffer(self.surface.buffers.len(), |index| {
             self.surface
                 .pool
@@ -13844,20 +14913,22 @@ impl App {
                             CursorPresentation::INACTIVE_PANE,
                         );
                     }
-                    paint_snapshot_region_presented(
-                        &mut self.surface.backing,
-                        width,
-                        height,
-                        frame,
-                        geometry,
-                        Self::buffer_rect(
-                            active_rect.context("active pane rectangle")?,
-                            self.surface.scale_120,
-                        )?,
-                        terminal_cursor_blink,
-                        self.presentation.cursor_style,
-                        CursorPresentation::for_keyboard_focus(terminal_keyboard_focused),
-                    );
+                    if !active_is_floating {
+                        paint_snapshot_region_presented(
+                            &mut self.surface.backing,
+                            width,
+                            height,
+                            frame,
+                            geometry,
+                            Self::buffer_rect(
+                                active_rect.context("active pane rectangle")?,
+                                self.surface.scale_120,
+                            )?,
+                            terminal_cursor_blink,
+                            self.presentation.cursor_style,
+                            CursorPresentation::for_keyboard_focus(terminal_keyboard_focused),
+                        );
+                    }
                 } else {
                     paint_snapshot_presented(
                         &mut self.surface.backing,
@@ -13957,7 +15028,12 @@ impl App {
                 || dojo_prompt_open
                 || tab_context_menu_open
                 || explorer_layout.is_some()
-                || self.panes.pane.search.input.is_some();
+                || self.panes.pane.search.input.is_some()
+                || self.modal.quick_select.is_some()
+                || !self.panes.floating.is_empty()
+                || self.input.sync_input.is_active()
+                || self.surface.csd.titlebar_height() > 0
+                || status_layout.is_some();
             let full_backing_sync =
                 self.presentation.full_redraw || capture_image_count > 0 || backing_scroll_changed;
             for buffer in &mut self.surface.buffers {
@@ -13980,28 +15056,38 @@ impl App {
                 window_geometry.as_ref(),
                 &stale,
             );
-            paint_snapshot_overlays(
-                canvas,
-                width,
-                height,
-                frame,
-                geometry,
-                SnapshotOverlays {
-                    selection,
-                    hovered_url,
-                    dirty_rows: None,
-                    focused: terminal_keyboard_focused,
-                    selection_color: self.presentation.theme.selection,
-                    selection_foreground: self.presentation.theme.selection_foreground,
-                    url_color: self.presentation.theme.url,
-                    accent_color: self.presentation.theme.roles.accent,
-                    search_match: self
-                        .panes
-                        .pane
-                        .search
-                        .selects_current_match(self.panes.pane.selection),
-                },
-            );
+            if !active_is_floating {
+                paint_snapshot_overlays(
+                    canvas,
+                    width,
+                    height,
+                    frame,
+                    geometry,
+                    SnapshotOverlays {
+                        selection,
+                        hovered_url,
+                        dirty_rows: None,
+                        focused: terminal_keyboard_focused,
+                        selection_color: self.presentation.theme.selection,
+                        selection_foreground: self.presentation.theme.selection_foreground,
+                        url_color: self.presentation.theme.url,
+                        accent_color: self.presentation.theme.roles.accent,
+                        search_match: self
+                            .panes
+                            .pane
+                            .search
+                            .selects_current_match(self.panes.pane.selection),
+                    },
+                );
+                Self::paint_block_selection_overlay_parts(
+                    &self.panes,
+                    self.presentation.theme,
+                    canvas,
+                    width,
+                    height,
+                    geometry,
+                );
+            }
             if let Some(layout) = pane_layout.as_ref() {
                 paint_pane_chrome(
                     canvas,
@@ -14016,6 +15102,32 @@ impl App {
                     &self.presentation.frame_titles,
                 )?;
             }
+            Self::paint_tiled_progress_bars_parts(
+                &self.panes,
+                self.presentation.theme,
+                self.surface.scale_120,
+                progress_phase,
+                content_rect,
+                canvas,
+                width,
+                height,
+                pane_layout.as_ref(),
+            )?;
+            let floating_bounds = Self::paint_floating_panes_parts(
+                &self.panes,
+                &mut self.presentation,
+                floating_layout.as_ref(),
+                self.surface.scale_120,
+                progress_phase,
+                canvas,
+                width,
+                height,
+                terminal_cursor_blink,
+                terminal_keyboard_focused,
+                selection,
+                hovered_url,
+            )?;
+            self.presentation.painted_floating_bounds = floating_bounds;
             if let Some(status) = history_overlay_status(
                 &self.panes.pane.scrollback_viewport,
                 self.panes.pane.snapshot.as_ref(),
@@ -14046,6 +15158,15 @@ impl App {
                     TrustedConsentColors::from_theme(self.presentation.theme),
                     proceed_enabled,
                 );
+                Self::paint_remote_consent_badge_parts(
+                    self.modal.trusted_consent.is_some(),
+                    &mut self.tab_state,
+                    &self.presentation,
+                    self.surface.scale_120,
+                    canvas,
+                    width,
+                    height,
+                )?;
             }
             if full_transient_canvas_content {
                 self.surface.buffers[buffer_index].stale.mark_full();
@@ -14078,17 +15199,36 @@ impl App {
         } else {
             anyhow::bail!("window has no prepared renderer content");
         }
+        if let (Some(csd_layout), Some(title)) = (csd_layout, csd_title.as_deref()) {
+            csd::paint_csd_titlebar(
+                canvas,
+                width,
+                height,
+                csd_layout,
+                self.surface.scale_120,
+                self.presentation.theme,
+                self.input.keyboard_focused,
+                title,
+                &self.presentation.render_context,
+            )?;
+            self.surface.buffers[buffer_index].stale.mark_full();
+        }
         if let Some(layout) = tab_layout.as_ref() {
-            Self::paint_tab_strip(
+            Self::paint_tab_strip_mixed(
                 canvas,
                 width,
                 height,
                 layout,
                 self.surface.scale_120,
+                self.presentation.renderer_generation,
                 self.presentation.theme,
                 self.tab_state.agent.colors(),
-                active_dojo,
-                &self.tab_state.tab_label_cache,
+                &active_key,
+                |key| self.tab_state.tab_label_cache.get(key),
+                |key| tab_progress_map.get(key).copied(),
+                |ep| reconnecting_endpoints.contains(ep),
+                &mut self.tab_state.pill_text_cache,
+                &self.presentation.render_context,
                 self.tab_state.tab_close_text.as_ref().map(|(_, text)| text),
                 self.tab_state.tab_new_text.as_ref().map(|(_, text)| text),
                 self.tab_state
@@ -14102,6 +15242,20 @@ impl App {
                 )
                 .then_some((pane_cell_width, pane_cell_height)),
             )?;
+            self.surface.buffers[buffer_index].stale.mark_full();
+        }
+        if Self::paint_status_bar_parts(
+            status_layout,
+            &self.panes,
+            &self.tab_state,
+            &self.presentation,
+            &self.modal,
+            self.input.sync_input.is_active(),
+            self.surface.scale_120,
+            canvas,
+            width,
+            height,
+        )? {
             self.surface.buffers[buffer_index].stale.mark_full();
         }
         // The agent spinner moves only for a working row this draw shows.
@@ -14134,6 +15288,16 @@ impl App {
                 self.explorer.filter(),
                 self.explorer.search_active(),
                 self.presentation.explorer_current_marker,
+            )?;
+            Self::paint_explorer_endpoint_sections_parts(
+                &self.explorer,
+                &mut self.tab_state,
+                &self.presentation,
+                self.surface.scale_120,
+                canvas,
+                width,
+                height,
+                layout,
             )?;
             self.surface.buffers[buffer_index].stale.mark_full();
         }
@@ -14234,7 +15398,62 @@ impl App {
                     },
                     self.input.keyboard_focused,
                 )?;
+                if let Some(panel) = search_overlay_panel(terminal, self.surface.scale_120) {
+                    Self::paint_search_mode_indicator_parts(
+                        self.panes.pane.search.case_sensitive,
+                        self.panes.pane.search.mode,
+                        &self.presentation,
+                        self.surface.scale_120,
+                        canvas,
+                        width,
+                        height,
+                        panel,
+                    );
+                }
             }
+            self.surface.buffers[buffer_index].stale.mark_full();
+        }
+        // Synchronize-panes border tints + broadcast warning banner, remote
+        // reconnect banner, and Quick-Select hint badges.
+        let sync_avoid = self.handoff.painted_banner.or(search_panel);
+        self.presentation.painted_sync_banner = Self::paint_sync_overlays_parts(
+            &mut self.presentation,
+            &sync_target_ids,
+            active_splint,
+            sync_toggle_key.as_deref(),
+            self.surface.scale_120,
+            canvas,
+            width,
+            height,
+            pane_layout.as_ref(),
+            content_buffer_rect,
+            sync_avoid,
+        )?;
+        if self.presentation.painted_sync_banner.is_some() {
+            self.surface.buffers[buffer_index].stale.mark_full();
+        }
+        self.presentation.painted_remote_banner = Self::paint_remote_reconnect_banner_parts(
+            &mut self.tab_state,
+            &self.presentation,
+            self.surface.scale_120,
+            canvas,
+            width,
+            height,
+            content_rect,
+        )?;
+        if self.presentation.painted_remote_banner.is_some() {
+            self.surface.buffers[buffer_index].stale.mark_full();
+        }
+        if self.modal.quick_select.is_some() {
+            Self::paint_quick_select_overlay_parts(
+                self.modal.quick_select.as_ref(),
+                &mut self.presentation,
+                self.surface.scale_120,
+                canvas,
+                width,
+                height,
+                window_geometry.as_ref(),
+            )?;
             self.surface.buffers[buffer_index].stale.mark_full();
         }
         // The upgrade banner: inside the terminal area, below the tab strip,
@@ -16914,6 +18133,7 @@ mod tests {
         let (updates, update_receiver) = tokio::sync::mpsc::channel(1);
         let (commands, mut command_receiver) = tokio::sync::mpsc::channel(1);
         let mut view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::Local,
             WindowDojoIdentity {
                 topology_revision: TopologyRevision::new(1),
                 lair_id: LairId::new(),
@@ -16972,6 +18192,7 @@ mod tests {
             let (updates, update_receiver) = tokio::sync::mpsc::channel(1);
             let (commands, _command_receiver) = tokio::sync::mpsc::channel(1);
             let mut view = DojoTabView::from_open(
+                crate::endpoint::EndpointId::Local,
                 WindowDojoIdentity {
                     topology_revision: TopologyRevision::new(1),
                     lair_id: LairId::new(),
@@ -17045,6 +18266,7 @@ mod tests {
         let (_updates, update_receiver) = tokio::sync::mpsc::channel(1);
         let (commands, mut command_receiver) = tokio::sync::mpsc::channel(8);
         let mut view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::Local,
             WindowDojoIdentity {
                 topology_revision: TopologyRevision::new(1),
                 lair_id: LairId::new(),
@@ -17161,6 +18383,7 @@ mod tests {
         let (_second_updates, second_update_receiver) = tokio::sync::mpsc::channel(1);
         let (second_commands, mut second_command_receiver) = tokio::sync::mpsc::channel(1);
         let mut view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::Local,
             WindowDojoIdentity {
                 topology_revision: TopologyRevision::new(1),
                 lair_id: LairId::new(),
@@ -17260,6 +18483,7 @@ mod tests {
         let lair_id = LairId::new();
         let dojo_id = DojoId::new();
         let view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::Local,
             WindowDojoIdentity {
                 topology_revision: TopologyRevision::new(1),
                 lair_id,
@@ -19587,6 +20811,7 @@ mod tests {
         let (_updates, update_receiver) = tokio::sync::mpsc::channel(1);
         let (commands, mut command_receiver) = tokio::sync::mpsc::channel(2);
         let view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::Local,
             WindowDojoIdentity {
                 topology_revision: TopologyRevision::new(1),
                 lair_id: LairId::new(),
@@ -21410,10 +22635,7 @@ mod tests {
             row_id: 7,
             column,
         };
-        let exact = Selection {
-            anchor: endpoint(3, 2),
-            end: endpoint(3, 5),
-        };
+        let exact = Selection::character(endpoint(3, 2), endpoint(3, 5));
         let mut search = SearchUiState {
             page_generation: 3,
             ..SearchUiState::default()
@@ -21430,17 +22652,11 @@ mod tests {
         assert!(search.selects_current_match(Some(exact)));
         assert!(!search.selects_current_match(None));
         // Another history generation.
-        let stale = Selection {
-            anchor: endpoint(2, 2),
-            end: endpoint(2, 5),
-        };
+        let stale = Selection::character(endpoint(2, 2), endpoint(2, 5));
         assert!(!search.selects_current_match(Some(stale)));
         // A column off by one at either end.
         for (anchor, end) in [(1, 5), (3, 5), (2, 4), (2, 6)] {
-            let off = Selection {
-                anchor: endpoint(3, anchor),
-                end: endpoint(3, end),
-            };
+            let off = Selection::character(endpoint(3, anchor), endpoint(3, end));
             assert!(!search.selects_current_match(Some(off)), "{anchor}..{end}");
         }
         // Another row, or the alternate screen.
@@ -21505,20 +22721,20 @@ mod tests {
         view.visible_rows[0].cells[3].content = " ".to_owned();
         view.visible_rows[1].cells[0].content = "B".to_owned();
         view.visible_rows[1].cells[1].content = "C".to_owned();
-        let selection = Selection {
-            anchor: SelectionEndpoint {
+        let selection = Selection::character(
+            SelectionEndpoint {
                 active_screen: ActiveScreen::Normal,
                 history_generation: 1,
                 row_id: 2,
                 column: 1,
             },
-            end: SelectionEndpoint {
+            SelectionEndpoint {
                 active_screen: ActiveScreen::Normal,
                 history_generation: 1,
                 row_id: 1,
                 column: 0,
             },
-        };
+        );
         assert_eq!(
             selection_text(&view, &view.visible_rows, selection).as_deref(),
             Some("A界\nBC")
@@ -21541,20 +22757,20 @@ mod tests {
         state.visible_rows = vec![blank_row(1), blank_row(1)];
         state.visible_rows[0].row_id = Some(10);
         state.visible_rows[1].row_id = Some(11);
-        let selection = Selection {
-            anchor: SelectionEndpoint {
+        let selection = Selection::character(
+            SelectionEndpoint {
                 active_screen: ActiveScreen::Normal,
                 history_generation: 1,
                 row_id: 10,
                 column: 0,
             },
-            end: SelectionEndpoint {
+            SelectionEndpoint {
                 active_screen: ActiveScreen::Normal,
                 history_generation: 1,
                 row_id: 11,
                 column: 0,
             },
-        };
+        );
         assert!(selection_is_retained(
             &state,
             &state.visible_rows,
@@ -21614,10 +22830,7 @@ mod tests {
             row_id,
             column,
         };
-        let selection = Selection {
-            anchor: endpoint(1, 0),
-            end: endpoint(6, 1),
-        };
+        let selection = Selection::character(endpoint(1, 0), endpoint(6, 1));
         assert_eq!(
             selection_text(&state, &held, selection).as_deref(),
             Some("h1\ns1\ns2")
@@ -21662,10 +22875,7 @@ mod tests {
             column,
         };
         let last = u64::try_from(texts.len()).unwrap();
-        let selection = Selection {
-            anchor: endpoint(1, 0),
-            end: endpoint(last, columns - 1),
-        };
+        let selection = Selection::character(endpoint(1, 0), endpoint(last, columns - 1));
         selection_text(&state, &state.visible_rows, selection).expect("rows resolve")
     }
 
@@ -21724,20 +22934,20 @@ mod tests {
             .collect::<Vec<_>>();
         state.scrollback_rows = rows[..40].to_vec();
         state.visible_rows = rows[40..].to_vec();
-        let selection = Selection {
-            anchor: SelectionEndpoint {
+        let selection = Selection::character(
+            SelectionEndpoint {
                 active_screen: ActiveScreen::Normal,
                 history_generation: 1,
                 row_id: 1,
                 column: 0,
             },
-            end: SelectionEndpoint {
+            SelectionEndpoint {
                 active_screen: ActiveScreen::Normal,
                 history_generation: 1,
                 row_id: 48,
                 column: 0,
             },
-        };
+        );
         let copied = selection_text(&state, &state.visible_rows, selection)
             .expect("loaded endpoints resolve");
         assert_eq!(copied.lines().count(), 48);

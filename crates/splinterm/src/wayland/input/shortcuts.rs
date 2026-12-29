@@ -1178,7 +1178,6 @@ mod tests {
                 ActionId::ClipboardCopy
                 | ActionId::ClipboardPaste
                 | ActionId::ClipboardSaveImage => "clipboard route",
-                // Wave 4 wayland-ui will wire full dispatch routes for 0.4.0 actions.
                 ActionId::SwapPanePrev
                 | ActionId::SwapPaneNext
                 | ActionId::RotateDojoForward
@@ -1186,17 +1185,17 @@ mod tests {
                 | ActionId::TransposeSplit
                 | ActionId::EqualizeDojo
                 | ActionId::BreakPaneToDojo
-                | ActionId::JoinPaneIntoDojo
-                | ActionId::ToggleScratchpad
+                | ActionId::JoinPaneIntoDojo => "layout surgery route",
+                ActionId::ToggleScratchpad
                 | ActionId::NewFloatingPane
-                | ActionId::CloseFloatingPane
-                | ActionId::ToggleSyncInput
-                | ActionId::PreviousPrompt
+                | ActionId::CloseFloatingPane => "floating scratchpad route",
+                ActionId::ToggleSyncInput => "sync input route",
+                ActionId::PreviousPrompt
                 | ActionId::NextPrompt
-                | ActionId::CopyLastCommandOutput
-                | ActionId::QuickSelectHints
-                | ActionId::EditScrollback
-                | ActionId::OpenRemoteTab => "Wave 4 wayland-ui route",
+                | ActionId::CopyLastCommandOutput => "semantic prompt route",
+                ActionId::QuickSelectHints => "quick-select hint modal route",
+                ActionId::EditScrollback => "scrollback editor route",
+                ActionId::OpenRemoteTab => "mixed remote tab route",
             };
             assert!(!route.is_empty(), "{}", action.config_name());
         }

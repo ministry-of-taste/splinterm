@@ -252,6 +252,8 @@ pub(super) fn terminal_update_changes_visible_content(update: &TerminalUpdate) -
         || update.active_screen.is_some()
         || update.scrollback.is_some()
         || update.images.is_some()
+        || update.progress.is_some()
+        || update.cwd.is_some()
 }
 
 pub(super) fn terminal_update_full_frame_reasons(
@@ -626,6 +628,22 @@ fn apply_terminal_update_holding(
     };
     if let Some(images) = update.images {
         snapshot.images = Some(images);
+    }
+    if let Some(prompt_state) = update.prompt_state {
+        snapshot.prompt_state = Some(prompt_state);
+    }
+    if let Some(cwd) = update.cwd {
+        snapshot.cwd = Some(cwd);
+    }
+    if let Some(progress) = update.progress {
+        snapshot.progress = if progress.is_hidden() {
+            None
+        } else {
+            Some(progress)
+        };
+    }
+    if let Some(hyperlinks) = update.hyperlinks {
+        snapshot.hyperlinks = hyperlinks;
     }
     snapshot.revision = update.revision;
     Ok(applied)

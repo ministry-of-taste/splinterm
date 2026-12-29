@@ -6,7 +6,18 @@ use super::{
     logical_extent_to_buffer, pane_stream_has_terminal_notice, premultiplied_theme_rgba,
     rect_contains, sanitized_tab_label,
 };
-use crate::theme::{ChromeTint, ChromeTints};
+use crate::{
+    chrome_template::{ChromeTemplate, TemplateContext},
+    endpoint::EndpointId,
+    remote_session::RemoteSessionStatus,
+    renderer::{
+        ProgressBarEdge, ProgressBarPalette, ProgressBarState, RemoteOriginPill,
+        RemoteOriginPillPalette, SessionPickerTextCache, paint_progress_bar,
+        paint_remote_origin_pill,
+    },
+    tab::WindowTabKey,
+    theme::{ChromeTint, ChromeTints},
+};
 
 /// Install new streams for durable IDs that were retired and added in one update.
 /// Shared by visible and hidden tabs; preserve pane positions and logical focus.
@@ -114,11 +125,37 @@ pub(super) enum TabHitTarget {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum TabKeyHitTarget {
+    Activate(WindowTabKey),
+    Close(WindowTabKey),
+    New,
+}
+
+impl TabKeyHitTarget {
+    pub(super) fn context_target(self) -> Option<WindowTabKey> {
+        match self {
+            Self::Activate(key) | Self::Close(key) => Some(key),
+            Self::New => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct VisibleTabLayout {
+    pub(super) endpoint: EndpointId,
     pub(super) dojo_id: DojoId,
     pub(super) rect: Rect,
+    /// Reserved fixed-position space on the left of a remote tab for its
+    /// unforgeable `RemoteOriginPill` badge; `None` for local tabs.
+    pub(super) pill_rect: Option<Rect>,
     pub(super) label_rect: Rect,
     pub(super) close_rect: Rect,
+}
+
+impl VisibleTabLayout {
+    pub(super) fn key(&self) -> WindowTabKey {
+        WindowTabKey::new(self.endpoint.clone(), self.dojo_id)
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -129,25 +166,36 @@ pub(super) struct TabStripLayout {
     pub(super) host_rect: Option<Rect>,
 }
 
-/// Lays out a strip `height` logical px tall: each tab's close control and the
-/// trailing new-tab control are square at the strip height, as the 34 px
-/// strip's were, and every hit target spans the strip's full height.
+/// Lays out a strip `height` logical px tall for local tabs (legacy helper).
+#[cfg(test)]
 pub(super) fn tab_strip_layout(
     width: u32,
     height: u32,
     dojo_ids: &[DojoId],
     active: usize,
 ) -> Option<TabStripLayout> {
-    if width == 0 || dojo_ids.is_empty() || active >= dojo_ids.len() {
+    let keys: Vec<WindowTabKey> = dojo_ids.iter().copied().map(WindowTabKey::local).collect();
+    tab_strip_layout_keys(width, height, &keys, active)
+}
+
+/// Lays out a mixed local+remote tab strip `height` logical px tall, reserving
+/// fixed-position, non-overridable pill space on every remote tab.
+pub(super) fn tab_strip_layout_keys(
+    width: u32,
+    height: u32,
+    keys: &[WindowTabKey],
+    active: usize,
+) -> Option<TabStripLayout> {
+    if width == 0 || keys.is_empty() || active >= keys.len() {
         return None;
     }
     let action_width = height;
     let new_width = action_width.min((width / 4).max(u32::from(width > 0)));
     let tab_space = width.saturating_sub(new_width);
     let capacity = usize::try_from((tab_space / TAB_MIN_LOGICAL_WIDTH).max(1)).unwrap_or(1);
-    let visible_count = dojo_ids.len().min(capacity);
+    let visible_count = keys.len().min(capacity);
     let mut start = active.saturating_sub(visible_count / 2);
-    start = start.min(dojo_ids.len().saturating_sub(visible_count));
+    start = start.min(keys.len().saturating_sub(visible_count));
     let tab_width = if visible_count == 0 {
         0
     } else {
@@ -155,24 +203,56 @@ pub(super) fn tab_strip_layout(
     };
     let mut tabs = Vec::with_capacity(visible_count);
     let mut x = 0;
-    for dojo_id in dojo_ids.iter().skip(start).take(visible_count).copied() {
+    for key in keys.iter().skip(start).take(visible_count) {
         let remaining = tab_space.saturating_sub(x);
         let width = tab_width.min(remaining);
         let close_width = action_width.min((width / 3).max(u32::from(width > 1)));
         let label_space = width.saturating_sub(close_width);
         let label_inset = tab_label_logical_inset(height).min(label_space / 4);
+        let (pill_rect, label_x, label_width) = if let Some(profile) = key.endpoint.remote_profile()
+        {
+            let profile_chars = u32::try_from(profile.chars().count().clamp(3, 12)).unwrap_or(8);
+            let desired_pill = profile_chars
+                .saturating_mul(7)
+                .saturating_add(14)
+                .min(label_space / 2);
+            let pill_x = x.saturating_add(label_inset.min(4));
+            let pill_gap = 4_u32.min(label_space.saturating_sub(desired_pill));
+            let label_start = pill_x.saturating_add(desired_pill).saturating_add(pill_gap);
+            let label_end = x
+                .saturating_add(label_space)
+                .saturating_sub(label_inset / 2);
+            (
+                Some(Rect {
+                    x: pill_x,
+                    y: 0,
+                    width: desired_pill,
+                    height,
+                }),
+                label_start,
+                label_end.saturating_sub(label_start),
+            )
+        } else {
+            (
+                None,
+                x.saturating_add(label_inset),
+                label_space.saturating_sub(label_inset.saturating_mul(2)),
+            )
+        };
         tabs.push(VisibleTabLayout {
-            dojo_id,
+            endpoint: key.endpoint.clone(),
+            dojo_id: key.dojo_id,
             rect: Rect {
                 x,
                 y: 0,
                 width,
                 height,
             },
+            pill_rect,
             label_rect: Rect {
-                x: x.saturating_add(label_inset),
+                x: label_x,
                 y: 0,
-                width: label_space.saturating_sub(label_inset.saturating_mul(2)),
+                width: label_width,
                 height,
             },
             close_rect: Rect {
@@ -205,11 +285,25 @@ pub(super) fn tab_strip_layout(
 /// Moves a tab strip laid out from the Window's left edge right by `left`
 /// logical px, so it begins beside a full-height Explorer. Every hit target
 /// moves with it.
-pub(super) fn offset_tab_strip_layout(mut layout: TabStripLayout, left: u32) -> TabStripLayout {
-    if left == 0 {
+#[cfg(test)]
+pub(super) fn offset_tab_strip_layout(layout: TabStripLayout, left: u32) -> TabStripLayout {
+    offset_tab_strip_layout_xy(layout, left, 0)
+}
+
+/// Moves a tab strip by `(left, top)` logical px (e.g. beside a full-height
+/// Explorer and below a GNOME CSD fallback titlebar).
+pub(super) fn offset_tab_strip_layout_xy(
+    mut layout: TabStripLayout,
+    left: u32,
+    top: u32,
+) -> TabStripLayout {
+    if left == 0 && top == 0 {
         return layout;
     }
-    let shift = |rect: &mut Rect| rect.x = rect.x.saturating_add(left);
+    let shift = |rect: &mut Rect| {
+        rect.x = rect.x.saturating_add(left);
+        rect.y = rect.y.saturating_add(top);
+    };
     shift(&mut layout.rect);
     shift(&mut layout.new_rect);
     if let Some(host) = layout.host_rect.as_mut() {
@@ -217,6 +311,9 @@ pub(super) fn offset_tab_strip_layout(mut layout: TabStripLayout, left: u32) -> 
     }
     for tab in &mut layout.tabs {
         shift(&mut tab.rect);
+        if let Some(pill) = tab.pill_rect.as_mut() {
+            shift(pill);
+        }
         shift(&mut tab.label_rect);
         shift(&mut tab.close_rect);
     }
@@ -225,10 +322,22 @@ pub(super) fn offset_tab_strip_layout(mut layout: TabStripLayout, left: u32) -> 
 
 /// The remote tag owns its entire region, including in hidden-tab/observer windows.
 /// Reducing the tab layout's input width keeps every existing action out of the tag.
+#[cfg(test)]
 fn remote_header_layout(
     width: u32,
     height: u32,
     dojo_ids: &[DojoId],
+    active: usize,
+    host_width: u32,
+) -> Option<TabStripLayout> {
+    let keys: Vec<WindowTabKey> = dojo_ids.iter().copied().map(WindowTabKey::local).collect();
+    remote_header_layout_keys(width, height, &keys, active, host_width)
+}
+
+fn remote_header_layout_keys(
+    width: u32,
+    height: u32,
+    keys: &[WindowTabKey],
     active: usize,
     host_width: u32,
 ) -> Option<TabStripLayout> {
@@ -244,7 +353,7 @@ fn remote_header_layout(
         height: 0,
     };
     let mut layout =
-        tab_strip_layout(tab_width, height, dojo_ids, active).unwrap_or(TabStripLayout {
+        tab_strip_layout_keys(tab_width, height, keys, active).unwrap_or(TabStripLayout {
             rect: empty,
             tabs: Vec::new(),
             new_rect: empty,
@@ -431,17 +540,28 @@ pub(super) fn tab_strip_hit_test(
     layout: &TabStripLayout,
     position: (f64, f64),
 ) -> Option<TabHitTarget> {
+    tab_strip_hit_test_key(layout, position).map(|target| match target {
+        TabKeyHitTarget::Activate(key) => TabHitTarget::Activate(key.dojo_id),
+        TabKeyHitTarget::Close(key) => TabHitTarget::Close(key.dojo_id),
+        TabKeyHitTarget::New => TabHitTarget::New,
+    })
+}
+
+pub(super) fn tab_strip_hit_test_key(
+    layout: &TabStripLayout,
+    position: (f64, f64),
+) -> Option<TabKeyHitTarget> {
     if !rect_contains(layout.rect, position) {
         return None;
     }
     if rect_contains(layout.new_rect, position) {
-        return Some(TabHitTarget::New);
+        return Some(TabKeyHitTarget::New);
     }
     layout.tabs.iter().find_map(|tab| {
         if rect_contains(tab.close_rect, position) {
-            Some(TabHitTarget::Close(tab.dojo_id))
+            Some(TabKeyHitTarget::Close(tab.key()))
         } else if rect_contains(tab.rect, position) {
-            Some(TabHitTarget::Activate(tab.dojo_id))
+            Some(TabKeyHitTarget::Activate(tab.key()))
         } else {
             None
         }
@@ -449,9 +569,12 @@ pub(super) fn tab_strip_hit_test(
 }
 
 pub(super) struct DojoTabView {
+    pub(super) endpoint: EndpointId,
     pub(super) identity: WindowDojoIdentity,
     pub(super) pane: PaneView,
     pub(super) inactive_panes: Vec<PaneView>,
+    pub(super) floating: Vec<splinterm_core::FloatingSplint>,
+    pub(super) floating_panes: Vec<PaneView>,
     pub(super) layout: Option<LayoutNode>,
     pub(super) pending_exited_splints: HashSet<SplintId>,
     pub(super) pending_remote_splits: HashMap<SplintId, SplintId>,
@@ -467,19 +590,58 @@ impl DojoTabView {
             .map(|snapshot| snapshot.splint_id)
     }
 
+    pub(super) fn is_floating_splint(&self, splint_id: SplintId) -> bool {
+        self.floating.iter().any(|item| item.splint.id == splint_id)
+    }
+
+    pub(super) fn progress_state(&self) -> Option<splinterm_protocol::TerminalProgress> {
+        std::iter::once(&self.pane)
+            .chain(self.inactive_panes.iter())
+            .chain(self.floating_panes.iter())
+            .filter_map(|pane| {
+                pane.snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.progress)
+            })
+            .find(|progress| !progress.is_hidden())
+    }
+
     pub(super) fn focus_splint(&mut self, splint_id: SplintId) -> bool {
         if self.focused_splint() == Some(splint_id) {
             return true;
         }
-        let Some(index) = self.inactive_panes.iter().position(|pane| {
+        let current_is_floating = self
+            .focused_splint()
+            .is_some_and(|current| self.is_floating_splint(current));
+        if let Some(index) = self.inactive_panes.iter().position(|pane| {
             pane.snapshot
                 .as_ref()
                 .is_some_and(|snapshot| snapshot.splint_id == splint_id)
-        }) else {
-            return false;
-        };
-        std::mem::swap(&mut self.pane, &mut self.inactive_panes[index]);
-        true
+        }) {
+            if current_is_floating {
+                let next = self.inactive_panes.swap_remove(index);
+                let previous = std::mem::replace(&mut self.pane, next);
+                self.floating_panes.push(previous);
+            } else {
+                std::mem::swap(&mut self.pane, &mut self.inactive_panes[index]);
+            }
+            return true;
+        }
+        if let Some(index) = self.floating_panes.iter().position(|pane| {
+            pane.snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.splint_id == splint_id)
+        }) {
+            if current_is_floating {
+                std::mem::swap(&mut self.pane, &mut self.floating_panes[index]);
+            } else {
+                let next = self.floating_panes.swap_remove(index);
+                let previous = std::mem::replace(&mut self.pane, next);
+                self.inactive_panes.push(previous);
+            }
+            return true;
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -501,6 +663,17 @@ impl DojoTabView {
                 pane, scale_120, context,
             )?);
         }
+        // If focus currently sits on a floating pane, temporarily move a tiled
+        // pane into `self.pane` while reconciling the tiled layout, then restore
+        // focus if still valid.
+        let previously_focused_floating = self
+            .focused_splint()
+            .filter(|id| self.is_floating_splint(*id));
+        if previously_focused_floating.is_some() && !self.inactive_panes.is_empty() {
+            let tiled = self.inactive_panes.swap_remove(0);
+            let floating = std::mem::replace(&mut self.pane, tiled);
+            self.floating_panes.push(floating);
+        }
         let prepared_ids = prepared
             .iter()
             .filter_map(|pane| pane.snapshot.as_ref().map(|snapshot| snapshot.splint_id));
@@ -517,10 +690,12 @@ impl DojoTabView {
                     .all(|splint_id| layout.find_splint(*splint_id).is_some()),
             "topology update pane identities do not match its layout"
         );
-        let next_focus = focused.or_else(|| {
-            self.focused_splint()
-                .filter(|splint_id| identities.contains(splint_id))
-        });
+        let next_focus = focused
+            .filter(|splint_id| identities.contains(splint_id))
+            .or_else(|| {
+                self.focused_splint()
+                    .filter(|splint_id| identities.contains(splint_id))
+            });
         let next_focus = next_focus.unwrap_or_else(|| layout.first_splint_id());
         anyhow::ensure!(
             identities.remove(&next_focus),
@@ -539,13 +714,19 @@ impl DojoTabView {
             |pane| pane.snapshot.as_ref().map(|snapshot| snapshot.splint_id),
         );
         self.inactive_panes.extend(prepared);
-        let focused = self.focus_splint(next_focus);
-        debug_assert!(focused);
+        let focused_ok = self.focus_splint(next_focus);
+        debug_assert!(focused_ok);
         self.inactive_panes.retain(|pane| {
             pane.snapshot
                 .as_ref()
                 .is_none_or(|snapshot| layout.find_splint(snapshot.splint_id).is_some())
         });
+        if focused.is_none()
+            && let Some(floating_id) = previously_focused_floating
+            && self.is_floating_splint(floating_id)
+        {
+            let _ = self.focus_splint(floating_id);
+        }
         self.layout = Some(layout);
         Ok(())
     }
@@ -563,7 +744,10 @@ impl DojoTabView {
         hold_on_disconnect: bool,
     ) -> Result<bool> {
         let mut held = false;
-        for pane in std::iter::once(&mut self.pane).chain(self.inactive_panes.iter_mut()) {
+        for pane in std::iter::once(&mut self.pane)
+            .chain(self.inactive_panes.iter_mut())
+            .chain(self.floating_panes.iter_mut())
+        {
             let mut pending = Vec::new();
             let mut disconnected = false;
             if let Some(updates) = &mut pane.updates {
@@ -609,7 +793,9 @@ impl DojoTabView {
         Ok(held)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn from_open(
+        endpoint: EndpointId,
         identity: WindowDojoIdentity,
         layout: LayoutNode,
         mut panes: Vec<WindowPaneOptions>,
@@ -636,9 +822,12 @@ impl DojoTabView {
             .map(|pane| PaneView::from_inactive_options_with_context(pane, scale_120, context))
             .collect::<Result<Vec<_>>>()?;
         Ok(Self {
+            endpoint,
             identity,
             pane,
             inactive_panes,
+            floating: Vec::new(),
+            floating_panes: Vec::new(),
             layout: Some(layout),
             pending_exited_splints: HashSet::new(),
             pending_remote_splits: HashMap::new(),
@@ -650,17 +839,22 @@ impl DojoTabView {
 
 pub(super) struct TabsState {
     pub(super) tabs: WindowTabSet<Option<DojoTabView>>,
+    pub(super) active_endpoint: EndpointId,
     pub(super) active_identity: WindowDojoIdentity,
     pub(super) managed_tabs: bool,
     pub(super) tab_strip_visible: bool,
     pub(super) remote_display_identity: Option<crate::endpoint::RemoteDisplayIdentity>,
-    pub(super) remote_host_text: Option<(u32, ChromeText)>,
+    pub(super) remote_host_text: Option<(u32, String, ChromeText)>,
     pub(super) remote_host_clipped: Option<CachedFrameTitle>,
     pub(super) tab_strip_layout: Option<TabStripLayout>,
-    pub(super) tab_strip_pressed: Option<(u32, TabHitTarget)>,
-    pub(super) tab_label_cache: HashMap<DojoId, CachedFrameTitle>,
+    pub(super) tab_strip_pressed: Option<(u32, TabKeyHitTarget)>,
+    pub(super) tab_label_cache: HashMap<WindowTabKey, CachedFrameTitle>,
     pub(super) tab_close_text: Option<(u32, ChromeText)>,
     pub(super) tab_new_text: Option<(u32, ChromeText)>,
+    pub(super) pill_text_cache: SessionPickerTextCache,
+    pub(super) remote_statuses: HashMap<EndpointId, RemoteSessionStatus>,
+    pub(super) pending_remote_tabs: HashMap<WindowTabKey, RemoteSessionStatus>,
+    pub(super) remote_reconnect_button: Option<(String, Rect)>,
     pub(super) topology_updates: Option<Receiver<WindowTopologyUpdate>>,
     pub(super) topology_commands: Option<Sender<WindowTopologyCommand>>,
     /// Settings Reload configuration publishes to the topology manager.
@@ -679,6 +873,24 @@ impl TabsState {
         self.active_identity.dojo_id
     }
 
+    pub(super) fn active_tab_key(&self) -> WindowTabKey {
+        WindowTabKey::new(self.active_endpoint.clone(), self.active_dojo_id())
+    }
+
+    pub(super) fn remote_status(&self, endpoint: &EndpointId) -> Option<&RemoteSessionStatus> {
+        self.remote_statuses.get(endpoint)
+    }
+
+    pub(super) fn endpoint_reconnecting(&self, endpoint: &EndpointId) -> bool {
+        matches!(
+            self.remote_statuses.get(endpoint),
+            Some(
+                RemoteSessionStatus::Reconnecting { .. }
+                    | RemoteSessionStatus::NeedsInteractiveAuth { .. }
+            )
+        )
+    }
+
     /// The tabs in order with each one's focus, and the active tab, as this
     /// Window shows them now (Plan 0061 M3.14): the active tab's focus is
     /// `active_focus`, each other tab's is its saved view's. `None` for a
@@ -690,24 +902,34 @@ impl TabsState {
         if !self.managed_tabs {
             return None;
         }
-        let active_dojo = self.active_dojo_id();
+        let active_key = self.active_tab_key();
         let mut active = None;
         let tabs = self
             .tabs
             .iter()
             .enumerate()
             .map(|(index, tab)| {
-                let focus = if tab.dojo_id == active_dojo {
+                let focus = if tab.key() == active_key {
                     active = Some(index);
                     active_focus
                 } else {
                     tab.value.as_ref().and_then(DojoTabView::focused_splint)
                 };
+                let endpoint = match &tab.endpoint {
+                    EndpointId::Local => {
+                        splinterm_protocol::window_resume::WindowResumeEndpoint::Local
+                    }
+                    EndpointId::Remote(profile) => {
+                        splinterm_protocol::window_resume::WindowResumeEndpoint::Remote {
+                            profile: profile.clone(),
+                        }
+                    }
+                };
                 splinterm_protocol::window_resume::WindowResumeTab {
                     lair_id: tab.lair_id,
                     dojo_id: tab.dojo_id,
                     focus,
-                    endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
+                    endpoint,
                 }
             })
             .collect();
@@ -718,24 +940,90 @@ impl TabsState {
     }
 
     pub(super) fn tab_identity(&self, dojo_id: DojoId) -> Option<&WindowDojoIdentity> {
-        if dojo_id == self.active_dojo_id() {
+        self.tab_identity_by_key(&WindowTabKey::new(self.active_endpoint.clone(), dojo_id))
+            .or_else(|| {
+                if dojo_id == self.active_dojo_id() {
+                    return Some(&self.active_identity);
+                }
+                self.tabs
+                    .get(dojo_id)
+                    .and_then(|tab| tab.value.as_ref())
+                    .map(|view| &view.identity)
+            })
+    }
+
+    pub(super) fn tab_identity_by_key(&self, key: &WindowTabKey) -> Option<&WindowDojoIdentity> {
+        if key.endpoint == self.active_endpoint && key.dojo_id == self.active_dojo_id() {
             return Some(&self.active_identity);
         }
         self.tabs
-            .get(dojo_id)
+            .get_by_key(key)
             .and_then(|tab| tab.value.as_ref())
             .map(|view| &view.identity)
     }
 
-    pub(super) fn tab_label(&self, dojo_id: DojoId) -> String {
-        let Some(identity) = self.tab_identity(dojo_id) else {
+    pub(super) fn tab_label_by_key(
+        &self,
+        key: &WindowTabKey,
+        template: Option<&ChromeTemplate>,
+        active_cwd: Option<&str>,
+        active_title: Option<&str>,
+        active_panes: usize,
+    ) -> String {
+        let Some(identity) = self.tab_identity_by_key(key) else {
             return "Untitled Dojo".to_owned();
         };
+        if let Some(template) = template {
+            let is_active =
+                key.endpoint == self.active_endpoint && key.dojo_id == self.active_dojo_id();
+            let view = self.tabs.get_by_key(key).and_then(|tab| tab.value.as_ref());
+            let (title, cwd, pane_count) = if is_active {
+                (
+                    active_title.unwrap_or(&identity.dojo_name),
+                    active_cwd.unwrap_or(""),
+                    active_panes.max(1),
+                )
+            } else if let Some(view) = view {
+                let snapshot = view.pane.snapshot.as_ref();
+                (
+                    snapshot
+                        .map(|s| s.title.as_str())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or(&identity.dojo_name),
+                    snapshot
+                        .and_then(|s| s.cwd.as_ref())
+                        .map_or("", |c| c.path.as_str()),
+                    1 + view.inactive_panes.len() + view.floating_panes.len(),
+                )
+            } else {
+                (identity.dojo_name.as_str(), "", 1)
+            };
+            let index = self
+                .tabs
+                .iter()
+                .position(|tab| tab.key() == *key)
+                .map_or(1, |pos| pos.saturating_add(1));
+            let ctx = TemplateContext {
+                index,
+                dojo: &identity.dojo_name,
+                lair: &identity.lair_name,
+                title,
+                cwd,
+                panes: pane_count,
+                remote: key.endpoint.remote_profile(),
+                host: Some(key.endpoint.remote_profile().unwrap_or("local")),
+                ..TemplateContext::default()
+            };
+            let rendered = template.render(&ctx);
+            if !rendered.trim().is_empty() {
+                return sanitized_tab_label(&rendered, 128, 48);
+            }
+        }
         label_among_tabs(
             identity,
             self.tabs
                 .iter()
-                .filter_map(|tab| self.tab_identity(tab.dojo_id)),
+                .filter_map(|tab| self.tab_identity_by_key(&tab.key())),
         )
     }
 }
@@ -766,10 +1054,47 @@ fn label_among_tabs<'a>(
     }
 }
 
+/// Converts protocol OSC 9;4 progress into the renderer's `ProgressBarState`.
+pub(super) fn progress_bar_state_from_protocol(
+    progress: splinterm_protocol::TerminalProgress,
+    phase_millis: u32,
+) -> Option<ProgressBarState> {
+    use splinterm_protocol::TerminalProgressState;
+    match progress.state {
+        TerminalProgressState::Hidden => None,
+        TerminalProgressState::Normal => Some(ProgressBarState::Normal {
+            percent: progress.progress.unwrap_or(0),
+        }),
+        TerminalProgressState::Error => Some(ProgressBarState::Error {
+            percent: progress.progress.unwrap_or(100),
+        }),
+        TerminalProgressState::Indeterminate => {
+            Some(ProgressBarState::Indeterminate { phase_millis })
+        }
+        TerminalProgressState::Paused => Some(ProgressBarState::Paused {
+            percent: progress.progress.unwrap_or(0),
+        }),
+    }
+}
+
 impl App {
     /// The strip height this window draws, from its theme's shell settings.
     pub(super) fn tab_strip_logical_height(&self) -> u32 {
         tab_strip_logical_height(self.presentation.theme)
+    }
+
+    /// The non-overridable remote header label for the active tab, if remote.
+    pub(super) fn active_remote_header_label(&self) -> Option<String> {
+        if let Some(profile) = self.tab_state.active_endpoint.remote_profile() {
+            if let Some(identity) = &self.tab_state.remote_display_identity {
+                return Some(identity.label());
+            }
+            return Some(format!("Remote: {profile}"));
+        }
+        self.tab_state
+            .remote_display_identity
+            .as_ref()
+            .map(crate::endpoint::RemoteDisplayIdentity::label)
     }
 
     /// Strip text sized for the current strip height and scale.
@@ -796,21 +1121,27 @@ impl App {
         self.tab_state.tab_new_text = None;
         self.tab_state.remote_host_text = None;
         self.tab_state.remote_host_clipped = None;
+        self.tab_state.pill_text_cache = SessionPickerTextCache::default();
     }
 
     pub(super) fn prepare_remote_host_text(&mut self) -> Result<()> {
-        let Some(identity) = &self.tab_state.remote_display_identity else {
+        let Some(label) = self.active_remote_header_label() else {
+            self.tab_state.remote_host_text = None;
+            self.tab_state.remote_host_clipped = None;
             return Ok(());
         };
         if self
             .tab_state
             .remote_host_text
             .as_ref()
-            .is_none_or(|(scale, _)| *scale != self.surface.scale_120)
+            .is_none_or(|(scale, cached_label, _)| {
+                *scale != self.surface.scale_120 || cached_label != &label
+            })
         {
-            let source = ChromeSource::from(identity.label());
+            let source = ChromeSource::from(label.clone());
             self.tab_state.remote_host_text = Some((
                 self.surface.scale_120,
+                label,
                 self.load_tab_strip_text(&source, ChromeTextStyle::Regular)?,
             ));
             self.tab_state.remote_host_clipped = None;
@@ -820,36 +1151,40 @@ impl App {
 
     pub(super) fn current_tab_strip_layout(&self) -> Option<TabStripLayout> {
         let show_tabs = self.tab_state.managed_tabs && self.tab_state.tab_strip_visible;
-        let ids = if show_tabs {
+        let keys = if show_tabs {
             self.tab_state
                 .tabs
                 .iter()
-                .map(|tab| tab.dojo_id)
+                .map(crate::tab::DojoTab::key)
                 .collect::<Vec<_>>()
         } else {
             Vec::new()
         };
-        let active = if ids.is_empty() {
+        let active_key = self.tab_state.active_tab_key();
+        let active = if keys.is_empty() {
             0
         } else {
-            ids.iter()
-                .position(|dojo_id| *dojo_id == self.tab_state.active_dojo_id())?
+            keys.iter().position(|key| *key == active_key).or_else(|| {
+                keys.iter()
+                    .position(|key| key.dojo_id == self.tab_state.active_dojo_id())
+            })?
         };
         let left = self.tab_strip_left().min(self.surface.logical_width);
+        let top = self.surface.csd.titlebar_height();
         let width = self.surface.logical_width.saturating_sub(left);
         let height = self.tab_strip_logical_height();
-        let layout = self.tab_strip_layout_at_origin(width, height, &ids, active)?;
-        Some(offset_tab_strip_layout(layout, left))
+        let layout = self.tab_strip_layout_at_origin(width, height, &keys, active)?;
+        Some(offset_tab_strip_layout_xy(layout, left, top))
     }
 
     fn tab_strip_layout_at_origin(
         &self,
         width: u32,
         height: u32,
-        ids: &[DojoId],
+        keys: &[WindowTabKey],
         active: usize,
     ) -> Option<TabStripLayout> {
-        if let Some((_, text)) = &self.tab_state.remote_host_text {
+        if let Some((_, _, text)) = &self.tab_state.remote_host_text {
             let cell = text.pixel_width() / text.cells().max(1);
             let logical = |pixels| {
                 super::buffer_to_logical_ceil(pixels, self.surface.scale_120).unwrap_or(u32::MAX)
@@ -859,27 +1194,25 @@ impl App {
                 .saturating_add(16)
                 .min(280)
                 .max(minimum);
-            return remote_header_layout(
+            return remote_header_layout_keys(
                 width,
                 height,
-                ids,
+                keys,
                 active,
                 desired.min((width / 3).max(minimum)),
             );
         }
-        tab_strip_layout(width, height, ids, active)
+        tab_strip_layout_keys(width, height, keys, active)
     }
 
     fn prepare_clipped_remote_host_text(&mut self, layout: &TabStripLayout) -> Result<()> {
-        if let (Some(rect), Some(identity), Some((_, full))) = (
-            layout.host_rect,
-            &self.tab_state.remote_display_identity,
-            &self.tab_state.remote_host_text,
-        ) {
+        if let (Some(rect), Some((_, label, full))) =
+            (layout.host_rect, &self.tab_state.remote_host_text)
+        {
             let rect = Self::buffer_rect(host_label_rect(rect), self.surface.scale_120)?;
             let cell = full.pixel_width() / full.cells().max(1);
             let maximum_cells = rect.width / cell.max(1);
-            let source = ChromeSource::from(identity.label());
+            let source = ChromeSource::from(label.clone());
             if self
                 .tab_state
                 .remote_host_clipped
@@ -909,11 +1242,11 @@ impl App {
         let visible = layout
             .tabs
             .iter()
-            .map(|tab| tab.dojo_id)
+            .map(VisibleTabLayout::key)
             .collect::<HashSet<_>>();
         self.tab_state
             .tab_label_cache
-            .retain(|dojo_id, _| visible.contains(dojo_id));
+            .retain(|key, _| visible.contains(key));
         self.prepare_tab_action_text()?;
         // Labels are bounded by the chrome cell they are drawn with, which
         // follows the chrome UI text size up to the strip's text cap.
@@ -922,22 +1255,48 @@ impl App {
             .tab_close_text
             .as_ref()
             .map_or(8, |(_, text)| text.pixel_width() / text.cells().max(1));
+        let active_key = self.tab_state.active_tab_key();
+        let active_cwd = self
+            .panes
+            .pane
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.cwd.as_ref())
+            .map(|c| c.path.clone());
+        let active_title = self
+            .panes
+            .pane
+            .snapshot
+            .as_ref()
+            .map(|s| s.title.as_str())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        let active_panes = 1 + self.panes.inactive_panes.len() + self.panes.floating_panes.len();
+        let template = self.presentation.bar.tab_template.clone();
         for tab in &layout.tabs {
+            let key = tab.key();
             let maximum_cells = tab_label_maximum_cells(
                 Self::buffer_rect(tab.label_rect, self.surface.scale_120)?.width,
                 cell_width,
             );
-            // The badge takes width from the label, never from the close control.
+            // The badge takes width from the label, never from the close control or remote pill.
+            let raw_label = self.tab_state.tab_label_by_key(
+                &key,
+                template.as_ref(),
+                active_cwd.as_deref(),
+                active_title.as_deref(),
+                active_panes,
+            );
             let source = crate::frontend::badged_tab_label(
                 self.tab_state.agent.badge(tab.dojo_id).as_ref(),
-                &self.tab_state.tab_label(tab.dojo_id),
+                &raw_label,
                 usize::try_from(maximum_cells).unwrap_or(usize::MAX),
             );
-            let active = tab.dojo_id == self.tab_state.active_dojo_id();
+            let active = key == active_key;
             let current = self
                 .tab_state
                 .tab_label_cache
-                .get(&tab.dojo_id)
+                .get(&key)
                 .is_some_and(|cached| {
                     cached.source == source
                         && cached.maximum_cells == maximum_cells
@@ -952,7 +1311,7 @@ impl App {
                 };
                 let text = self.load_tab_strip_text(&source, style)?;
                 self.tab_state.tab_label_cache.insert(
-                    tab.dojo_id,
+                    key,
                     CachedFrameTitle {
                         text,
                         source,
@@ -985,10 +1344,10 @@ impl App {
         Ok(())
     }
 
+    #[cfg(test)]
     #[allow(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
-        reason = "one bounded pass paints tab actions and the noninteractive remote tag"
+        reason = "legacy local-tab test helper forwards directly to paint_tab_strip_mixed"
     )]
     pub(super) fn paint_tab_strip(
         canvas: &mut [u8],
@@ -1005,6 +1364,55 @@ impl App {
         host_text: Option<&ChromeText>,
         border_cell: Option<(u32, u32)>,
     ) -> Result<()> {
+        let mut pill_cache = SessionPickerTextCache::default();
+        let context = RenderContext::new(u16::MAX);
+        Self::paint_tab_strip_mixed(
+            canvas,
+            width,
+            height,
+            layout,
+            scale_120,
+            0,
+            theme,
+            status_colors,
+            &WindowTabKey::local(active_dojo),
+            |key| labels.get(&key.dojo_id),
+            |_| None,
+            |_| false,
+            &mut pill_cache,
+            &context,
+            close_text,
+            new_text,
+            host_text,
+            border_cell,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::too_many_lines,
+        reason = "one bounded pass paints mixed local/remote tabs, unforgeable remote origin pills, OSC 9;4 progress, and remote header"
+    )]
+    pub(super) fn paint_tab_strip_mixed<'a>(
+        canvas: &mut [u8],
+        width: u32,
+        height: u32,
+        layout: &TabStripLayout,
+        scale_120: u32,
+        renderer_generation: u64,
+        theme: ResolvedTheme,
+        status_colors: bool,
+        active_key: &WindowTabKey,
+        label_for: impl Fn(&WindowTabKey) -> Option<&'a CachedFrameTitle>,
+        progress_for: impl Fn(&WindowTabKey) -> Option<ProgressBarState>,
+        reconnecting_for: impl Fn(&EndpointId) -> bool,
+        pill_cache: &mut SessionPickerTextCache,
+        render_context: &RenderContext,
+        close_text: Option<&ChromeText>,
+        new_text: Option<&ChromeText>,
+        host_text: Option<&ChromeText>,
+        border_cell: Option<(u32, u32)>,
+    ) -> Result<()> {
         let position = |value| i32::try_from(value).unwrap_or(i32::MAX);
         // Status tints for each tab body a badge can sit on, kept at their
         // floors against it; none for `[explorer] status-colors=no`. The
@@ -1013,6 +1421,8 @@ impl App {
         let badge_tints = status_colors.then_some(strip_tints);
         let active_tints =
             status_colors.then(|| ChromeTints::on(&theme.roles, theme.active_tab_background));
+        let pill_palette = RemoteOriginPillPalette::from_roles(theme.roles);
+        let progress_palette = ProgressBarPalette::from_roles(theme.roles);
         let strip = Self::buffer_rect(layout.rect, scale_120)?;
         fill_rect(
             canvas,
@@ -1028,7 +1438,7 @@ impl App {
         );
         for tab in &layout.tabs {
             let rect = Self::buffer_rect(tab.rect, scale_120)?;
-            if tab.dojo_id == active_dojo {
+            if &tab.key() == active_key {
                 fill_rect(
                     canvas,
                     width,
@@ -1060,8 +1470,9 @@ impl App {
             );
         }
         for tab in &layout.tabs {
+            let key = tab.key();
             let rect = Self::buffer_rect(tab.rect, scale_120)?;
-            let active = tab.dojo_id == active_dojo;
+            let active = &key == active_key;
             let foreground = tab_foreground(theme, active);
             if active {
                 let underline = logical_extent_to_buffer(
@@ -1082,8 +1493,44 @@ impl App {
                     opaque_rgba(theme.roles.accent),
                 );
             }
+            // Per-tab OSC 9;4 progress bar along the top edge of the tab.
+            if let Some(progress) = progress_for(&key) {
+                let _ = paint_progress_bar(
+                    canvas,
+                    width,
+                    height,
+                    rect,
+                    ProgressBarEdge::Top,
+                    progress,
+                    scale_120,
+                    progress_palette,
+                );
+            }
+            // Non-overridable fixed-position RemoteOriginPill on every remote tab.
+            if let (Some(profile), Some(pill_logical)) =
+                (tab.endpoint.remote_profile(), tab.pill_rect)
+            {
+                let pill_bounds = Self::buffer_rect(pill_logical, scale_120)?;
+                let _ = paint_remote_origin_pill(
+                    pill_cache,
+                    render_context,
+                    canvas,
+                    width,
+                    height,
+                    pill_bounds,
+                    scale_120,
+                    renderer_generation,
+                    pill_palette,
+                    RemoteOriginPill {
+                        profile,
+                        active,
+                        reconnecting: reconnecting_for(&tab.endpoint),
+                    },
+                    false,
+                )?;
+            }
             let label_rect = Self::buffer_rect(tab.label_rect, scale_120)?;
-            if let Some(label) = labels.get(&tab.dojo_id) {
+            if let Some(label) = label_for(&key) {
                 let y = label_rect.y.saturating_add(
                     label_rect.height.saturating_sub(label.text.pixel_height()) / 2,
                 );
@@ -2319,5 +2766,52 @@ mod tests {
             assert!(off == paint(&badge.untinted(), true), "{state:?}");
             assert!(paints(&off, remote));
         }
+    }
+
+    #[test]
+    fn mixed_local_and_remote_tabs_with_colliding_dojo_ids_keep_distinct_keys_and_pills() {
+        use super::{TabKeyHitTarget, tab_strip_hit_test_key, tab_strip_layout_keys};
+        use crate::endpoint::EndpointId;
+        use crate::tab::WindowTabKey;
+
+        let shared_dojo = DojoId::new();
+        let local_key = WindowTabKey::local(shared_dojo);
+        let remote_key =
+            WindowTabKey::new(EndpointId::Remote("wintermute".to_owned()), shared_dojo);
+        let keys = vec![local_key.clone(), remote_key.clone()];
+
+        let layout = tab_strip_layout_keys(720, DEFAULT_TAB_STRIP_LOGICAL_HEIGHT, &keys, 1)
+            .expect("mixed tab strip layout");
+        assert_eq!(layout.tabs.len(), 2);
+        assert_eq!(layout.tabs[0].key(), local_key);
+        assert!(layout.tabs[0].pill_rect.is_none());
+        assert_eq!(layout.tabs[1].key(), remote_key);
+
+        let pill = layout.tabs[1]
+            .pill_rect
+            .expect("remote tab must reserve a fixed-position non-overridable pill rect");
+        let label = layout.tabs[1].label_rect;
+        assert!(pill.width > 0);
+        assert!(
+            pill.x + pill.width <= label.x || label.width == 0,
+            "remote origin pill ({pill:?}) must stay strictly disjoint from title label ({label:?})"
+        );
+
+        let local_click = (
+            f64::from(layout.tabs[0].rect.x + layout.tabs[0].rect.width / 2),
+            f64::from(layout.tabs[0].rect.y + layout.tabs[0].rect.height / 2),
+        );
+        let remote_click = (
+            f64::from(layout.tabs[1].rect.x + layout.tabs[1].rect.width / 2),
+            f64::from(layout.tabs[1].rect.y + layout.tabs[1].rect.height / 2),
+        );
+        assert_eq!(
+            tab_strip_hit_test_key(&layout, local_click),
+            Some(TabKeyHitTarget::Activate(local_key))
+        );
+        assert_eq!(
+            tab_strip_hit_test_key(&layout, remote_click),
+            Some(TabKeyHitTarget::Activate(remote_key))
+        );
     }
 }

@@ -66,6 +66,12 @@ impl SeatHandler for App {
         if capability == Capability::Pointer && self.input.pointer.is_none() {
             match self.platform.seat_state.get_pointer(queue_handle, &seat) {
                 Ok(pointer) => {
+                    self.input.cursor_shape_device = self
+                        .platform
+                        .cursor_shape_manager
+                        .as_ref()
+                        .map(|manager| manager.get_pointer(&pointer, queue_handle, ()));
+                    self.input.last_cursor_shape = None;
                     self.input.pointer = Some(pointer);
                     self.input.pointer_seat = Some(seat);
                 }
@@ -104,6 +110,10 @@ impl SeatHandler for App {
             }
         }
         if capability == Capability::Pointer && self.input.pointer_seat.as_ref() == Some(&seat) {
+            if let Some(device) = self.input.cursor_shape_device.take() {
+                device.destroy();
+            }
+            self.input.last_cursor_shape = None;
             if let Some(pointer) = self.input.pointer.take() {
                 pointer.release();
             }
@@ -139,6 +149,10 @@ impl SeatHandler for App {
             }
         }
         if self.input.pointer_seat.as_ref() == Some(&seat) {
+            if let Some(device) = self.input.cursor_shape_device.take() {
+                device.destroy();
+            }
+            self.input.last_cursor_shape = None;
             if let Some(pointer) = self.input.pointer.take() {
                 pointer.release();
             }

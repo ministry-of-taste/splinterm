@@ -291,6 +291,7 @@ struct KeptWindow {
     keyboard_seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_seat: Option<wl_seat::WlSeat>,
+    cursor_shape_device: Option<super::WpCursorShapeDeviceV1>,
     text_input: Option<ZwpTextInputV3>,
     text_input_seat: Option<wl_seat::WlSeat>,
     modifiers: Modifiers,
@@ -362,6 +363,7 @@ impl App {
             keyboard_seat: input.keyboard_seat,
             pointer: input.pointer,
             pointer_seat: input.pointer_seat,
+            cursor_shape_device: input.cursor_shape_device,
             text_input: input.text_input,
             text_input_seat: input.text_input_seat,
             modifiers: input.modifiers,
@@ -390,6 +392,7 @@ impl WaylandSession {
             keyboard_seat,
             pointer,
             pointer_seat,
+            cursor_shape_device,
             text_input,
             text_input_seat,
             modifiers,
@@ -435,6 +438,8 @@ impl WaylandSession {
         app.input.keyboard_seat = keyboard_seat;
         app.input.pointer = pointer;
         app.input.pointer_seat = pointer_seat;
+        app.input.cursor_shape_device = cursor_shape_device;
+        app.input.last_cursor_shape = None;
         app.input.text_input = text_input;
         app.input.text_input_seat = text_input_seat;
         app.input.modifiers = modifiers;
