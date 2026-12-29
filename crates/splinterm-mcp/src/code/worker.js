@@ -30,6 +30,7 @@
     return {
       id: s.splint_id, incarnation: s.current_incarnation ?? s.last_incarnation,
       lair, dojo, title: s.title, state: s.state, foregroundApp: s.foreground_app,
+      floating: s.floating,
       agentStatus: a && {
         state: a.state, detail: a.detail, stale: a.stale,
         reportedAgeMs: a.reported_age_ms, sequence: a.sequence
@@ -51,8 +52,11 @@
     }))
   }
   function page({data}) {
-    const {title, text, rows, matches, continuation_cursor, resync_required} = data
-    return {title, text, rows, matches, cursor: continuation_cursor ?? undefined, resyncRequired: resync_required}
+    const {title, text, rows, matches, cwd, progress, continuation_cursor, resync_required} = data
+    return {
+      title, text, rows, matches, cwd, progress,
+      cursor: continuation_cursor ?? undefined, resyncRequired: resync_required
+    }
   }
   const reads = {
     async ping() { return call("ping").data.protocol_version },
@@ -74,7 +78,18 @@
     },
     async search(s, query, o = {}) {
       return page(call("search", {...ref(s), query, case_sensitive:o.caseSensitive,
-        max_matches:o.max, cursor:o.cursor}))
+        mode:o.mode, max_matches:o.max, cursor:o.cursor}))
+    },
+    async jumpPrompt(s, direction, o = {}) {
+      const {data} = call("jumpPrompt", {...ref(s), direction, from_row_id:o.fromRowId})
+      return {rowId:data.row_id}
+    },
+    async lastCommandOutput(s, o = {}) {
+      const {span} = call("lastCommandOutput", {...ref(s), prompt_row_id:o.promptRowId}).data
+      return span && {
+        startRowId:span.start_row_id, endRowId:span.end_row_id, rowCount:span.row_count,
+        exitCode:span.exit_code, finished:span.finished, truncated:span.truncated
+      }
     },
     async waitFor(s, {text, idleMs, timeoutMs} = {}) {
       const pattern = text instanceof RegExp
@@ -173,6 +188,35 @@
     async renameLair(lair, name) { call("renameLair", {lair_id:lair, name}) },
     async setRatio(s, ratio) { call("setRatio", {...ref(s), ratio}) },
     async setDefaultFocus(s) { call("setDefaultFocus", {...ref(s), dojo_id:s?.dojo}) },
+    async swapSplints(a, b) {
+      call("swapSplints", {
+        first_splint_id:a?.id, first_incarnation:a?.incarnation,
+        second_splint_id:b?.id, second_incarnation:b?.incarnation
+      })
+    },
+    async rotateDojo(dojo, direction = "forward") { call("rotateDojo", {dojo_id:dojo, direction}) },
+    async transposeSplit(s) { call("transposeSplit", ref(s)) },
+    async equalizeDojo(dojo) { call("equalizeDojo", {dojo_id:dojo}) },
+    async breakSplintToDojo(s, o = {}) {
+      return launched(call("breakSplintToDojo", {...ref(s), name:o.name}))
+    },
+    async joinSplintIntoDojo(source, target, o = {}) {
+      return launched(call("joinSplintIntoDojo", {
+        source_splint_id:source?.id, source_incarnation:source?.incarnation,
+        target_splint_id:target?.id, target_incarnation:target?.incarnation,
+        axis:o.axis ?? "horizontal", side:o.side ?? "after", ratio:o.ratio ?? 0.5
+      }))
+    },
+    async addFloatingSplint(dojo, o = {}) {
+      const reply = call("addFloatingSplint", {
+        ...launch(o), dojo_id:dojo, visible:o.visible, rect:o.rect, title:o.title
+      })
+      return {...launched(reply), floating:reply.data.floating}
+    },
+    async toggleFloatingSplint(s) {
+      return {visible:call("toggleFloatingSplint", ref(s)).data.visible}
+    },
+    async setFloatingSplintRect(s, rect) { call("setFloatingSplintRect", {...ref(s), rect}) },
     async status(state, o = {}) {
       // Only omission means the enclosing pane. Preserve malformed explicit
       // targets across JSON serialization for the parent's schema check.
@@ -183,6 +227,7 @@
     async kill(s, o) { call("kill", {...ref(s), confirm:o?.confirm}) },
     async close(s, o) { call("close", {...ref(s), confirm:o?.confirm}) },
     async closeDojo(dojo, o) { call("closeDojo", {dojo_id:dojo, confirm:o?.confirm}) },
+    async closeFloatingSplint(s, o) { call("closeFloatingSplint", {...ref(s), confirm:o?.confirm}) },
     async revoke(grantId, o) { call("revoke", {grant_id:grantId, confirm:o?.confirm}) },
     admin: {
       async authorizationStatus(s) {

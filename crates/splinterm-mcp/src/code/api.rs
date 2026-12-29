@@ -21,9 +21,11 @@ pub(super) struct Api<'a> {
 }
 
 pub(super) fn target(arguments: &mut Value) -> Result<u64, DispatchFailure> {
-    let value = arguments
-        .as_object_mut()
-        .and_then(|map| map.remove("incarnation"));
+    target_field(arguments, "incarnation")
+}
+
+fn target_field(arguments: &mut Value, key: &str) -> Result<u64, DispatchFailure> {
+    let value = arguments.as_object_mut().and_then(|map| map.remove(key));
     value
         .and_then(|number| number.as_u64())
         .filter(|&number| (1..=9_007_199_254_740_991).contains(&number))
@@ -90,9 +92,14 @@ impl<'a> Api<'a> {
             | Op::Relaunch
             | Op::Restore
             | Op::Close
+            | Op::CloseFloatingSplint
             | Op::Rename
             | Op::SetRatio
-            | Op::SetDefaultFocus => {
+            | Op::SetDefaultFocus
+            | Op::TransposeSplit
+            | Op::BreakSplintToDojo
+            | Op::ToggleFloatingSplint
+            | Op::SetFloatingSplintRect => {
                 self.client.incarnation = Some(target(args)?);
                 match op {
                     Op::AuthorizationStatus => "splinterm.authorization_status",
@@ -100,10 +107,27 @@ impl<'a> Api<'a> {
                     Op::Relaunch => "splinterm.relaunch_splint",
                     Op::Restore => "splinterm.restore_splint",
                     Op::Close => "splinterm.close_splint",
+                    Op::CloseFloatingSplint => "splinterm.close_floating_splint",
                     Op::Rename => "splinterm.rename_splint",
                     Op::SetRatio => "splinterm.set_split_ratio",
+                    Op::TransposeSplit => "splinterm.transpose_split",
+                    Op::BreakSplintToDojo => "splinterm.break_splint_to_dojo",
+                    Op::ToggleFloatingSplint => "splinterm.toggle_floating_splint",
+                    Op::SetFloatingSplintRect => "splinterm.set_floating_splint_rect",
                     _ => "splinterm.set_dojo_default_focus",
                 }
+            }
+            Op::SwapSplints => {
+                let first = target_field(args, "first_incarnation")?;
+                let second = target_field(args, "second_incarnation")?;
+                self.client.target_incarnations = Some((first, second));
+                "splinterm.swap_splints"
+            }
+            Op::JoinSplintIntoDojo => {
+                let source = target_field(args, "source_incarnation")?;
+                let target_incarnation = target_field(args, "target_incarnation")?;
+                self.client.target_incarnations = Some((source, target_incarnation));
+                "splinterm.join_splint_into_dojo"
             }
             Op::RequestAccess => {
                 if self.requested {
@@ -118,6 +142,9 @@ impl<'a> Api<'a> {
             Op::Revoke => "splinterm.revoke_access",
             Op::CreateLair => "splinterm.create_lair",
             Op::NewDojo => "splinterm.new_dojo",
+            Op::RotateDojo => "splinterm.rotate_dojo",
+            Op::EqualizeDojo => "splinterm.equalize_dojo",
+            Op::AddFloatingSplint => "splinterm.add_floating_splint",
             Op::RestoreDojo => "splinterm.restore_dojo",
             Op::RestoreLair => "splinterm.restore_lair",
             Op::CloseDojo => "splinterm.close_dojo",
@@ -137,6 +164,7 @@ impl<'a> Api<'a> {
         mut args: Value,
     ) -> Result<Value, DispatchFailure> {
         self.client.incarnation = None;
+        self.client.target_incarnations = None;
         let mut lair = None;
         let tool = match op {
             Op::Ping => "splinterm.ping",
@@ -171,12 +199,14 @@ impl<'a> Api<'a> {
                 }
                 "splinterm.inspect_splint"
             }
-            Op::Screen | Op::Scrollback | Op::Search => {
+            Op::Screen | Op::Scrollback | Op::Search | Op::JumpPrompt | Op::LastCommandOutput => {
                 self.client.incarnation = Some(target(&mut args)?);
                 match op {
                     Op::Screen => "splinterm.read_terminal",
                     Op::Scrollback => "splinterm.read_scrollback",
-                    _ => "splinterm.search_scrollback",
+                    Op::Search => "splinterm.search_scrollback",
+                    Op::JumpPrompt => "splinterm.jump_prompt",
+                    _ => "splinterm.last_command_output",
                 }
             }
             Op::WaitFor => return self.start_wait(report, args).await,
@@ -201,7 +231,7 @@ impl<'a> Api<'a> {
         let mut output = checked_output(report, tool, output)?;
         let resource = &output["resource"];
         match op {
-            Op::Screen | Op::Scrollback | Op::Search => {
+            Op::Screen | Op::Scrollback | Op::Search | Op::JumpPrompt | Op::LastCommandOutput => {
                 dispatch::check_incarnation(
                     self.client.incarnation,
                     resource["incarnation"].as_u64(),

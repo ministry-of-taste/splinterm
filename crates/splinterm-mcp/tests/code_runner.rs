@@ -126,10 +126,15 @@ async fn destructive_actions_and_ambiguous_takeover_are_rejected_locally() {
         const out = []
         for (const action of [
           () => sp.kill(s), () => sp.close(s,{confirm:1}),
-          () => sp.closeDojo(s.id,{confirm:"true"}), () => sp.revoke("1",{confirm:false}),
+          () => sp.closeDojo(s.id,{confirm:"true"}), () => sp.closeFloatingSplint(s,{confirm:false}),
+          () => sp.revoke("1",{confirm:false}),
           () => sp.withControl(s, async () => {}, {transfer:true,takeover:true}),
           () => sp.withControl(s, async () => {}, {takeover:1}),
-          () => sp.screen({...s,incarnation:2**53})
+          () => sp.screen({...s,incarnation:2**53}),
+          () => sp.search(s,"err",{mode:"glob"}),
+          () => sp.setFloatingSplintRect(s,{x:500,y:100,width:501,height:200}),
+          () => sp.swapSplints(s,s),
+          () => sp.jumpPrompt(s,"up")
         ]) {
           try { await action() } catch(e) { out.push(e.code) }
         }
@@ -143,6 +148,11 @@ async fn destructive_actions_and_ambiguous_takeover_are_rejected_locally() {
             "confirmation_required",
             "confirmation_required",
             "confirmation_required",
+            "confirmation_required",
+            "invalid_argument",
+            "invalid_argument",
+            "invalid_argument",
+            "invalid_argument",
             "invalid_argument",
             "invalid_argument",
             "invalid_argument"

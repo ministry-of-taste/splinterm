@@ -267,7 +267,9 @@ impl Api<'_> {
                 return Err(DispatchFailure::internal());
             }
             match event {
-                SubscriptionEvent::HandoffStatus { .. } => continue,
+                SubscriptionEvent::HandoffStatus { .. }
+                | SubscriptionEvent::SemanticPrompt { .. }
+                | SubscriptionEvent::TerminalNotification { .. } => continue,
                 SubscriptionEvent::AccessRevoked { .. } => {
                     return Err(DispatchFailure::new(
                         "unauthorized",

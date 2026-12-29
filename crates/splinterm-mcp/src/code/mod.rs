@@ -56,6 +56,8 @@ impl Op {
             | Self::Screen
             | Self::Scrollback
             | Self::Search
+            | Self::JumpPrompt
+            | Self::LastCommandOutput
             | Self::WaitFor
             | Self::WaitNext
             | Self::WaitEnd

@@ -22,6 +22,12 @@
         "case_sensitive": {
           "type": "boolean"
         },
+        "mode": {
+          "enum": [
+            "literal",
+            "regex"
+          ]
+        },
         "cursor": {
           "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/cursor"
         },

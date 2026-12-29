@@ -41,6 +41,12 @@
             "rows": {
               "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/terminal_rows"
             },
+            "cwd": {
+              "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/terminal_cwd"
+            },
+            "progress": {
+              "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/terminal_progress"
+            },
             "continuation_cursor": {
               "oneOf": [
                 {

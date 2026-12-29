@@ -25,11 +25,15 @@
           "op": {
             "enum": [
               "sleep", "log", "ping", "self", "listLairs", "lair", "lairs", "splint",
-              "screen", "scrollback", "search", "waitFor", "acquire", "transfer", "decide",
-              "release", "input", "resize", "transfers", "requestAccess", "authorizationStatus",
-              "audit", "kill", "revoke", "close", "closeDojo", "status", "relaunch", "restore",
+              "screen", "scrollback", "search", "jumpPrompt", "lastCommandOutput", "waitFor",
+              "acquire", "transfer", "decide", "release", "input", "resize", "transfers",
+              "requestAccess", "authorizationStatus", "audit", "kill", "revoke", "close",
+              "closeDojo", "closeFloatingSplint", "status", "relaunch", "restore",
               "restoreLair", "restoreDojo", "createLair", "newDojo", "split", "rename",
-              "renameDojo", "renameLair", "setRatio", "setDefaultFocus"
+              "renameDojo", "renameLair", "setRatio", "setDefaultFocus",
+              "swapSplints", "rotateDojo", "transposeSplit", "equalizeDojo",
+              "breakSplintToDojo", "joinSplintIntoDojo", "addFloatingSplint",
+              "toggleFloatingSplint", "setFloatingSplintRect"
             ]
           },
           "ok": {"type": "boolean"},

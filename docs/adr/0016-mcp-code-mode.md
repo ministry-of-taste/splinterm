@@ -13,7 +13,7 @@ be able to express that sequence once and return only the data they need.
 
 One adapter process serves one catalog. Choose `SPLINTERM_MCP_SURFACE=code`
 (the 0.3.0 default) for `splinterm.run` and `splinterm.docs`, or `classic`
-for all 34 v2 tools. Both keep the same resources, subscriptions, setup path,
+for all 46 v2 tools. Both keep the same resources, subscriptions, setup path,
 grants and daemon identity. Existing configs can pin `classic` indefinitely.
 
 The [reference declarations](../../tools/mcp/sp.d.ts) are the run description.
@@ -102,7 +102,9 @@ control handles. Legacy pane consent remains available in classic.
 | inspect_splint | sp.self, sp.splint | splint_id |
 | read_terminal | sp.screen, sp.waitFor | splint_id, format |
 | read_scrollback | sp.scrollback | splint_id, max_rows, cursor, format |
-| search_scrollback | sp.search | splint_id, query, max_matches, cursor, case_sensitive |
+| search_scrollback | sp.search | splint_id, query, max_matches, cursor, case_sensitive, mode |
+| jump_prompt | sp.jumpPrompt | splint_id, direction, from_row_id |
+| last_command_output | sp.lastCommandOutput | splint_id, prompt_row_id |
 | request_access | classic only | splint_id, incarnation, scopes |
 | request_lair_access | sp.requestAccess | lair_id, level, scopes, cancel_request_id |
 | authorization_status | sp.admin.authorizationStatus | splint_id |
@@ -123,6 +125,16 @@ control handles. Legacy pane consent remains available in classic.
 | rename_lair | sp.renameLair | lair_id, name |
 | set_split_ratio | sp.setRatio | splint_id, ratio |
 | set_dojo_default_focus | sp.setDefaultFocus | dojo_id, splint_id |
+| swap_splints | sp.swapSplints | first_splint_id, second_splint_id |
+| rotate_dojo | sp.rotateDojo | dojo_id, direction |
+| transpose_split | sp.transposeSplit | splint_id |
+| equalize_dojo | sp.equalizeDojo | dojo_id |
+| break_splint_to_dojo | sp.breakSplintToDojo | splint_id, name |
+| join_splint_into_dojo | sp.joinSplintIntoDojo | source_splint_id, target_splint_id, axis, side, ratio |
+| add_floating_splint | sp.addFloatingSplint | dojo_id, visible, rect, title, cwd, argv |
+| toggle_floating_splint | sp.toggleFloatingSplint | splint_id |
+| set_floating_splint_rect | sp.setFloatingSplintRect | splint_id, rect |
+| close_floating_splint | sp.closeFloatingSplint | splint_id, confirm |
 | acquire_control | sp.withControl | splint_id, incarnation, modes, takeover |
 | request_control_transfer | sp.withControl | splint_id, incarnation, modes |
 | decide_control_transfer | c.transfers, c.accept, c.deny | transfer_handle, decision |

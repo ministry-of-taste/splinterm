@@ -1,0 +1,7 @@
+{
+  "$schema_file": "tools/swap_splints.input.schema.json",
+  "document": {
+    "first_splint_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77103",
+    "second_splint_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77104"
+  }
+}
