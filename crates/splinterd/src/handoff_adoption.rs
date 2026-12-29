@@ -71,7 +71,8 @@ use std::{
 };
 
 use rustix::{
-    fs::fstat,
+    fs::{SealFlags, fstat},
+    io::fcntl_dupfd_cloexec,
     process::{Pid, WaitId, WaitIdOptions, waitid},
 };
 use splinterm_core::{DojoId, LairId, LayoutNode, SplintId, SplintState, Topology};
@@ -96,16 +97,21 @@ use crate::{
         ActiveWorkloadScope, DojoSliceReclaim, RetainedWorkloadScope, WorkloadUnitError,
         WorkloadUnitManager,
     },
+    executable_snapshot::{
+        ExecutableSnapshotIdentity, ExecutableSourceIdentity, RetainedRollbackExecutables,
+    },
     handoff_coordinator::{HandoffLifecycle, HandoffPhase},
     handoff_descriptors::HandoffDescriptorSlot,
     handoff_manifest::{
-        ExitDisposition, HandoffManifestV1, ManifestExcludedSplint, ManifestKind, ManifestSplint,
+        ExitDisposition, HandoffManifestV1, ManifestExcludedSplint, ManifestExecutableImage,
+        ManifestExecutablePair, ManifestKind, ManifestSplint,
     },
     handoff_prepare::ListenerDescriptors,
     handoff_window_carry::{
         HANDOFF_WINDOW_RESUME_HOLD, HandoffWindowHold, WindowAnnouncement, announce_and_hold,
     },
     install_prefix::{CLIENT_EXECUTABLE, DAEMON_EXECUTABLE, InstallPrefix, InstallPrefixError},
+    package_provenance::is_nix_store_bin_prefix,
 };
 
 /// The workload scope authority adoption needs, so tests can stand in for
@@ -435,6 +441,9 @@ pub struct CommittedAdoption {
     pub handoff_listeners: ListenerDescriptors,
     /// The sealed forward client snapshot (see the type documentation).
     pub forward_client: OwnedFd,
+    /// The adopted generation's sealed daemon/client rollback executables,
+    /// retained across commit so chained live upgrades work without a restart.
+    pub retained_rollback: Option<RetainedRollbackExecutables>,
     /// Carried Splints whose child had already exited when adoption staged
     /// them; each committed actor reaps it and publishes its exit.
     pub exited_before_adoption: Vec<SplintId>,
@@ -770,6 +779,7 @@ struct AdoptionShell {
     image_listener: OwnedFd,
     current_manifest_descriptor: OwnedFd,
     counterpart_manifest_descriptor: OwnedFd,
+    running_daemon: Option<OwnedFd>,
     forward_client: OwnedFd,
     rollback_daemon: OwnedFd,
     rollback_client: OwnedFd,
@@ -789,6 +799,7 @@ impl AdoptionShell {
             image_listener,
             current_manifest_descriptor,
             counterpart_manifest_descriptor,
+            running_daemon,
             forward_client,
             rollback_daemon,
             rollback_client,
@@ -804,6 +815,7 @@ impl AdoptionShell {
                 image_listener,
                 current_manifest_descriptor,
                 counterpart_manifest_descriptor,
+                running_daemon,
                 forward_client,
                 rollback_daemon,
                 rollback_client,
@@ -836,6 +848,7 @@ impl AdoptionShell {
                     image_listener: self.image_listener,
                     current_manifest_descriptor: self.current_manifest_descriptor,
                     counterpart_manifest_descriptor: self.counterpart_manifest_descriptor,
+                    running_daemon: self.running_daemon,
                     forward_client: self.forward_client,
                     rollback_daemon: self.rollback_daemon,
                     rollback_client: self.rollback_client,
@@ -1111,7 +1124,14 @@ fn verify_install_prefix(
 ) -> Result<(InstallPrefix, bool), AdoptionError> {
     let prefix = InstallPrefix::from_directory(&manifest.install_prefix)
         .map_err(AdoptionError::InstallPrefix)?;
-    if forward_pair_installed(&prefix, manifest) {
+    let expected_pair = if manifest.kind == ManifestKind::Rollback
+        && is_nix_store_bin_prefix(&manifest.install_prefix)
+    {
+        &manifest.executable_pairs.rollback
+    } else {
+        &manifest.executable_pairs.forward
+    };
+    if pair_installed(&prefix, expected_pair) {
         return Ok((prefix, false));
     }
     match manifest.kind {
@@ -1126,10 +1146,9 @@ fn verify_install_prefix(
     }
 }
 
-/// Whether `<prefix>/splinterd` and `<prefix>/splinterm` are exactly the
-/// forward pair's recorded sources.
-fn forward_pair_installed(prefix: &InstallPrefix, manifest: &HandoffManifestV1) -> bool {
-    let pair = &manifest.executable_pairs.forward;
+/// Whether `<prefix>/splinterd` and `<prefix>/splinterm` are exactly `pair`'s
+/// recorded sources.
+fn pair_installed(prefix: &InstallPrefix, pair: &ManifestExecutablePair) -> bool {
     [
         (DAEMON_EXECUTABLE, &pair.daemon),
         (CLIENT_EXECUTABLE, &pair.client),
@@ -1184,7 +1203,12 @@ fn verify_topology(manifest: &HandoffManifestV1, topology: &Topology) -> Result<
         let placed = topology
             .find_lair(splint.lair_id)
             .and_then(|lair| lair.dojos.iter().find(|dojo| dojo.id == splint.dojo_id))
-            .is_some_and(|dojo| dojo.root.find_splint(splint.splint_id).is_some());
+            .is_some_and(|dojo| {
+                dojo.root.find_splint(splint.splint_id).is_some()
+                    || topology
+                        .find_floating_splint(splint.splint_id)
+                        .is_some_and(|(dojo_id, _)| dojo_id == dojo.id)
+            });
         if !placed {
             return Err(AdoptionError::SplintPlacement(splint.splint_id));
         }
@@ -1515,6 +1539,10 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
     /// announced is dropped rather than failing the commit. This is the last step before the
     /// first post-checkpoint PTY read; after it, no cooperative rollback is
     /// permitted.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the single commit transition retains rollback executables, releases rollback descriptors, and announces carried Windows atomically"
+    )]
     #[must_use]
     pub fn commit(self) -> CommittedAdoption {
         let Self {
@@ -1533,6 +1561,7 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
             image_listener,
             current_manifest_descriptor,
             counterpart_manifest_descriptor,
+            running_daemon,
             forward_client,
             rollback_daemon,
             rollback_client,
@@ -1553,12 +1582,29 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
                 runtime: parts.staged.commit(),
             })
             .collect();
+        // Retain the adopted generation's sealed daemon/client memfd pair so
+        // chained live upgrades work without a restart. For a forward adoption,
+        // `forward_client` is duplicated close-on-exec so both the pinned
+        // trusted client snapshot and the retained rollback authority keep
+        // their own owners on the exact same sealed memfd.
+        let retained_rollback = match manifest.kind {
+            ManifestKind::Forward => retain_adopted_rollback_pair(
+                prepared.install_prefix.directory(),
+                running_daemon,
+                fcntl_dupfd_cloexec(&forward_client, 0).ok(),
+                &manifest.executable_pairs.forward,
+            ),
+            ManifestKind::Rollback => retain_adopted_rollback_pair(
+                prepared.install_prefix.directory(),
+                Some(rollback_daemon),
+                Some(rollback_client),
+                &manifest.executable_pairs.rollback,
+            ),
+        };
         drop((
             counterpart_manifest,
             current_manifest_descriptor,
             counterpart_manifest_descriptor,
-            rollback_daemon,
-            rollback_client,
             listener,
             image_listener,
         ));
@@ -1607,6 +1653,7 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
             image_listener: prepared.image_listener,
             handoff_listeners,
             forward_client,
+            retained_rollback,
             exited_before_adoption,
             reclaimed_slices: prepared.reclaimed_slices,
             unreclaimed_slices: prepared.unreclaimed_slices,
@@ -1617,6 +1664,63 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
             lifecycle,
         }
     }
+}
+
+fn retain_adopted_rollback_pair(
+    install_prefix: &Path,
+    daemon: Option<OwnedFd>,
+    client: Option<OwnedFd>,
+    pair: &ManifestExecutablePair,
+) -> Option<RetainedRollbackExecutables> {
+    let (Some(daemon_fd), Some(client_fd)) = (daemon, client) else {
+        return None;
+    };
+    let (daemon_source, daemon_snapshot) =
+        manifest_image_identities(install_prefix.join(DAEMON_EXECUTABLE), &pair.daemon);
+    let (client_source, client_snapshot) =
+        manifest_image_identities(install_prefix.join(CLIENT_EXECUTABLE), &pair.client);
+    match RetainedRollbackExecutables::from_adopted_pair(
+        install_prefix,
+        daemon_fd,
+        daemon_source,
+        daemon_snapshot,
+        client_fd,
+        client_source,
+        client_snapshot,
+    ) {
+        Ok(retained) => Some(retained),
+        Err(error) => {
+            warn!(
+                %error,
+                "daemon handoff: could not retain adopted executable pair for chained upgrades"
+            );
+            None
+        }
+    }
+}
+
+fn manifest_image_identities(
+    path: PathBuf,
+    image: &ManifestExecutableImage,
+) -> (ExecutableSourceIdentity, ExecutableSnapshotIdentity) {
+    (
+        ExecutableSourceIdentity {
+            path,
+            device: image.source_device,
+            inode: image.source_inode,
+            owner_uid: image.source_owner_uid,
+            mode: image.source_mode,
+            size: image.source_size,
+            sha256: image.source_sha256,
+        },
+        ExecutableSnapshotIdentity {
+            device: image.snapshot_device,
+            inode: image.snapshot_inode,
+            size: image.snapshot_size,
+            sha256: image.snapshot_sha256,
+            seals: SealFlags::from_bits_retain(image.snapshot_seals),
+        },
+    )
 }
 
 fn retained_scope(evidence: &ManifestSplint) -> RetainedWorkloadScope {
@@ -1903,6 +2007,10 @@ mod tests {
                     image_listener: image_listener_fd,
                     current_manifest_descriptor: duplicate(&old.forward_storage),
                     counterpart_manifest_descriptor: duplicate(&old.rollback_storage),
+                    running_daemon: Some(duplicate(match manifest.kind {
+                        ManifestKind::Forward => &old.forward_daemon,
+                        ManifestKind::Rollback => &old.rollback_daemon,
+                    })),
                     forward_client: duplicate(&old.forward_client),
                     rollback_daemon: duplicate(&old.rollback_daemon),
                     rollback_client: duplicate(&old.rollback_client),
@@ -3070,5 +3178,81 @@ mod tests {
             topology.find_splint(stale).unwrap().state,
             SplintState::Exited(0)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committed_forward_adoption_retains_rollback_executables_for_chained_reexec() {
+        let mut harness = Harness::new(&[CAT], no_change).await;
+        let expected_daemon_sha256 = harness
+            .manifest
+            .executable_pairs
+            .forward
+            .daemon
+            .source_sha256;
+        let expected_client_sha256 = harness
+            .manifest
+            .executable_pairs
+            .forward
+            .client
+            .source_sha256;
+
+        let staged = harness
+            .adopt(harness.inputs(Some(FakeAdopter::default())))
+            .await
+            .unwrap();
+        assert_eq!(staged.daemon_generation(), 2);
+        let committed = staged.commit();
+        assert_eq!(committed.source_daemon_generation, 1);
+        assert_eq!(committed.daemon_generation, 2);
+
+        // Adopted generation retains its sealed daemon+client rollback pair across commit
+        // so a second consecutive live upgrade (generation 2 -> 3) needs no restart.
+        let retained = committed
+            .retained_rollback
+            .expect("committed forward adoption must retain rollback executables");
+        assert_eq!(
+            retained.pair().daemon().snapshot().sha256,
+            expected_daemon_sha256
+        );
+        assert_eq!(
+            retained.pair().client().snapshot().sha256,
+            expected_client_sha256
+        );
+        assert!(committed.install_prefix.names_pair(retained.pair()));
+
+        // Verify the next generation advances cleanly to 3.
+        assert_eq!(committed.daemon_generation.checked_add(1), Some(3));
+
+        for adopted in committed.splints {
+            adopted.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[test]
+    fn verify_topology_accepts_carried_floating_splints() {
+        let mut topology = Topology::new();
+        let (lair_id, dojo_id) = {
+            let lair = topology
+                .create_lair("float", PathBuf::from("/tmp"))
+                .unwrap();
+            (lair.id, lair.dojos[0].id)
+        };
+        let rev = topology.revision();
+        let floating_splint = splinterm_core::Splint::shell(PathBuf::from("/tmp"));
+        let floating_id = floating_splint.id;
+        let rect = splinterm_core::FloatingRect::new(100, 100, 500, 500).unwrap();
+        topology
+            .add_floating_splint_at(rev, dojo_id, floating_splint, true, rect)
+            .unwrap();
+        assert!(topology.set_splint_last_incarnation(floating_id, 42));
+
+        let mut manifest = crate::handoff_manifest::tests::minimal_manifest_for_splint(
+            lair_id,
+            dojo_id,
+            floating_id,
+        );
+        manifest.topology_revision = topology.revision().get();
+        manifest.durable_state_generation = topology.revision().get();
+        verify_topology(&manifest, &topology).unwrap();
     }
 }

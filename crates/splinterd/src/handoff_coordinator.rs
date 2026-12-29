@@ -8,15 +8,21 @@
 //! both sides of the exec boundary hold across descriptor-table work.
 
 use std::{
-    io,
+    ffi::OsStr,
+    fs, io,
     marker::PhantomData,
-    path::{Path, PathBuf},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
+    path::{Component, Path, PathBuf},
     rc::Rc,
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
 };
 
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, fstat, openat2};
 use thiserror::Error;
 
 use crate::{
@@ -26,16 +32,26 @@ use crate::{
         SealedExecutablePair,
     },
     handoff_compatibility::{
-        CompatibilityError, ExecutablePairPreflight, NegotiatedHandoff, RunningHandoffGeneration,
-        negotiate_handoff,
+        CompatibilityError, ExecutablePairBinding, ExecutablePairPreflight, NegotiatedHandoff,
+        RunningHandoffGeneration, negotiate_handoff,
     },
     handoff_manifest::ManifestKind,
-    handoff_preflight::{PreflightError, PreflightGeneration, preflight_sealed_pair},
+    handoff_preflight::{
+        PreflightError, PreflightGeneration, compiled_handoff_generation, preflight_sealed_pair,
+    },
+    install_prefix::InstallPrefix,
     package_provenance::{
-        PackageProvenanceError, PackageProvenanceRecord, ValidatedPackageProvenance,
-        package_provenance_path,
+        BuildProvenanceKind, PackageProvenanceError, PackageProvenanceRecord,
+        ValidatedPackageProvenance, is_nix_store_bin_prefix, package_provenance_path,
     },
 };
+
+/// Optional environment variable pointing to an explicit trusted Nix profile
+/// `bin/` directory (e.g. a user-configured Nix profile) for Nix live upgrades.
+pub const NIX_PROFILE_BIN_ENV: &str = "SPLINTERD_NIX_PROFILE_BIN";
+const NIX_SYSTEM_PROFILE_BIN: &str = "/run/current-system/sw/bin";
+const NIX_PER_USER_PROFILES_ROOT: &str = "/etc/profiles/per-user";
+const NIX_STORE_ROOT: &str = "/nix/store";
 
 static HANDOFF_PROCESS_GUARD_ACTIVE: AtomicBool = AtomicBool::new(false);
 const PROCESS_GUARD_RETRY_INITIAL: Duration = Duration::from_millis(1);
@@ -343,6 +359,54 @@ impl RollbackHandoffAuthority {
         })
     }
 
+    /// Re-establishes rollback authority after a live handoff commit from the
+    /// adopted generation's retained sealed memfd pair and installed package
+    /// provenance, enabling chained consecutive live upgrades without a restart.
+    ///
+    /// # Errors
+    /// Fails closed when the adopted prefix disagrees with the retained pair,
+    /// the installed provenance record is missing or invalid, or the compiled
+    /// generation does not match the verified package record.
+    pub fn from_adopted(
+        executables: RetainedRollbackExecutables,
+        install_prefix: &InstallPrefix,
+    ) -> Result<Self, HandoffCoordinatorError> {
+        if !install_prefix.names_pair(executables.pair()) {
+            return Err(HandoffCoordinatorError::InvalidInstalledPair);
+        }
+        let record_path = package_provenance_path(&install_prefix.daemon())
+            .map_err(|_| HandoffCoordinatorError::NotPackaged)?;
+        let record = load_installed_record(&record_path, PACKAGED_OWNER_UID)?;
+        let running = compiled_handoff_generation()?;
+        Self::from_adopted_with_record(executables, &record, running)
+    }
+
+    /// Re-establishes rollback authority from an adopted pair, an already-loaded
+    /// provenance record, and the running generation's contract.
+    ///
+    /// # Errors
+    /// Fails closed when the provenance record does not verify the adopted pair
+    /// against `running`.
+    pub fn from_adopted_with_record(
+        executables: RetainedRollbackExecutables,
+        record: &PackageProvenanceRecord,
+        running: RunningHandoffGeneration,
+    ) -> Result<Self, HandoffCoordinatorError> {
+        let preflight = ExecutablePairPreflight {
+            pair_build_identity: running.build_identity,
+            pair_build_version: running.build_version,
+            capabilities: running.capabilities,
+            snapshots: ExecutablePairBinding::from_snapshots(executables.pair()),
+        };
+        let provenance = record.verify_pair(executables.pair(), preflight)?;
+        Ok(Self {
+            executables,
+            preflight,
+            provenance,
+            lifecycle: HandoffLifecycle::old_running(),
+        })
+    }
+
     #[must_use]
     pub const fn pair(&self) -> &SealedExecutablePair {
         self.executables.pair()
@@ -403,8 +467,22 @@ impl RollbackHandoffAuthority {
         &self,
     ) -> Result<ForwardHandoffAuthority, HandoffCoordinatorError> {
         let daemon = &self.pair().daemon().source().path;
-        let source = installed_source_pair(daemon)?;
-        let record = load_installed_record(&package_provenance_path(daemon)?, PACKAGED_OWNER_UID)?;
+        let is_nix = self.provenance.kind == BuildProvenanceKind::NixStore
+            || daemon.parent().is_some_and(is_nix_store_bin_prefix);
+        let (source, record) = if is_nix {
+            let profiles = trusted_nix_profile_bins();
+            resolve_nix_forward_source_in(
+                &profiles,
+                Path::new(NIX_STORE_ROOT),
+                PACKAGED_OWNER_UID,
+                self.pair(),
+            )?
+        } else {
+            let source = installed_source_pair(daemon)?;
+            let record =
+                load_installed_record(&package_provenance_path(daemon)?, PACKAGED_OWNER_UID)?;
+            (source, record)
+        };
         self.prepare_forward(
             &source,
             &record,
@@ -539,6 +617,262 @@ fn load_installed_record(
         }
         record => Ok(record?),
     }
+}
+
+fn trusted_nix_profile_bins() -> Vec<PathBuf> {
+    let mut profiles = Vec::with_capacity(3);
+    if let Some(configured) = std::env::var_os(NIX_PROFILE_BIN_ENV)
+        && !configured.is_empty()
+    {
+        let path = PathBuf::from(configured);
+        if valid_profile_bin_path(&path) {
+            profiles.push(path);
+        }
+    }
+    profiles.push(PathBuf::from(NIX_SYSTEM_PROFILE_BIN));
+    if let Some(user) = current_passwd_username() {
+        profiles.push(Path::new(NIX_PER_USER_PROFILES_ROOT).join(user).join("bin"));
+    }
+    profiles
+}
+
+fn valid_profile_bin_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 4096
+        && !bytes.contains(&0)
+        && path.is_absolute()
+        && path
+            .components()
+            .all(|component| matches!(component, Component::RootDir | Component::Normal(_)))
+}
+
+fn current_passwd_username() -> Option<String> {
+    let uid = nix::unistd::Uid::from_raw(rustix::process::geteuid().as_raw());
+    let user = nix::unistd::User::from_uid(uid).ok().flatten()?;
+    if user.name.is_empty() || user.name.contains('/') || user.name == "." || user.name == ".." {
+        return None;
+    }
+    Some(user.name)
+}
+
+/// Resolves a forward `/nix/store/<output>/bin/{splinterd,splinterm}` pair
+/// from the ordered list of trusted profile `bin/` directories via `openat2`,
+/// verifies store root ownership and `package-provenance-v1.json`, and skips
+/// profiles that still point to the running generation.
+fn resolve_nix_forward_source_in(
+    profile_bins: &[PathBuf],
+    store_root: &Path,
+    expected_owner_uid: u32,
+    running: &SealedExecutablePair,
+) -> Result<(ExecutableSourcePair, PackageProvenanceRecord), HandoffCoordinatorError> {
+    verify_nix_store_root(store_root, expected_owner_uid)?;
+    let mut saw_running_generation = false;
+    let mut last_error: Option<HandoffCoordinatorError> = None;
+    for profile_bin in profile_bins {
+        match resolve_nix_profile_pair(profile_bin, store_root, expected_owner_uid) {
+            Ok((source, record)) => {
+                if source.daemon() == running.daemon().source().path
+                    && source.client() == running.client().source().path
+                {
+                    saw_running_generation = true;
+                    continue;
+                }
+                return Ok((source, record));
+            }
+            Err(HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::OpenSource {
+                source,
+                ..
+            })) if source.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                last_error = Some(error);
+            }
+        }
+    }
+    if saw_running_generation {
+        return Err(HandoffCoordinatorError::NoInstalledUpgrade);
+    }
+    Err(last_error.unwrap_or(HandoffCoordinatorError::InvalidInstalledPair))
+}
+
+fn verify_nix_store_root(
+    store_root: &Path,
+    expected_owner_uid: u32,
+) -> Result<(), HandoffCoordinatorError> {
+    let fd = openat2(
+        CWD,
+        store_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|errno| {
+        HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::OpenSource {
+            path: store_root.to_path_buf(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        })
+    })?;
+    let stat = fstat(&fd).map_err(|errno| {
+        HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::InspectSource {
+            path: store_root.to_path_buf(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        })
+    })?;
+    // `/nix/store` on NixOS is root-owned `1775` (sticky + nixbld group); never
+    // world-writable, and owned by `expected_owner_uid`.
+    if stat.st_uid != expected_owner_uid
+        || stat.st_mode & 0o002 != 0
+        || (stat.st_mode & 0o020 != 0 && stat.st_mode & 0o1000 == 0)
+    {
+        return Err(HandoffCoordinatorError::Snapshot(
+            ExecutableSnapshotError::InvalidAuthority {
+                path: store_root.to_path_buf(),
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_nix_profile_pair(
+    profile_bin: &Path,
+    store_root: &Path,
+    expected_owner_uid: u32,
+) -> Result<(ExecutableSourcePair, PackageProvenanceRecord), HandoffCoordinatorError> {
+    if !valid_profile_bin_path(profile_bin) {
+        return Err(HandoffCoordinatorError::InvalidInstalledPair);
+    }
+    let daemon = resolve_nix_profile_executable(
+        &profile_bin.join("splinterd"),
+        "splinterd",
+        store_root,
+        expected_owner_uid,
+    )?;
+    let client = resolve_nix_profile_executable(
+        &profile_bin.join("splinterm"),
+        "splinterm",
+        store_root,
+        expected_owner_uid,
+    )?;
+    if daemon.parent() != client.parent() {
+        return Err(HandoffCoordinatorError::InvalidInstalledPair);
+    }
+    let source = ExecutableSourcePair::new(daemon.clone(), client)?;
+    let record_path = if store_root == Path::new(NIX_STORE_ROOT) {
+        package_provenance_path(&daemon)?
+    } else {
+        daemon
+            .parent()
+            .and_then(Path::parent)
+            .ok_or(HandoffCoordinatorError::InvalidInstalledPair)?
+            .join(crate::package_provenance::PACKAGE_PROVENANCE_RELATIVE_PATH)
+    };
+    let record = load_installed_record(&record_path, expected_owner_uid)?;
+    Ok((source, record))
+}
+
+fn resolve_nix_profile_executable(
+    link_path: &Path,
+    expected_name: &str,
+    store_root: &Path,
+    expected_owner_uid: u32,
+) -> Result<PathBuf, HandoffCoordinatorError> {
+    let fd = openat2(
+        CWD,
+        link_path,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    )
+    .map_err(|errno| {
+        HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::OpenSource {
+            path: link_path.to_path_buf(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        })
+    })?;
+    let stat = fstat(&fd).map_err(|errno| {
+        HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::InspectSource {
+            path: link_path.to_path_buf(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        })
+    })?;
+    if (stat.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || stat.st_mode & 0o111 == 0
+        || stat.st_uid != expected_owner_uid
+        || stat.st_mode & 0o022 != 0
+    {
+        return Err(HandoffCoordinatorError::Snapshot(
+            ExecutableSnapshotError::InvalidAuthority {
+                path: link_path.to_path_buf(),
+            },
+        ));
+    }
+    let resolved =
+        fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd())).map_err(|source| {
+            HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::InspectSource {
+                path: link_path.to_path_buf(),
+                source,
+            })
+        })?;
+    let relative = resolved
+        .strip_prefix(store_root)
+        .map_err(|_| HandoffCoordinatorError::InvalidInstalledPair)?;
+    let components: Vec<&OsStr> = relative
+        .components()
+        .map(|component| match component {
+            Component::Normal(name) => Ok(name),
+            _ => Err(HandoffCoordinatorError::InvalidInstalledPair),
+        })
+        .collect::<Result<_, _>>()?;
+    if components.len() != 3
+        || components[1] != OsStr::new("bin")
+        || components[2] != OsStr::new(expected_name)
+    {
+        return Err(HandoffCoordinatorError::InvalidInstalledPair);
+    }
+    // Reopen the resolved store path with NO_SYMLINKS and require identical
+    // device/inode to rule out race or symlink indirection inside the store.
+    let direct = openat2(
+        CWD,
+        &resolved,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOCTTY,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|errno| {
+        HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::OpenSource {
+            path: resolved.clone(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        })
+    })?;
+    let direct_stat = fstat(&direct).map_err(|errno| {
+        HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::InspectSource {
+            path: resolved.clone(),
+            source: io::Error::from_raw_os_error(errno.raw_os_error()),
+        })
+    })?;
+    if direct_stat.st_dev != stat.st_dev || direct_stat.st_ino != stat.st_ino {
+        return Err(HandoffCoordinatorError::Snapshot(
+            ExecutableSnapshotError::SourceChanged(resolved),
+        ));
+    }
+    // Store output directory itself must be owned by `expected_owner_uid` and
+    // not group/world writable.
+    let output_dir = store_root.join(components[0]);
+    let output_meta = fs::symlink_metadata(&output_dir).map_err(|source| {
+        HandoffCoordinatorError::Snapshot(ExecutableSnapshotError::InspectSource {
+            path: output_dir.clone(),
+            source,
+        })
+    })?;
+    if !output_meta.is_dir()
+        || output_meta.uid() != expected_owner_uid
+        || output_meta.mode() & 0o022 != 0
+    {
+        return Err(HandoffCoordinatorError::Snapshot(
+            ExecutableSnapshotError::InvalidAuthority { path: output_dir },
+        ));
+    }
+    Ok(resolved)
 }
 
 fn installed_source_pair(daemon: &Path) -> Result<ExecutableSourcePair, HandoffCoordinatorError> {
@@ -752,7 +1086,7 @@ mod tests {
         let record_json = serde_json::json!({
             "schema": 1,
             "package": "splinterm",
-            "architecture": "x86_64",
+            "architecture": std::env::consts::ARCH,
             "provenance": "local-committed-head",
             "source_commit": commit,
             "build_version": version,
@@ -1180,5 +1514,148 @@ mod tests {
             RollbackHandoffAuthority::prepare_installed(),
             Err(HandoffCoordinatorError::NotPackaged)
         ));
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises Nix profile positive resolution and every negative security boundary in one fixture"
+    )]
+    fn nix_profile_resolution_selects_new_store_output_and_rejects_unsafe_profiles() {
+        use std::os::unix::fs::symlink;
+
+        let owner = rustix::process::geteuid().as_raw();
+        let sequence = NEXT_DIRECTORY.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "splinterd-nix-profile-resolution-{}-{sequence}",
+            std::process::id()
+        ));
+        let store = root.join("nix/store");
+        let old_out = store.join("00000000000000000000000000000000-splinterm-0.3.0");
+        let new_out = store.join("11111111111111111111111111111111-splinterm-0.4.0");
+        let outside = root.join("outside");
+        let profile_bin = root.join("profile/bin");
+        fs::create_dir_all(old_out.join("bin")).unwrap();
+        fs::create_dir_all(old_out.join("share/splinterm")).unwrap();
+        fs::create_dir_all(new_out.join("bin")).unwrap();
+        fs::create_dir_all(new_out.join("share/splinterm")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&profile_bin).unwrap();
+        fs::set_permissions(&store, fs::Permissions::from_mode(0o1775)).unwrap();
+
+        let write_exec = |dir: &Path, name: &str, bytes: &[u8]| {
+            let path = dir.join(name);
+            fs::write(&path, bytes).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        let old_daemon = write_exec(&old_out.join("bin"), "splinterd", b"old-daemon");
+        let old_client = write_exec(&old_out.join("bin"), "splinterm", b"old-client");
+        let new_daemon = write_exec(&new_out.join("bin"), "splinterd", b"new-daemon");
+        let new_client = write_exec(&new_out.join("bin"), "splinterm", b"new-client");
+        let outside_daemon = write_exec(&outside, "splinterd", b"outside-daemon");
+
+        let old_source = ExecutableSourcePair::new(old_daemon.clone(), old_client.clone()).unwrap();
+        let new_source = ExecutableSourcePair::new(new_daemon.clone(), new_client.clone()).unwrap();
+        let caps = capabilities();
+        let _old_record = write_record(
+            &old_out.join("share/splinterm/package-provenance-v1.json"),
+            &old_source,
+            COMMIT,
+            VERSION,
+            caps,
+        );
+        let _new_record = write_record(
+            &new_out.join("share/splinterm/package-provenance-v1.json"),
+            &new_source,
+            FORWARD_COMMIT,
+            FORWARD_VERSION,
+            caps,
+        );
+
+        let running_retained = RetainedRollbackExecutables::capture_declared_for_test(
+            &old_source,
+            ExecutableSnapshotPolicy {
+                expected_owner_uid: owner,
+            },
+        )
+        .unwrap();
+        let running_pair = running_retained.pair();
+
+        // 1. Profile pointing at the running store output reports NoInstalledUpgrade.
+        symlink(&old_daemon, profile_bin.join("splinterd")).unwrap();
+        symlink(&old_client, profile_bin.join("splinterm")).unwrap();
+        assert!(matches!(
+            resolve_nix_forward_source_in(
+                std::slice::from_ref(&profile_bin),
+                &store,
+                owner,
+                running_pair,
+            ),
+            Err(HandoffCoordinatorError::NoInstalledUpgrade)
+        ));
+
+        // 2. Profile pointing at a new store output resolves the new pair + provenance.
+        fs::remove_file(profile_bin.join("splinterd")).unwrap();
+        fs::remove_file(profile_bin.join("splinterm")).unwrap();
+        symlink(&new_daemon, profile_bin.join("splinterd")).unwrap();
+        symlink(&new_client, profile_bin.join("splinterm")).unwrap();
+        let (resolved_source, resolved_record) = resolve_nix_forward_source_in(
+            std::slice::from_ref(&profile_bin),
+            &store,
+            owner,
+            running_pair,
+        )
+        .unwrap();
+        assert_eq!(resolved_source.daemon(), new_daemon.as_path());
+        assert_eq!(resolved_source.client(), new_client.as_path());
+        let _ = resolved_record;
+
+        // 3. Mismatched store outputs (daemon in new, client in old) are rejected.
+        fs::remove_file(profile_bin.join("splinterm")).unwrap();
+        symlink(&old_client, profile_bin.join("splinterm")).unwrap();
+        assert!(matches!(
+            resolve_nix_forward_source_in(
+                std::slice::from_ref(&profile_bin),
+                &store,
+                owner,
+                running_pair,
+            ),
+            Err(HandoffCoordinatorError::InvalidInstalledPair)
+        ));
+
+        // 4. Symlink escaping the Nix store is rejected.
+        fs::remove_file(profile_bin.join("splinterd")).unwrap();
+        fs::remove_file(profile_bin.join("splinterm")).unwrap();
+        symlink(&outside_daemon, profile_bin.join("splinterd")).unwrap();
+        symlink(&new_client, profile_bin.join("splinterm")).unwrap();
+        assert!(matches!(
+            resolve_nix_forward_source_in(
+                std::slice::from_ref(&profile_bin),
+                &store,
+                owner,
+                running_pair,
+            ),
+            Err(HandoffCoordinatorError::InvalidInstalledPair)
+        ));
+
+        // 5. Group-writable store output directory is rejected.
+        fs::remove_file(profile_bin.join("splinterd")).unwrap();
+        symlink(&new_daemon, profile_bin.join("splinterd")).unwrap();
+        fs::set_permissions(&new_out, fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(matches!(
+            resolve_nix_forward_source_in(
+                std::slice::from_ref(&profile_bin),
+                &store,
+                owner,
+                running_pair,
+            ),
+            Err(HandoffCoordinatorError::Snapshot(
+                ExecutableSnapshotError::InvalidAuthority { .. }
+            ))
+        ));
+        fs::set_permissions(&new_out, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -16,7 +16,8 @@ use rustix::{
 use sha2::{Digest, Sha256};
 use splinterm_filemap::REQUIRED_IMMUTABLE_SEALS;
 use splinterm_terminal::{
-    CheckpointError, MAX_TERMINAL_CHECKPOINT_BYTES, TERMINAL_CHECKPOINT_SCHEMA_V2, Terminal,
+    CHECKPOINT_SCHEMA_MAX, CHECKPOINT_SCHEMA_MIN, CheckpointError, MAX_TERMINAL_CHECKPOINT_BYTES,
+    Terminal,
 };
 use thiserror::Error;
 
@@ -70,7 +71,7 @@ impl SealedCheckpointBody {
             return Err(CheckpointStorageError::TooLarge);
         }
         let schema = Terminal::validate_checkpoint_encoding(bytes)?;
-        if schema != TERMINAL_CHECKPOINT_SCHEMA_V2 {
+        if !(CHECKPOINT_SCHEMA_MIN..=CHECKPOINT_SCHEMA_MAX).contains(&schema) {
             return Err(CheckpointStorageError::UnsupportedSchema(schema));
         }
 
@@ -269,7 +270,7 @@ fn verify_descriptor(
     let flags = fcntl_getfd(descriptor)
         .map_err(errno_error)
         .map_err(CheckpointStorageError::Verify)?;
-    if identity.schema != TERMINAL_CHECKPOINT_SCHEMA_V2
+    if !(CHECKPOINT_SCHEMA_MIN..=CHECKPOINT_SCHEMA_MAX).contains(&identity.schema)
         || identity.device == 0
         || identity.inode == 0
         || identity.size == 0
@@ -353,7 +354,9 @@ mod tests {
         fs::{SealFlags, SeekFrom, fcntl_add_seals, ftruncate, seek},
         io::{FdFlags, fcntl_getfd, write},
     };
-    use splinterm_terminal::{TERMINAL_CHECKPOINT_SCHEMA_V2, TerminalConfig};
+    use splinterm_terminal::{
+        TERMINAL_CHECKPOINT_SCHEMA_V2, TERMINAL_CHECKPOINT_SCHEMA_V3, TerminalConfig,
+    };
 
     use super::*;
 
@@ -368,7 +371,7 @@ mod tests {
         let bytes = checkpoint_bytes();
         let body = SealedCheckpointBody::seal(&bytes).unwrap();
         let identity = body.identity();
-        assert_eq!(identity.schema, TERMINAL_CHECKPOINT_SCHEMA_V2);
+        assert_eq!(identity.schema, TERMINAL_CHECKPOINT_SCHEMA_V3);
         assert_eq!(identity.size, bytes.len() as u64);
         assert_eq!(identity.sha256, <[u8; 32]>::from(Sha256::digest(&bytes)));
         assert!(identity.seals.contains(REQUIRED_IMMUTABLE_SEALS));
@@ -393,6 +396,16 @@ mod tests {
         let mapped =
             splinterm_filemap::ReadOnlyFileMap::from_sealed_fd(duplicate, bytes.len()).unwrap();
         assert_eq!(&*mapped, bytes.as_slice());
+
+        // Schema v2 checkpoints remain sealable and verifiable for mixed-version live upgrades.
+        let mut terminal = Terminal::new(8, 3, TerminalConfig::default());
+        terminal.advance(b"checkpoint v2");
+        let v2_bytes = terminal
+            .encode_checkpoint_for_schema(TERMINAL_CHECKPOINT_SCHEMA_V2)
+            .unwrap();
+        let v2_body = SealedCheckpointBody::seal(&v2_bytes).unwrap();
+        assert_eq!(v2_body.identity().schema, TERMINAL_CHECKPOINT_SCHEMA_V2);
+        v2_body.verify().unwrap();
     }
 
     #[test]
@@ -408,7 +421,7 @@ mod tests {
         assert_eq!(linked.image_disposition(), BodyDisposition::NotPresent);
         assert_eq!(
             linked
-                .manifest_descriptor(TERMINAL_CHECKPOINT_SCHEMA_V2)
+                .manifest_descriptor(TERMINAL_CHECKPOINT_SCHEMA_V3)
                 .unwrap(),
             ManifestDescriptor {
                 slot: HandoffDescriptorSlot::TerminalCheckpoint(9),
@@ -421,7 +434,7 @@ mod tests {
         );
         assert_eq!(linked.handoff_descriptor().raw_fd(), raw);
         assert!(matches!(
-            linked.manifest_descriptor(TERMINAL_CHECKPOINT_SCHEMA_V2 - 1),
+            linked.manifest_descriptor(TERMINAL_CHECKPOINT_SCHEMA_V2),
             Err(CheckpointStorageError::ManifestSchemaMismatch)
         ));
         linked.verify().unwrap();

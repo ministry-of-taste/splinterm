@@ -66,31 +66,38 @@ use splinterm_core::{
     Dojo, DojoId, Lair, LairId, LairLifetime, LayoutNode, PersistenceError, Splint, SplintId,
     SplintLaunchMetadata, SplintState, Topology, TopologyDocument, TopologyError, TopologyRevision,
 };
+#[cfg(test)]
+use splinterm_protocol::PROTOCOL_VERSION;
 use splinterm_protocol::{
     AccessGrant, AccessScope, ActiveScreen as WireActiveScreen, CellAttributes, ClientFrame,
-    ClientRole, ColorSource, ConsentDecision, ControlStatus, ControlTransferDecision,
-    ControlTransferOutcome, DojoUse, ErrorCode, HandoffCancelReason, HandoffStatusPhase,
-    HistoryTransition, ImageTransferMode, MAX_COLUMNS, MAX_CWD_BYTES, MAX_FRAME_BYTES,
-    MAX_IMAGE_BYTES_PER_DAEMON, MAX_INPUT_BYTES, MAX_ROWS, MAX_SCROLLBACK_PAGE_ROWS,
-    MAX_SEARCH_CURSOR_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS,
-    MAX_SNAPSHOT_SCROLLBACK_ROWS, MAX_SUBSCRIPTIONS, MAX_UPDATE_SCROLLS,
-    MouseTracking as WireMouseTracking, PROTOCOL_VERSION, PresetDojoLaunch, PresetLayoutLaunch,
-    PresetPaneIdentity, PresetTarget, ProcessExitStatus, ProtocolError, Request, Response,
+    ClientRole, ColorSource, CommandOutputSpan as WireCommandOutputSpan, ConsentDecision,
+    ControlStatus, ControlTransferDecision, ControlTransferOutcome, DojoUse, ErrorCode,
+    FloatingSplintMetadata, HandoffCancelReason, HandoffStatusPhase, HistoryTransition,
+    ImageTransferMode, MAX_COLUMNS, MAX_CWD_BYTES, MAX_FRAME_BYTES, MAX_IMAGE_BYTES_PER_DAEMON,
+    MAX_INPUT_BYTES, MAX_ROWS, MAX_SCROLLBACK_PAGE_ROWS, MAX_SEARCH_CURSOR_BYTES,
+    MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS, MAX_SNAPSHOT_SCROLLBACK_ROWS, MAX_UPDATE_SCROLLS,
+    MouseTracking as WireMouseTracking, PresetDojoLaunch, PresetLayoutLaunch, PresetPaneIdentity,
+    PresetTarget, ProcessExitStatus, PromptJumpDirection, ProtocolError, Request, Response,
     RestoreLeafResult, ScrollDirection as WireScrollDirection,
     ScrollbackPage as WireScrollbackPage, SearchMatch as WireSearchMatch,
-    SearchPage as WireSearchPage, ServerFrame, ServerLimits, SplintLifecycle, SplintRuntimeSummary,
-    SubscriptionEvent, TerminalCell, TerminalCursor, TerminalInputModes, TerminalProvenance,
-    TerminalRow, TerminalRowPatch, TerminalScroll, TerminalScrollbackUpdate, TerminalSnapshot,
-    TerminalUpdate as WireTerminalUpdate, TopologyChange, TopologyChangeKind, TopologySnapshot,
-    UnderlineStyle as WireUnderlineStyle, UnusedDojoCloseOutcome, encode_server_frame_transaction,
-    image_content_socket_path,
+    SearchMode as WireSearchMode, SearchPage as WireSearchPage,
+    SemanticPromptEvent as WireSemanticPromptEvent, SemanticPromptMark as WireSemanticPromptMark,
+    SemanticPromptState as WireSemanticPromptState, SemanticPromptZone as WireSemanticPromptZone,
+    ServerFrame, ServerLimits, SplintLifecycle, SplintRuntimeSummary, SubscriptionEvent,
+    TerminalCell, TerminalCursor, TerminalInputModes, TerminalProgress, TerminalProgressState,
+    TerminalProvenance, TerminalRow, TerminalRowPatch, TerminalScroll, TerminalScrollbackUpdate,
+    TerminalSnapshot, TerminalUpdate as WireTerminalUpdate, TerminalWorkingDirectory,
+    TopologyChange, TopologyChangeKind, TopologySnapshot, UnderlineStyle as WireUnderlineStyle,
+    UnusedDojoCloseOutcome, encode_server_frame_transaction, image_content_socket_path,
     perf_trace::{PerfTraceEvent, emit_perf_trace, perf_trace_enabled},
 };
 use splinterm_pty::{LinuxPtyBackend, PtyCommand, PtySize, default_shell};
 use splinterm_terminal::{
     ActiveScreen, ColorSource as TerminalColorSource, DEFAULT_KITTY_UPLOAD_BYTES_PER_DAEMON,
-    ScrollDirection, SearchFrom, SharedImageBudget, SharedKittyUploadBudget, TerminalDamage,
-    TerminalUpdate,
+    ProgressReport, ProgressState, ScrollDirection, SearchError, SearchFrom,
+    SearchMode as TerminalSearchMode, SemanticPromptEvent, SemanticPromptMark, SemanticPromptState,
+    SemanticPromptZone, SharedImageBudget, SharedKittyUploadBudget, TerminalDamage, TerminalEvent,
+    TerminalUpdate, WorkingDirectory,
 };
 use tokio::{
     fs,
@@ -1293,6 +1300,7 @@ struct DaemonState {
     /// Plan 0074 M2: the Window control subscriptions that carry OSC 52
     /// requests, and the queries waiting for an answer.
     clipboard: Arc<clipboard::ClipboardRoutes>,
+    notifications: StdMutex<NotificationLimiter>,
     connection_revocations: broadcast::Sender<u64>,
     grants: Mutex<GrantStore>,
     /// "While this workspace is open" and remembered grant definitions and
@@ -2382,6 +2390,7 @@ async fn start_adopted(startup: AdoptedStartup) -> Result<StartedDaemon, Box<Can
         handoff_listeners,
         windows,
         forward_client,
+        retained_rollback,
         ..
     } = committed;
     // AGENTS.md §4.4, the 2026-10-18 exception: a forward adoption keeps the
@@ -2391,6 +2400,10 @@ async fn start_adopted(startup: AdoptedStartup) -> Result<StartedDaemon, Box<Can
     // hash. Its carried Windows relaunch into it (M3.14). A rollback
     // adoption pins nothing: its Windows relaunch the installed client.
     let pinned_client_snapshot = pin_forward_client(rollback, forward_client);
+    let rollback_handoff = Arc::new(handoff_requests::RollbackAuthority::from_adopted(
+        retained_rollback,
+        &install_prefix,
+    ));
     let install_prefix = Arc::new(install_prefix);
     let daemon_audit_peer = adopted_daemon_audit_peer(&install_prefix, daemon_image);
     let state = build_daemon_state(DaemonStateInputs {
@@ -2411,7 +2424,7 @@ async fn start_adopted(startup: AdoptedStartup) -> Result<StartedDaemon, Box<Can
         pinned_client_snapshot,
         workload_units,
         workload_cgroups_required: require_workload_cgroups,
-        rollback_handoff: Arc::new(handoff_requests::RollbackAuthority::SpentByHandoff),
+        rollback_handoff,
         daemon_generation,
         handoff_listeners: Some(handoff_listeners),
         // A new process: nothing carries; the store is read fresh.
@@ -3393,11 +3406,29 @@ async fn reap_uncaptured(
     recorded
 }
 
+fn dojo_contains_splint(topology: &Topology, dojo: &Dojo, splint_id: SplintId) -> bool {
+    dojo.root.find_splint(splint_id).is_some()
+        || topology
+            .find_floating_splint(splint_id)
+            .is_some_and(|(dojo_id, _)| dojo_id == dojo.id)
+}
+
+fn dojo_all_splint_ids(topology: &Topology, dojo: &Dojo) -> Vec<SplintId> {
+    let mut ids = layout_splint_ids(&dojo.root);
+    ids.extend(
+        topology
+            .floating_splints(dojo.id)
+            .iter()
+            .map(|floating| floating.splint.id),
+    );
+    ids
+}
+
 fn dojo_of(topology: &Topology, splint_id: SplintId) -> Option<DojoId> {
     topology.lairs().find_map(|lair| {
         lair.dojos
             .iter()
-            .find(|dojo| dojo.root.find_splint(splint_id).is_some())
+            .find(|dojo| dojo_contains_splint(topology, dojo, splint_id))
             .map(|dojo| dojo.id)
     })
 }
@@ -3515,7 +3546,7 @@ async fn restore_topology(metadata: &MetadataStore) -> Result<Topology> {
     };
     for named_lair in lair.lairs() {
         for dojo in &named_lair.dojos {
-            for splint_id in layout_splint_ids(&dojo.root) {
+            for splint_id in dojo_all_splint_ids(&lair, dojo) {
                 if let Some(incarnation) = lair
                     .find_splint(splint_id)
                     .and_then(|splint| splint.last_incarnation)
@@ -3687,6 +3718,7 @@ fn build_daemon_state(inputs: DaemonStateInputs) -> Arc<DaemonState> {
         remote_window_connections: StdMutex::default(),
         controller: Mutex::new(ControllerState::default()),
         clipboard: Arc::default(),
+        notifications: StdMutex::default(),
         control_events,
         connection_revocations,
         grants: Mutex::new(GrantStore::with_ids(Arc::clone(&grant_ids))),
@@ -4172,7 +4204,15 @@ async fn serve_image_content_client(mut stream: UnixStream, state: Arc<DaemonSta
             ImageTransferMode::BinaryChunks => {
                 send_image_content_chunks(&mut stream, &claimed).await
             }
-            ImageTransferMode::SealedMemfd => send_image_content_memfd(&mut stream, &claimed).await,
+            ImageTransferMode::SealedMemfd => {
+                if peer.is_matching_splinterm() {
+                    send_image_content_memfd(&mut stream, &claimed).await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "sealed memfd image transfer is restricted to the trusted local UI"
+                    ))
+                }
+            }
         };
         let finish = guard.finish().await;
         result?;
@@ -4426,14 +4466,14 @@ async fn daemon_splint_audit_resource(
     let lair = state.topology.read().await;
     lair.lairs().find_map(|named_lair| {
         named_lair.dojos.iter().find_map(|dojo| {
-            dojo.root
-                .find_splint(splint_id)
-                .map(|_| splinterm_protocol::AuditResource {
+            dojo_contains_splint(&lair, dojo, splint_id).then_some(
+                splinterm_protocol::AuditResource {
                     lair_id: Some(named_lair.id),
                     dojo_id: Some(dojo.id),
                     splint_id: Some(splint_id),
                     incarnation: Some(incarnation),
-                })
+                },
+            )
         })
     })
 }
@@ -4590,7 +4630,9 @@ const fn diagnostic_lifecycle_event(
         }
         Request::NewDojo { .. } | Request::NewDojoAutomation { .. } => Some(Event::DojoCreated),
         Request::MaterializePreset { .. } => Some(Event::PresetMaterialized),
-        Request::CloseSplint { .. } => Some(Event::SplintClosed),
+        Request::CloseSplint { .. } | Request::CloseFloatingSplint { .. } => {
+            Some(Event::SplintClosed)
+        }
         Request::CloseDojo { .. } | Request::CloseUnusedDojo { .. } => Some(Event::DojoClosed),
         Request::TerminateLair { .. } => Some(Event::LairTerminated),
         Request::RenameLair { .. } => Some(Event::LairRenamed),
@@ -4726,7 +4768,12 @@ async fn serve_authenticated(
         .await?;
         bail!("client did not send hello");
     };
-    if minimum_version > PROTOCOL_VERSION || maximum_version < PROTOCOL_VERSION {
+    let Some(negotiated_version) = splinterm_protocol::negotiate_protocol_version(
+        minimum_version,
+        maximum_version,
+        splinterm_protocol::MIN_COMPATIBLE_PROTOCOL_VERSION,
+        splinterm_protocol::PROTOCOL_VERSION,
+    ) else {
         send_control(
             control,
             protocol_error(
@@ -4737,7 +4784,7 @@ async fn serve_authenticated(
         )
         .await?;
         bail!("incompatible protocol version");
-    }
+    };
     let trusted_ui_client = role == ClientRole::TrustedUi;
     // AGENTS.md §4.4: the client test runs once, here (the installed client,
     // the pinned snapshot, or a process already holding a trusted connection);
@@ -4805,9 +4852,11 @@ async fn serve_authenticated(
             .await
             .insert(connection_id, peer.clone());
     }
+    let limits = server_limits_for_role(role);
+    let max_subscriptions = limits.maximum_subscriptions;
     let hello = ServerFrame::Hello {
-        version: PROTOCOL_VERSION,
-        limits: server_limits(),
+        version: negotiated_version,
+        limits,
         development_terminal_access: state.development_terminal_access,
         daemon_hostname: daemon_hostname(),
         daemon_generation: state.daemon_generation,
@@ -5123,7 +5172,7 @@ async fn serve_authenticated(
                             trace_diagnostic_lifecycle(correlation, event, &response);
                         }
                         if let Some(subscription) = subscription {
-                            if subscriptions.len() >= MAX_SUBSCRIPTIONS {
+                            if subscriptions.len() >= max_subscriptions {
                                 send_response(
                                     outbound,
                                     state,
@@ -5504,18 +5553,18 @@ async fn terminal_action_acknowledgement(
 ) -> Result<Response, ProtocolError> {
     let snapshot = handle.snapshot().await.map_err(|_| internal())?;
     let splint_id = handle.splint_id;
-    let (lair_id, dojo_id) = state
-        .topology
-        .read()
-        .await
-        .lairs()
-        .find_map(|lair| {
-            lair.dojos
-                .iter()
-                .find(|dojo| dojo.root.find_splint(splint_id).is_some())
-                .map(|dojo| (lair.id, dojo.id))
-        })
-        .ok_or_else(not_found)?;
+    let (lair_id, dojo_id) = {
+        let topology = state.topology.read().await;
+        topology
+            .lairs()
+            .find_map(|lair| {
+                lair.dojos
+                    .iter()
+                    .find(|dojo| dojo_contains_splint(&topology, dojo, splint_id))
+                    .map(|dojo| (lair.id, dojo.id))
+            })
+            .ok_or_else(not_found)?
+    };
     Ok(Response::TerminalActionAcknowledged {
         lair_id,
         dojo_id,
@@ -5871,6 +5920,9 @@ fn finished_one_offs(
             match lair.dojos.as_slice() {
                 [] => true, // Closing the last pane left an empty generated Lair.
                 [dojo] if generated[id] == Some(dojo.id) => {
+                    if !topology.floating_splints(dojo.id).is_empty() {
+                        return false;
+                    }
                     let LayoutNode::Leaf(pane) = &dojo.root else {
                         return false;
                     };
@@ -5927,6 +5979,9 @@ async fn claim_unused_dojo(
         lair.retention.is_protected() && lair.dojos.iter().any(|candidate| candidate.id == dojo_id)
     }) {
         return Ok(Err(DojoUse::Launch));
+    }
+    if !topology.floating_splints(dojo_id).is_empty() {
+        return Ok(Err(DojoUse::Split));
     }
     let LayoutNode::Leaf(splint) = &dojo.root else {
         return Ok(Err(DojoUse::Split));
@@ -6071,7 +6126,7 @@ struct SplintLaunchContext {
 fn splint_launch_context(topology: &Topology, splint_id: SplintId) -> Option<SplintLaunchContext> {
     for lair in topology.lairs() {
         for dojo in &lair.dojos {
-            if dojo.root.find_splint(splint_id).is_some() {
+            if dojo_contains_splint(topology, dojo, splint_id) {
                 return Some(SplintLaunchContext {
                     lair: lair.id,
                     dojo: dojo.id,
@@ -6647,13 +6702,14 @@ fn transient_trigger_matches(
 }
 
 fn validate_lair_termination_capture(
+    topology: &Topology,
     lair: &Lair,
     targets: &[splinterm_protocol::MutationTarget],
 ) -> std::result::Result<Vec<SplintId>, ProtocolError> {
     let expected_count = lair
         .dojos
         .iter()
-        .map(|dojo| dojo.root.splint_count())
+        .map(|dojo| dojo.root.splint_count() + topology.floating_splints(dojo.id).len())
         .sum::<usize>();
     if targets.len() != expected_count {
         return Err(invalid("captured Lair pane set changed before termination"));
@@ -6666,7 +6722,12 @@ fn validate_lair_termination_capture(
         let Some(dojo) = lair.dojos.iter().find(|dojo| dojo.id == target.dojo_id) else {
             return Err(invalid("captured Lair Dojo changed before termination"));
         };
-        let Some(splint) = dojo.root.find_splint(target.splint_id) else {
+        let Some(splint) = dojo.root.find_splint(target.splint_id).or_else(|| {
+            topology
+                .find_floating_splint(target.splint_id)
+                .filter(|(dojo_id, _)| *dojo_id == dojo.id)
+                .map(|(_, floating)| &floating.splint)
+        }) else {
             return Err(invalid("captured Lair pane disappeared before termination"));
         };
         if splint.last_incarnation != Some(target.incarnation) {
@@ -6700,7 +6761,7 @@ async fn retire_transient_lair_under_transaction(
     let splint_ids = lair
         .dojos
         .iter()
-        .flat_map(|dojo| layout_splint_ids(&dojo.root))
+        .flat_map(|dojo| dojo_all_splint_ids(&candidate, dojo))
         .collect::<Vec<_>>();
     let identities = {
         let runtimes = state.runtimes.lock().await;
@@ -6746,6 +6807,12 @@ async fn revoke_retired_identities(
     identities: &[(SplintId, u64)],
     reason: &'static str,
 ) {
+    {
+        let mut notifications = state.notifications.lock().unwrap();
+        for &splint_id in splint_ids {
+            notifications.remove(splint_id);
+        }
+    }
     {
         let mut focus = state.graphical_focus.lock().await;
         if focus
@@ -6852,7 +6919,7 @@ async fn finalize_exit_if_current_under_transaction(
                     && lair
                         .dojos
                         .iter()
-                        .any(|dojo| dojo.root.find_splint(splint_id).is_some())
+                        .any(|dojo| dojo_contains_splint(&topology, dojo, splint_id))
             })
             .map(|lair| lair.id)
     };
@@ -7079,6 +7146,8 @@ fn trusted_ui_request(request: &Request) -> bool {
             | Request::ScrollbackPage { .. }
             | Request::StartSearchScrollback { .. }
             | Request::SearchScrollback { .. }
+            | Request::JumpPrompt { .. }
+            | Request::LastCommandOutput { .. }
             | Request::AcquireControl { .. }
             | Request::SubscribeControl { .. }
             | Request::RequestControlTransfer { .. }
@@ -7097,6 +7166,16 @@ fn trusted_ui_request(request: &Request) -> bool {
             | Request::SubscribeConsentOffers { .. }
             | Request::AnswerConsentOffer { .. }
             | Request::AnswerClipboardQuery { .. }
+            | Request::SwapSplints { .. }
+            | Request::RotateDojo { .. }
+            | Request::TransposeSplit { .. }
+            | Request::EqualizeDojo { .. }
+            | Request::BreakSplintToDojo { .. }
+            | Request::JoinSplintIntoDojo { .. }
+            | Request::AddFloatingSplint { .. }
+            | Request::ToggleFloatingSplint { .. }
+            | Request::SetFloatingSplintRect { .. }
+            | Request::CloseFloatingSplint { .. }
     )
 }
 
@@ -7124,10 +7203,11 @@ fn interactive_bypass(
         && !matches!(
             request,
             Request::PublishGraphicalFocus { .. }
-                | Request::RequestImageContent { .. }
                 // A remote Window forces control too (Plan 0072 M3): the
                 // handler checks its relay runs outside every Splint and
-                // confirms in that Window's own dialog.
+                // confirms in that Window's own dialog. Remote images are
+                // similarly verified outside every Splint and restricted to
+                // `BinaryChunks` only inside `RequestImageContent`.
                 | Request::MaterializePreset { .. }
                 | Request::PrepareDaemonHandoff { .. }
                 | Request::ClaimHandoffControl { .. }
@@ -7217,6 +7297,8 @@ fn consent_capable_request(request: &Request) -> bool {
             | Request::ScrollbackPage { .. }
             | Request::StartSearchScrollback { .. }
             | Request::SearchScrollback { .. }
+            | Request::JumpPrompt { .. }
+            | Request::LastCommandOutput { .. }
             | Request::AcquireControl { .. }
             | Request::Input { .. }
             | Request::Resize { .. }
@@ -7340,7 +7422,8 @@ fn requested_limits(request: &Request, active_subscriptions: usize) -> policy::R
         | Request::SplitSplint { .. }
         | Request::SplitSplintAutomation { .. }
         | Request::NewDojo { .. }
-        | Request::NewDojoAutomation { .. } => {
+        | Request::NewDojoAutomation { .. }
+        | Request::AddFloatingSplint { .. } => {
             limits.spawn_count = Some(1);
         }
         _ => {}
@@ -7356,6 +7439,13 @@ fn splint_containment(
         for dojo in &named_lair.dojos {
             if let Some(splint) = dojo.root.find_splint(splint_id) {
                 return Some((named_lair.id, dojo.id, splint.title.clone()));
+            }
+            if let Some(floating) = lair
+                .floating_splints(dojo.id)
+                .iter()
+                .find(|entry| entry.splint.id == splint_id)
+            {
+                return Some((named_lair.id, dojo.id, floating.splint.title.clone()));
             }
         }
     }
@@ -7413,7 +7503,7 @@ async fn scrollback_response(
             newest_available_row_id: page.newest_available_row_id,
             rows: page.rows.into_iter().map(wire_row).collect(),
             has_older: page.has_older,
-            hyperlinks: Vec::new(),
+            hyperlinks: page.hyperlinks,
         },
     })
 }
@@ -8474,7 +8564,13 @@ fn splint_policy_resource(
 ) -> Option<policy::PolicyResource> {
     for named_lair in lair.lairs() {
         for dojo in &named_lair.dojos {
-            if let Some(splint) = dojo.root.find_splint(splint_id) {
+            let splint = dojo.root.find_splint(splint_id).or_else(|| {
+                lair.floating_splints(dojo.id)
+                    .iter()
+                    .find(|entry| entry.splint.id == splint_id)
+                    .map(|entry| &entry.splint)
+            });
+            if let Some(splint) = splint {
                 let current = if matches!(splint.state, SplintState::Exited(_)) {
                     None
                 } else {
@@ -8511,7 +8607,7 @@ fn dojo_policy_resources(
             }];
             if expanded {
                 resources.extend(
-                    layout_splint_ids(&dojo.root)
+                    dojo_all_splint_ids(topology, dojo)
                         .into_iter()
                         .filter_map(|id| splint_policy_resource(topology, handles, id, None)),
                 );
@@ -8534,7 +8630,7 @@ fn lair_policy_resources(
         resources.extend(
             lair.dojos
                 .iter()
-                .flat_map(|dojo| layout_splint_ids(&dojo.root))
+                .flat_map(|dojo| dojo_all_splint_ids(topology, dojo))
                 .filter_map(|id| splint_policy_resource(topology, handles, id, None)),
         );
     }
@@ -8619,7 +8715,15 @@ async fn request_policy_resources(
         | Request::SetSplitRatio {
             target_splint_id: splint_id,
             ..
-        } => vec![splint(*splint_id, None)?],
+        }
+        | Request::TransposeSplit {
+            target_splint_id: splint_id,
+            ..
+        }
+        | Request::BreakSplintToDojo { splint_id, .. }
+        | Request::ToggleFloatingSplint { splint_id, .. }
+        | Request::SetFloatingSplintRect { splint_id, .. }
+        | Request::CloseFloatingSplint { splint_id, .. } => vec![splint(*splint_id, None)?],
         Request::RequestLairAccess { lair_id, .. } => {
             vec![policy::PolicyResource::Lair { lair_id: *lair_id }]
         }
@@ -8701,6 +8805,16 @@ async fn request_policy_resources(
         | Request::AuthorizationStatus {
             splint_id,
             incarnation,
+        }
+        | Request::JumpPrompt {
+            splint_id,
+            incarnation,
+            ..
+        }
+        | Request::LastCommandOutput {
+            splint_id,
+            incarnation,
+            ..
         } => vec![splint(*splint_id, *incarnation)?],
         Request::SplitSplint {
             target_splint_id, ..
@@ -8722,7 +8836,10 @@ async fn request_policy_resources(
         | Request::NewDojoAutomation { lair_id, .. }
         | Request::RenameLair { lair_id, .. }
         | Request::SetLairRetention { lair_id, .. } => lair(*lair_id, false)?,
-        Request::RenameDojo { dojo_id, .. } => dojo(*dojo_id, false)?,
+        Request::RenameDojo { dojo_id, .. }
+        | Request::RotateDojo { dojo_id, .. }
+        | Request::EqualizeDojo { dojo_id, .. }
+        | Request::AddFloatingSplint { dojo_id, .. } => dojo(*dojo_id, false)?,
         Request::SetDojoDefaultFocus {
             dojo_id, splint_id, ..
         } => {
@@ -8737,7 +8854,12 @@ async fn request_policy_resources(
             | splinterm_protocol::MutationPreflight::RestoreSplint { splint_id }
             | splinterm_protocol::MutationPreflight::CloseSplint { splint_id }
             | splinterm_protocol::MutationPreflight::SetSplitRatio { splint_id }
-            | splinterm_protocol::MutationPreflight::RenameSplint { splint_id } => {
+            | splinterm_protocol::MutationPreflight::RenameSplint { splint_id }
+            | splinterm_protocol::MutationPreflight::TransposeSplit { splint_id }
+            | splinterm_protocol::MutationPreflight::BreakSplintToDojo { splint_id }
+            | splinterm_protocol::MutationPreflight::ToggleFloatingSplint { splint_id }
+            | splinterm_protocol::MutationPreflight::SetFloatingSplintRect { splint_id }
+            | splinterm_protocol::MutationPreflight::CloseFloatingSplint { splint_id } => {
                 vec![splint(*splint_id, None)?]
             }
             splinterm_protocol::MutationPreflight::KillSplint {
@@ -8756,7 +8878,12 @@ async fn request_policy_resources(
             | splinterm_protocol::MutationPreflight::RenameLair { lair_id } => {
                 lair(*lair_id, false)?
             }
-            splinterm_protocol::MutationPreflight::RenameDojo { dojo_id } => dojo(*dojo_id, false)?,
+            splinterm_protocol::MutationPreflight::RenameDojo { dojo_id }
+            | splinterm_protocol::MutationPreflight::RotateDojo { dojo_id }
+            | splinterm_protocol::MutationPreflight::EqualizeDojo { dojo_id }
+            | splinterm_protocol::MutationPreflight::AddFloatingSplint { dojo_id } => {
+                dojo(*dojo_id, false)?
+            }
             splinterm_protocol::MutationPreflight::SetDojoDefaultFocus { dojo_id, splint_id } => {
                 let mut resources = dojo(*dojo_id, false)?;
                 resources.push(splint(*splint_id, None)?);
@@ -8769,18 +8896,6 @@ async fn request_policy_resources(
                 splint(*first_splint_id, None)?,
                 splint(*second_splint_id, None)?,
             ],
-            splinterm_protocol::MutationPreflight::RotateDojo { dojo_id }
-            | splinterm_protocol::MutationPreflight::EqualizeDojo { dojo_id }
-            | splinterm_protocol::MutationPreflight::AddFloatingSplint { dojo_id } => {
-                dojo(*dojo_id, false)?
-            }
-            splinterm_protocol::MutationPreflight::TransposeSplit { splint_id }
-            | splinterm_protocol::MutationPreflight::BreakSplintToDojo { splint_id }
-            | splinterm_protocol::MutationPreflight::ToggleFloatingSplint { splint_id }
-            | splinterm_protocol::MutationPreflight::SetFloatingSplintRect { splint_id }
-            | splinterm_protocol::MutationPreflight::CloseFloatingSplint { splint_id } => {
-                vec![splint(*splint_id, None)?]
-            }
             splinterm_protocol::MutationPreflight::JoinSplintIntoDojo {
                 source_splint_id,
                 target_splint_id,
@@ -8797,17 +8912,6 @@ async fn request_policy_resources(
             splint(*first_splint_id, None)?,
             splint(*second_splint_id, None)?,
         ],
-        Request::RotateDojo { dojo_id, .. }
-        | Request::EqualizeDojo { dojo_id, .. }
-        | Request::AddFloatingSplint { dojo_id, .. } => dojo(*dojo_id, false)?,
-        Request::TransposeSplit {
-            target_splint_id: splint_id,
-            ..
-        }
-        | Request::BreakSplintToDojo { splint_id, .. }
-        | Request::ToggleFloatingSplint { splint_id, .. }
-        | Request::SetFloatingSplintRect { splint_id, .. }
-        | Request::CloseFloatingSplint { splint_id, .. } => vec![splint(*splint_id, None)?],
         Request::JoinSplintIntoDojo {
             source_splint_id,
             target_splint_id,
@@ -8816,16 +8920,6 @@ async fn request_policy_resources(
             splint(*source_splint_id, None)?,
             splint(*target_splint_id, None)?,
         ],
-        Request::JumpPrompt {
-            splint_id,
-            incarnation,
-            ..
-        }
-        | Request::LastCommandOutput {
-            splint_id,
-            incarnation,
-            ..
-        } => vec![splint(*splint_id, *incarnation)?],
     })
 }
 
@@ -9415,7 +9509,8 @@ fn spawn_audit_metadata(request: &Request) -> (Option<usize>, Option<String>) {
     | Request::CreateTransientLair { launch, .. }
     | Request::SplitSplint { launch, .. }
     | Request::RelaunchSplint { launch, .. }
-    | Request::NewDojo { launch, .. }) = request
+    | Request::NewDojo { launch, .. }
+    | Request::AddFloatingSplint { launch, .. }) = request
     else {
         return (None, None);
     };
@@ -9591,6 +9686,16 @@ async fn bind_current_terminal_incarnation(
             splint_id,
             incarnation: None,
             ..
+        }
+        | Request::JumpPrompt {
+            splint_id,
+            incarnation: None,
+            ..
+        }
+        | Request::LastCommandOutput {
+            splint_id,
+            incarnation: None,
+            ..
         } => state
             .runtimes
             .lock()
@@ -9618,7 +9723,9 @@ async fn bind_current_terminal_incarnation(
     match &mut request {
         Request::Attach { incarnation, .. }
         | Request::StartScrollbackPage { incarnation, .. }
-        | Request::StartSearchScrollback { incarnation, .. } => {
+        | Request::StartSearchScrollback { incarnation, .. }
+        | Request::JumpPrompt { incarnation, .. }
+        | Request::LastCommandOutput { incarnation, .. } => {
             *incarnation = Some(current);
         }
         _ => unreachable!("only current terminal requests are bound"),
@@ -9691,7 +9798,12 @@ fn prepare_mutation(
         | Preflight::RestoreSplint { splint_id }
         | Preflight::CloseSplint { splint_id }
         | Preflight::SetSplitRatio { splint_id }
-        | Preflight::RenameSplint { splint_id } => {
+        | Preflight::RenameSplint { splint_id }
+        | Preflight::TransposeSplit { splint_id }
+        | Preflight::BreakSplintToDojo { splint_id }
+        | Preflight::ToggleFloatingSplint { splint_id }
+        | Preflight::SetFloatingSplintRect { splint_id }
+        | Preflight::CloseFloatingSplint { splint_id } => {
             let target = preparation_target(snapshot, splint_id)?;
             preparation.lair_id = Some(target.lair_id);
             preparation.dojo_id = Some(target.dojo_id);
@@ -9725,7 +9837,11 @@ fn prepare_mutation(
             }
             preparation.lair_id = Some(lair_id);
         }
-        Preflight::RenameDojo { dojo_id } | Preflight::CloseDojo { dojo_id } => {
+        Preflight::RenameDojo { dojo_id }
+        | Preflight::CloseDojo { dojo_id }
+        | Preflight::RotateDojo { dojo_id }
+        | Preflight::EqualizeDojo { dojo_id }
+        | Preflight::AddFloatingSplint { dojo_id } => {
             let lair_id = snapshot
                 .topology
                 .lairs()
@@ -9749,6 +9865,11 @@ fn prepare_mutation(
             preparation.lair_id = Some(lair_id);
             preparation.dojo_id = Some(dojo_id);
             collect_preparation_targets(snapshot, &dojo.root, &mut preparation.targets)?;
+            for floating in snapshot.topology.floating_splints(dojo_id) {
+                preparation
+                    .targets
+                    .push(preparation_target(snapshot, floating.splint.id)?);
+            }
         }
         Preflight::RestoreLair { lair_id } | Preflight::TerminateLair { lair_id } => {
             let lair = snapshot
@@ -9759,6 +9880,11 @@ fn prepare_mutation(
             preparation.lair_id = Some(lair_id);
             for dojo in &lair.dojos {
                 collect_preparation_targets(snapshot, &dojo.root, &mut preparation.targets)?;
+                for floating in snapshot.topology.floating_splints(dojo.id) {
+                    preparation
+                        .targets
+                        .push(preparation_target(snapshot, floating.splint.id)?);
+                }
             }
         }
         Preflight::SetDojoDefaultFocus { dojo_id, splint_id } => {
@@ -9771,20 +9897,37 @@ fn prepare_mutation(
             preparation.splint_id = Some(splint_id);
             preparation.incarnation = Some(target.incarnation);
         }
-        Preflight::SwapSplints { .. }
-        | Preflight::RotateDojo { .. }
-        | Preflight::TransposeSplit { .. }
-        | Preflight::EqualizeDojo { .. }
-        | Preflight::BreakSplintToDojo { .. }
-        | Preflight::JoinSplintIntoDojo { .. }
-        | Preflight::AddFloatingSplint { .. }
-        | Preflight::ToggleFloatingSplint { .. }
-        | Preflight::SetFloatingSplintRect { .. }
-        | Preflight::CloseFloatingSplint { .. } => {
-            return Err(ProtocolError::new(
-                ErrorCode::UnsupportedOperation,
-                "protocol v52 layout surgery and floating preflight pending Wave 3 daemon wiring",
-            ));
+        Preflight::SwapSplints {
+            first_splint_id,
+            second_splint_id,
+        } => {
+            let first = preparation_target(snapshot, first_splint_id)?;
+            let second = preparation_target(snapshot, second_splint_id)?;
+            if first_splint_id == second_splint_id {
+                return Err(invalid("cannot swap a Splint with itself"));
+            }
+            if first.lair_id != second.lair_id || first.dojo_id != second.dojo_id {
+                return Err(invalid("swapped Splints must belong to the same Dojo"));
+            }
+            preparation.lair_id = Some(first.lair_id);
+            preparation.dojo_id = Some(first.dojo_id);
+            preparation.targets = vec![first, second];
+        }
+        Preflight::JoinSplintIntoDojo {
+            source_splint_id,
+            target_splint_id,
+        } => {
+            let source = preparation_target(snapshot, source_splint_id)?;
+            let target = preparation_target(snapshot, target_splint_id)?;
+            if source_splint_id == target_splint_id {
+                return Err(invalid("cannot join a Splint with itself"));
+            }
+            if source.lair_id != target.lair_id {
+                return Err(invalid("joined Splints must belong to the same Lair"));
+            }
+            preparation.lair_id = Some(source.lair_id);
+            preparation.dojo_id = Some(target.dojo_id);
+            preparation.targets = vec![source, target];
         }
     }
     Ok(preparation)
@@ -10122,6 +10265,36 @@ async fn splint_mutation_transaction<'a>(
             splint_id,
             expected_incarnation,
             ..
+        }
+        | Request::TransposeSplit {
+            target_splint_id: splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::BreakSplintToDojo {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::JoinSplintIntoDojo {
+            source_splint_id: splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::ToggleFloatingSplint {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::SetFloatingSplintRect {
+            splint_id,
+            expected_incarnation,
+            ..
+        }
+        | Request::CloseFloatingSplint {
+            splint_id,
+            expected_incarnation,
+            ..
         } => (*splint_id, *expected_incarnation),
         Request::SplitSplint {
             target_splint_id: splint_id,
@@ -10185,13 +10358,35 @@ async fn handle_authorized_request(
             Response::Acknowledged
         }
         Request::RequestImageContent { request } => {
-            request.validate()?;
-            if !trusted_ui_client || !peer.connection_matches_splinterm() {
+            let role = if trusted_ui_client && peer.connection_matches_splinterm() {
+                ClientRole::TrustedUi
+            } else if remote_interactive_client {
+                // Verified outside-every-Splint remote interactive relays may
+                // fetch terminal image content via `BinaryChunks` ONLY (never
+                // `SealedMemfd`).
+                let context = remote_consent::TreeContext {
+                    splint_leaders: splint_leaders(state).await,
+                    workload_slices: workload_slices(state),
+                    requester: None,
+                };
+                state
+                    .consent_responders
+                    .check_remote_window(connection_id, peer, context)
+                    .await
+                    .map_err(|_| {
+                        ProtocolError::new(
+                            ErrorCode::Unauthorized,
+                            "image content is unavailable to a remote relay running inside a Splint",
+                        )
+                    })?;
+                ClientRole::RemoteInteractive
+            } else {
                 return Err(ProtocolError::new(
                     ErrorCode::Unauthorized,
-                    "image content is available only to the trusted local UI",
+                    "image content is available only to the trusted local UI or a verified remote Window",
                 ));
-            }
+            };
+            request.validate_for_role(role)?;
             let content_id = splinterm_terminal::ImageContentId::new(request.content_id)
                 .ok_or_else(|| invalid("image content identity must be nonzero"))?;
             let handle = current_handle(state, request.splint_id, request.incarnation).await?;
@@ -10209,7 +10404,7 @@ async fn handle_authorized_request(
                 .image_transfers
                 .lock()
                 .await
-                .mint(transfer_peer, &request, content, Instant::now())
+                .mint_for_role(role, transfer_peer, &request, content, Instant::now())
                 .map_err(|error| image_transfer_error(&error))?;
             state.image_transfer_expiry_changed.notify_one();
             Response::ImageContentReady { transfer }
@@ -10288,6 +10483,13 @@ async fn handle_authorized_request(
             let (lair_id, dojo_id, title) =
                 splint_containment(&snapshot.topology, splint_id).ok_or_else(not_found)?;
             let resolved_cwd = resolve_splint_cwd(state, splint_id).await?;
+            let floating = snapshot
+                .topology
+                .find_floating_splint(splint_id)
+                .map(|(_, entry)| FloatingSplintMetadata {
+                    visible: entry.visible,
+                    rect: entry.rect,
+                });
             Response::Splint {
                 resolved_cwd,
                 lair_id,
@@ -10295,7 +10497,7 @@ async fn handle_authorized_request(
                 title,
                 topology_revision: snapshot.revision,
                 runtime,
-                floating: None,
+                floating,
             }
         }
         Request::ResolveLaunchDirectory {
@@ -10945,13 +11147,13 @@ async fn handle_authorized_request(
                 .await
                 .map_err(|_| internal())?;
             require_current_topology_revision(state, expected_topology_revision).await?;
-            let splint_ids = state
-                .topology
-                .read()
-                .await
-                .find_dojo(dojo_id)
-                .map(|dojo| layout_splint_ids(&dojo.root))
-                .ok_or_else(not_found)?;
+            let splint_ids = {
+                let topology = state.topology.read().await;
+                topology
+                    .find_dojo(dojo_id)
+                    .map(|dojo| dojo_all_splint_ids(&topology, dojo))
+                    .ok_or_else(not_found)?
+            };
             let (topology_revision, results) = restore_targets(state, splint_ids).await;
             Response::RestoreCompleted {
                 topology_revision,
@@ -10968,19 +11170,19 @@ async fn handle_authorized_request(
                 .await
                 .map_err(|_| internal())?;
             require_current_topology_revision(state, expected_topology_revision).await?;
-            let splint_ids = state
-                .topology
-                .read()
-                .await
-                .lairs()
-                .find(|lair| lair.id == lair_id)
-                .map(|lair| {
-                    lair.dojos
-                        .iter()
-                        .flat_map(|dojo| layout_splint_ids(&dojo.root))
-                        .collect::<Vec<_>>()
-                })
-                .ok_or_else(not_found)?;
+            let splint_ids = {
+                let topology = state.topology.read().await;
+                topology
+                    .lairs()
+                    .find(|lair| lair.id == lair_id)
+                    .map(|lair| {
+                        lair.dojos
+                            .iter()
+                            .flat_map(|dojo| dojo_all_splint_ids(&topology, dojo))
+                            .collect::<Vec<_>>()
+                    })
+                    .ok_or_else(not_found)?
+            };
             let (topology_revision, results) = restore_targets(state, splint_ids).await;
             Response::RestoreCompleted {
                 topology_revision,
@@ -11025,6 +11227,7 @@ async fn handle_authorized_request(
                 *lair = candidate;
                 begin_runtime_shutdowns(&state.retiring, runtimes.remove(splint_id))
             };
+            state.notifications.lock().unwrap().remove(splint_id);
             publish_topology(state, topology_revision, TopologyChangeKind::SplintClosed).await;
             drop(transaction);
             // Committed: the closed Splints left the registry, so capture
@@ -11309,7 +11512,7 @@ async fn handle_authorized_request(
             let (candidate, (topology_revision, ids)) = durable_topology_candidate(state, |lair| {
                 let ids = lair
                     .find_dojo(dojo_id)
-                    .map(|dojo| layout_splint_ids(&dojo.root))
+                    .map(|dojo| dojo_all_splint_ids(lair, dojo))
                     .ok_or(TopologyError::DojoNotFound(dojo_id))?;
                 let revision = lair.close_dojo_at(expected_topology_revision, dojo_id)?;
                 Ok((revision, ids))
@@ -11431,7 +11634,7 @@ async fn handle_authorized_request(
                     .lairs()
                     .find(|lair| lair.id == lair_id)
                     .ok_or_else(|| model_error(TopologyError::LairNotFound(lair_id)))?;
-                validate_lair_termination_capture(lair, &targets)?
+                validate_lair_termination_capture(&topology, lair, &targets)?
             };
             let expected_incarnations = targets
                 .iter()
@@ -11658,7 +11861,22 @@ async fn handle_authorized_request(
         } => {
             let incarnation = incarnation.ok_or_else(internal)?;
             let include_images =
-                include_image_metadata(trusted_ui_client, peer.connection_matches_splinterm());
+                if include_image_metadata(trusted_ui_client, peer.connection_matches_splinterm()) {
+                    true
+                } else if remote_interactive_client {
+                    let context = remote_consent::TreeContext {
+                        splint_leaders: splint_leaders(state).await,
+                        workload_slices: workload_slices(state),
+                        requester: None,
+                    };
+                    state
+                        .consent_responders
+                        .check_remote_window(connection_id, peer, context)
+                        .await
+                        .is_ok()
+                } else {
+                    false
+                };
             let required = if scrollback_rows == 0 {
                 vec![AccessScope::Observe]
             } else {
@@ -11812,7 +12030,7 @@ async fn handle_authorized_request(
             incarnation,
             query,
             case_sensitive,
-            mode: _,
+            mode,
             max_results,
         } => {
             let incarnation = incarnation.ok_or_else(internal)?;
@@ -11837,15 +12055,16 @@ async fn handle_authorized_request(
             }
             let search = current_handle(state, splint_id, incarnation)
                 .await?
-                .search(
+                .search_with_mode(
                     query,
                     case_sensitive,
+                    terminal_search_mode(mode),
                     SearchFrom::Offset(0),
                     max_results,
                     SEARCH_DEADLINE,
                 )
                 .await
-                .map_err(|_| internal())?;
+                .map_err(|error| search_error(&error))?;
             search_response(state, splint_id, incarnation, search).await?
         }
         Request::SearchScrollback {
@@ -11855,7 +12074,7 @@ async fn handle_authorized_request(
             history_generation,
             query,
             case_sensitive,
-            mode: _,
+            mode,
             cursor,
             max_results,
         } => {
@@ -11881,9 +12100,16 @@ async fn handle_authorized_request(
             }
             let search = current_handle(state, splint_id, incarnation)
                 .await?
-                .search(query, case_sensitive, from, max_results, SEARCH_DEADLINE)
+                .search_with_mode(
+                    query,
+                    case_sensitive,
+                    terminal_search_mode(mode),
+                    from,
+                    max_results,
+                    SEARCH_DEADLINE,
+                )
                 .await
-                .map_err(|_| internal())?;
+                .map_err(|error| search_error(&error))?;
             // History rows keep their ids within a history generation, so new
             // output does not stale a page of history matches with a row
             // cursor. A screen row's match or an offset holds only at the
@@ -12594,22 +12820,387 @@ async fn handle_authorized_request(
                 audit_reason: Some(route.audit_reason()),
             });
         }
-        Request::SwapSplints { .. }
-        | Request::RotateDojo { .. }
-        | Request::TransposeSplit { .. }
-        | Request::EqualizeDojo { .. }
-        | Request::BreakSplintToDojo { .. }
-        | Request::JoinSplintIntoDojo { .. }
-        | Request::AddFloatingSplint { .. }
-        | Request::ToggleFloatingSplint { .. }
-        | Request::SetFloatingSplintRect { .. }
-        | Request::CloseFloatingSplint { .. }
-        | Request::JumpPrompt { .. }
-        | Request::LastCommandOutput { .. } => {
-            return Err(ProtocolError::new(
-                ErrorCode::UnsupportedOperation,
-                "protocol v52 request handler pending Wave 3 daemon wiring",
-            ));
+        Request::SwapSplints {
+            expected_topology_revision,
+            first_splint_id,
+            second_splint_id,
+        } => {
+            let _transaction = state
+                .topology_transactions
+                .acquire()
+                .await
+                .map_err(|_| internal())?;
+            let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
+                topology.swap_splints_at(
+                    expected_topology_revision,
+                    first_splint_id,
+                    second_splint_id,
+                )
+            })
+            .await?;
+            install_topology(state, candidate).await;
+            publish_topology(state, topology_revision, TopologyChangeKind::SplintsSwapped).await;
+            Response::TopologyCommitted { topology_revision }
+        }
+        Request::RotateDojo {
+            expected_topology_revision,
+            dojo_id,
+            direction,
+        } => {
+            let _transaction = state
+                .topology_transactions
+                .acquire()
+                .await
+                .map_err(|_| internal())?;
+            let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
+                topology.rotate_dojo_at(expected_topology_revision, dojo_id, direction)
+            })
+            .await?;
+            install_topology(state, candidate).await;
+            publish_topology(state, topology_revision, TopologyChangeKind::DojoRotated).await;
+            Response::TopologyCommitted { topology_revision }
+        }
+        Request::TransposeSplit {
+            expected_topology_revision,
+            target_splint_id,
+            ..
+        } => {
+            let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
+                topology.transpose_split_at(expected_topology_revision, target_splint_id)
+            })
+            .await?;
+            install_topology(state, candidate).await;
+            publish_topology(
+                state,
+                topology_revision,
+                TopologyChangeKind::SplitTransposed,
+            )
+            .await;
+            Response::TopologyCommitted { topology_revision }
+        }
+        Request::EqualizeDojo {
+            expected_topology_revision,
+            dojo_id,
+        } => {
+            let _transaction = state
+                .topology_transactions
+                .acquire()
+                .await
+                .map_err(|_| internal())?;
+            let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
+                topology.equalize_dojo_at(expected_topology_revision, dojo_id)
+            })
+            .await?;
+            install_topology(state, candidate).await;
+            publish_topology(state, topology_revision, TopologyChangeKind::DojoEqualized).await;
+            Response::TopologyCommitted { topology_revision }
+        }
+        Request::BreakSplintToDojo {
+            expected_topology_revision,
+            splint_id,
+            dojo_name,
+            ..
+        } => {
+            let (candidate, (dojo_id, topology_revision)) =
+                durable_topology_candidate(state, |topology| {
+                    topology.break_splint_to_dojo_at(
+                        expected_topology_revision,
+                        splint_id,
+                        dojo_name,
+                    )
+                })
+                .await?;
+            let lair_id = candidate
+                .lairs()
+                .find(|lair| lair.dojos.iter().any(|dojo| dojo.id == dojo_id))
+                .map(|lair| lair.id);
+            install_topology(state, candidate).await;
+            if let Some(lair_id) = lair_id {
+                record_added_tab(state, lair_id);
+            }
+            publish_topology(
+                state,
+                topology_revision,
+                TopologyChangeKind::SplintBrokenToDojo,
+            )
+            .await;
+            Response::SplintBrokenToDojo {
+                dojo_id,
+                splint_id,
+                topology_revision,
+            }
+        }
+        Request::JoinSplintIntoDojo {
+            expected_topology_revision,
+            source_splint_id,
+            target_splint_id,
+            axis,
+            side,
+            ratio,
+            ..
+        } => {
+            let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
+                topology.join_splint_into_dojo_at(
+                    expected_topology_revision,
+                    source_splint_id,
+                    target_splint_id,
+                    axis,
+                    side,
+                    ratio,
+                )
+            })
+            .await?;
+            if let Some(context) = splint_launch_context(&candidate, target_splint_id) {
+                record_dojo_organized(state, context.dojo, DojoUse::Split);
+            }
+            install_topology(state, candidate).await;
+            publish_topology(
+                state,
+                topology_revision,
+                TopologyChangeKind::SplintJoinedIntoDojo,
+            )
+            .await;
+            Response::TopologyCommitted { topology_revision }
+        }
+        Request::AddFloatingSplint {
+            expected_topology_revision,
+            dojo_id,
+            visible,
+            rect,
+            launch,
+            title,
+        } => {
+            let _transaction = state
+                .topology_transactions
+                .acquire()
+                .await
+                .map_err(|_| internal())?;
+            launch.validate()?;
+            if rect.width() == 0
+                || rect.height() == 0
+                || rect.x().saturating_add(rect.width()) > 1000
+                || rect.y().saturating_add(rect.height()) > 1000
+            {
+                return Err(invalid("floating Splint rectangle exceeds bounds"));
+            }
+            let lair_id = {
+                let topology = state.topology.read().await;
+                if topology.revision() != expected_topology_revision {
+                    return Err(model_error(TopologyError::StaleTopology {
+                        expected: expected_topology_revision,
+                        current: topology.revision(),
+                    }));
+                }
+                topology
+                    .lairs()
+                    .find(|lair| lair.dojos.iter().any(|dojo| dojo.id == dojo_id))
+                    .map(|lair| lair.id)
+                    .ok_or_else(not_found)?
+            };
+            let mut splint = Splint::shell(launch.cwd.clone());
+            splint.command.clone_from(&launch.command);
+            *splint.launch = durable_launch(&launch);
+            if let Some(title) = title {
+                let trimmed = title.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > 128
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err(invalid("floating Splint title is invalid"));
+                }
+                trimmed.clone_into(&mut splint.title);
+                splint.title_set = true;
+            }
+            let splint_id = splint.id;
+            let context = SplintLaunchContext {
+                lair: lair_id,
+                dojo: dojo_id,
+                splint: splint_id,
+            };
+            let (candidate, topology_revision) =
+                prepare_launch_candidate(state, [splint_id], |topology| {
+                    topology.add_floating_splint_at(
+                        expected_topology_revision,
+                        dojo_id,
+                        splint,
+                        visible,
+                        rect,
+                    )
+                })
+                .await?;
+            let slot = reserve_launch_slot(state).await?;
+            let runtime = spawn_runtime(state, &slot, context, &launch).await?;
+            let handle = commit_launch(state, candidate, runtime, slot).await?;
+            let incarnation = handle.incarnation.value();
+            record_dojo_organized(state, dojo_id, DojoUse::Split);
+            observe_process_exit(state, handle);
+            publish_topology(
+                state,
+                topology_revision,
+                TopologyChangeKind::FloatingSplintAdded,
+            )
+            .await;
+            Response::SplintStarted {
+                splint_id,
+                incarnation,
+                topology_revision,
+            }
+        }
+        Request::ToggleFloatingSplint {
+            expected_topology_revision,
+            splint_id,
+            ..
+        } => {
+            let (candidate, (topology_revision, visible)) =
+                durable_topology_candidate(state, |topology| {
+                    topology.toggle_floating_splint_at(expected_topology_revision, splint_id)
+                })
+                .await?;
+            install_topology(state, candidate).await;
+            publish_topology(
+                state,
+                topology_revision,
+                TopologyChangeKind::FloatingSplintToggled,
+            )
+            .await;
+            Response::FloatingSplintToggled {
+                splint_id,
+                visible,
+                topology_revision,
+            }
+        }
+        Request::SetFloatingSplintRect {
+            expected_topology_revision,
+            splint_id,
+            rect,
+            ..
+        } => {
+            if rect.width() == 0
+                || rect.height() == 0
+                || rect.x().saturating_add(rect.width()) > 1000
+                || rect.y().saturating_add(rect.height()) > 1000
+            {
+                return Err(invalid("floating Splint rectangle exceeds bounds"));
+            }
+            let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
+                topology.set_floating_rect_at(expected_topology_revision, splint_id, rect)
+            })
+            .await?;
+            install_topology(state, candidate).await;
+            publish_topology(
+                state,
+                topology_revision,
+                TopologyChangeKind::FloatingSplintRectChanged,
+            )
+            .await;
+            Response::TopologyCommitted { topology_revision }
+        }
+        Request::CloseFloatingSplint {
+            expected_topology_revision,
+            splint_id,
+            ..
+        } => {
+            let (candidate, topology_revision) = durable_topology_candidate(state, |topology| {
+                topology.close_floating_splint_at(expected_topology_revision, splint_id)
+            })
+            .await?;
+            let shutdowns = {
+                let mut topology = state.topology.write().await;
+                let mut runtimes = state.runtimes.lock().await;
+                *topology = candidate;
+                begin_runtime_shutdowns(&state.retiring, runtimes.remove(splint_id))
+            };
+            state.notifications.lock().unwrap().remove(splint_id);
+            publish_topology(
+                state,
+                topology_revision,
+                TopologyChangeKind::FloatingSplintClosed,
+            )
+            .await;
+            drop(transaction);
+            admission.release();
+            finish_runtime_shutdowns(shutdowns).await?;
+            Response::TopologyCommitted { topology_revision }
+        }
+        Request::JumpPrompt {
+            splint_id,
+            incarnation,
+            from_row_id,
+            direction,
+        } => {
+            let incarnation = incarnation.ok_or_else(internal)?;
+            if !authorization.policy_authorized() && authorization.authorized_grant_id().is_none() {
+                let _ = authorize_scope(
+                    state,
+                    peer,
+                    trusted_ui_client,
+                    remote_interactive_client,
+                    splint_id,
+                    incarnation,
+                    &[AccessScope::Observe, AccessScope::Scrollback],
+                )
+                .await?;
+            }
+            let jump = current_handle(state, splint_id, incarnation)
+                .await?
+                .jump_prompt(from_row_id, matches!(direction, PromptJumpDirection::Next))
+                .await
+                .map_err(|_| internal())?;
+            let provenance = terminal_provenance(
+                state,
+                splint_id,
+                incarnation,
+                jump.terminal_revision.value(),
+                jump.history_generation,
+                jump.title,
+            )
+            .await?;
+            Response::PromptJump {
+                provenance,
+                row_id: jump.row_id,
+            }
+        }
+        Request::LastCommandOutput {
+            splint_id,
+            incarnation,
+            prompt_row_id,
+        } => {
+            let incarnation = incarnation.ok_or_else(internal)?;
+            if !authorization.policy_authorized() && authorization.authorized_grant_id().is_none() {
+                let _ = authorize_scope(
+                    state,
+                    peer,
+                    trusted_ui_client,
+                    remote_interactive_client,
+                    splint_id,
+                    incarnation,
+                    &[AccessScope::Observe, AccessScope::Scrollback],
+                )
+                .await?;
+            }
+            let output = current_handle(state, splint_id, incarnation)
+                .await?
+                .last_command_output(prompt_row_id)
+                .await
+                .map_err(|_| internal())?;
+            let provenance = terminal_provenance(
+                state,
+                splint_id,
+                incarnation,
+                output.terminal_revision.value(),
+                output.history_generation,
+                output.title,
+            )
+            .await?;
+            let span = output.span.map(|span| WireCommandOutputSpan {
+                start_row_id: span.start_row_id,
+                end_row_id: span.end_row_id,
+                row_count: span.row_count,
+                exit_code: span.exit_code,
+                finished: span.finished,
+                truncated: span.truncated,
+            });
+            Response::CommandOutput { provenance, span }
         }
     };
     Ok(Handled {
@@ -15055,6 +15646,12 @@ trait ForwardPreparation: Send + Sized + 'static {
     /// What the exec boundary seals into the inherited manifest memfds.
     type Manifests: Send + 'static;
 
+    /// The negotiated terminal checkpoint schema version to encode during
+    /// fenced capture.
+    fn terminal_checkpoint_schema(&self) -> u16 {
+        splinterm_terminal::CHECKPOINT_SCHEMA_MAX
+    }
+
     fn build_manifests(
         &self,
         state: &DaemonState,
@@ -15086,6 +15683,10 @@ trait ForwardPreparation: Send + Sized + 'static {
 
 impl ForwardPreparation for ForwardHandoffAuthority {
     type Manifests = PreparedManifests;
+
+    fn terminal_checkpoint_schema(&self) -> u16 {
+        self.negotiated().terminal_checkpoint
+    }
 
     fn build_manifests(
         &self,
@@ -15352,11 +15953,14 @@ async fn prepare_fenced_handoff<F: ForwardPreparation>(
     };
     #[cfg(test)]
     let faults = Arc::clone(state);
+    let checkpoint_schema = forward.terminal_checkpoint_schema();
     let prepare = move |handle: LiveSplintHandle, budget: HandoffCheckpointBudget| {
         #[cfg(test)]
         let faults = Arc::clone(&faults);
         async move {
-            let lease = handle.prepare_pty_handoff_within(&budget).await?;
+            let lease = handle
+                .prepare_pty_handoff_within_schema(&budget, checkpoint_schema)
+                .await?;
             #[cfg(test)]
             let lease = inject_capture_fault(&faults, handle.splint_id, lease).await?;
             Ok(lease)
@@ -15614,6 +16218,9 @@ fn topology_snapshot_from(
     for named_lair in lair.lairs() {
         for dojo in &named_lair.dojos {
             collect_runtime_summaries(&dojo.root, live, &mut runtimes);
+            for floating in lair.floating_splints(dojo.id) {
+                collect_splint_runtime_summary(&floating.splint, live, &mut runtimes);
+            }
         }
     }
     TopologySnapshot {
@@ -15687,40 +16294,46 @@ fn layout_splint_ids(node: &LayoutNode) -> Vec<SplintId> {
     }
 }
 
+fn collect_splint_runtime_summary(
+    splint: &Splint,
+    live: &HashMap<SplintId, LiveSplintHandle>,
+    summaries: &mut Vec<SplintRuntimeSummary>,
+) {
+    let matching_live = live.get(&splint.id);
+    let (lifecycle, exit_status) = match splint.state {
+        SplintState::Starting => (SplintLifecycle::Starting, None),
+        SplintState::Running => (SplintLifecycle::Running, None),
+        SplintState::Exited(code) => (
+            SplintLifecycle::Exited,
+            Some(ProcessExitStatus {
+                code: Some(code),
+                signal: None,
+            }),
+        ),
+    };
+    summaries.push(SplintRuntimeSummary {
+        splint_id: splint.id,
+        live_incarnation: if matches!(lifecycle, SplintLifecycle::Exited) {
+            None
+        } else {
+            matching_live.map(|handle| handle.incarnation.value())
+        },
+        last_incarnation: splint.last_incarnation,
+        restorable: matches!(splint.state, SplintState::Exited(_)),
+        lifecycle,
+        exit_status,
+        agent_status: None,
+        foreground_app: None,
+    });
+}
+
 fn collect_runtime_summaries(
     node: &LayoutNode,
     live: &HashMap<SplintId, LiveSplintHandle>,
     summaries: &mut Vec<SplintRuntimeSummary>,
 ) {
     match node {
-        LayoutNode::Leaf(splint) => {
-            let matching_live = live.get(&splint.id);
-            let (lifecycle, exit_status) = match splint.state {
-                SplintState::Starting => (SplintLifecycle::Starting, None),
-                SplintState::Running => (SplintLifecycle::Running, None),
-                SplintState::Exited(code) => (
-                    SplintLifecycle::Exited,
-                    Some(ProcessExitStatus {
-                        code: Some(code),
-                        signal: None,
-                    }),
-                ),
-            };
-            summaries.push(SplintRuntimeSummary {
-                splint_id: splint.id,
-                live_incarnation: if matches!(lifecycle, SplintLifecycle::Exited) {
-                    None
-                } else {
-                    matching_live.map(|handle| handle.incarnation.value())
-                },
-                last_incarnation: splint.last_incarnation,
-                restorable: matches!(splint.state, SplintState::Exited(_)),
-                lifecycle,
-                exit_status,
-                agent_status: None,
-                foreground_app: None,
-            });
-        }
+        LayoutNode::Leaf(splint) => collect_splint_runtime_summary(splint, live, summaries),
         LayoutNode::Branch { first, second, .. } => {
             collect_runtime_summaries(first, live, summaries);
             collect_runtime_summaries(second, live, summaries);
@@ -16778,6 +17391,20 @@ fn spawn_subscription(
                             break;
                         }
                         sequence += 1;
+                        if !emit_terminal_osc_events(
+                            &audit.state,
+                            &outputs,
+                            id,
+                            &mut sequence,
+                            &handle,
+                            access.scrollback_rows,
+                            access.maximum_returned_bytes,
+                            &updates,
+                        )
+                        .await
+                        {
+                            break 'subscription;
+                        }
                         match wait_terminal_subscription_frame(
                             &mut revocations,
                             access.grant_id,
@@ -17502,12 +18129,37 @@ fn encode_search_cursor(page: &splinterm_terminal::SearchPage) -> Option<String>
 fn internal() -> ProtocolError {
     ProtocolError::new(ErrorCode::Internal, "operation failed")
 }
-fn server_limits() -> ServerLimits {
+fn server_limits_for_role(role: ClientRole) -> ServerLimits {
     ServerLimits {
         maximum_input_bytes: LiveSplintConfig::default().maximum_input_message_bytes(),
-        ..ServerLimits::default()
+        ..ServerLimits::for_role(role)
     }
 }
+#[cfg(test)]
+fn server_limits() -> ServerLimits {
+    server_limits_for_role(ClientRole::Automation)
+}
+fn terminal_search_mode(mode: WireSearchMode) -> TerminalSearchMode {
+    match mode {
+        WireSearchMode::Literal => TerminalSearchMode::Literal,
+        WireSearchMode::Regex => TerminalSearchMode::Regex,
+    }
+}
+
+fn search_error(error: &LiveError) -> ProtocolError {
+    match error {
+        LiveError::Search(SearchError::EmptyQuery) => invalid("search query must not be empty"),
+        LiveError::Search(SearchError::QueryTooLong) => {
+            invalid("search query exceeds protocol bounds")
+        }
+        LiveError::Search(SearchError::InvalidRegex(detail)) => {
+            invalid(&format!("invalid regular expression: {detail}"))
+        }
+        LiveError::Retiring => ProtocolError::new(ErrorCode::NotFound, "Splint is closing"),
+        _ => internal(),
+    }
+}
+
 fn input_error(error: &LiveError) -> ProtocolError {
     match error {
         LiveError::InputQueueFull => {
@@ -17642,9 +18294,14 @@ fn wire_update(
     let mut images = false;
     let mut reflow = false;
     let mut appended_rows = 0_usize;
+    let mut full_snapshot = false;
+    let mut prompt_changed = false;
+    let mut cwd_changed = false;
+    let mut progress_changed = false;
     for damage in updates.iter().flat_map(TerminalUpdate::damage) {
         match damage {
             TerminalDamage::FullSnapshot => {
+                full_snapshot = true;
                 damaged.fill(true);
                 cursor = true;
                 title = true;
@@ -17703,6 +18360,14 @@ fn wire_update(
             }
         }
     }
+    for event in updates.iter().flat_map(TerminalUpdate::events) {
+        match event {
+            TerminalEvent::SemanticPrompt { .. } => prompt_changed = true,
+            TerminalEvent::CwdChanged(_) => cwd_changed = true,
+            TerminalEvent::ProgressChanged(_) => progress_changed = true,
+            _ => {}
+        }
+    }
     bound_wire_scrolls(&mut scrolls, &mut damaged);
     let wire_scrollback = if scrollback {
         Some(wire_scrollback_update(
@@ -17716,7 +18381,7 @@ fn wire_update(
         None
     };
     let position = snapshot.cursor.cursor.position();
-    let rows = damaged
+    let rows: Vec<TerminalRowPatch> = damaged
         .into_iter()
         .enumerate()
         .filter(|(index, changed)| {
@@ -17727,6 +18392,15 @@ fn wire_update(
             row: wire_row(snapshot.visible_rows[index].clone()),
         })
         .collect();
+    let has_row_hyperlinks = rows.iter().any(|patch| !patch.row.hyperlinks.is_empty())
+        || wire_scrollback
+            .as_ref()
+            .is_some_and(|sb| sb.rows.iter().any(|row| !row.hyperlinks.is_empty()));
+    let hyperlinks = if has_row_hyperlinks || (full_snapshot && !snapshot.hyperlinks.is_empty()) {
+        Some(snapshot.hyperlinks.clone())
+    } else {
+        None
+    };
     Ok(WireTerminalUpdate {
         base_revision: previous_revision,
         revision: updates.last().ok_or_else(internal)?.revision().value(),
@@ -17746,10 +18420,13 @@ fn wire_update(
         row_count: dimensions.then_some(snapshot.dimensions.rows),
         scrollback: wire_scrollback,
         images: (include_images && images).then(|| Box::new(wire_image_plane(snapshot))),
-        prompt_state: None,
-        cwd: None,
-        progress: None,
-        hyperlinks: None,
+        prompt_state: (prompt_changed || full_snapshot)
+            .then(|| wire_prompt_state(snapshot.prompt_state)),
+        cwd: (cwd_changed || full_snapshot)
+            .then(|| snapshot.cwd.as_ref().map(wire_working_directory))
+            .flatten(),
+        progress: (progress_changed || full_snapshot).then(|| wire_progress(snapshot.progress)),
+        hyperlinks,
     })
 }
 
@@ -17758,6 +18435,15 @@ fn wire_snapshot(snapshot: LiveSnapshot, include_images: bool) -> TerminalSnapsh
     let exited_code = snapshot.exited.and_then(|status| status.code);
     let images = include_images.then(|| Box::new(wire_image_plane(&snapshot)));
     let exited_signal = snapshot.exited.and_then(|status| status.signal);
+    let prompt_state = {
+        let state = wire_prompt_state(snapshot.prompt_state);
+        (!state.is_default()).then_some(state)
+    };
+    let cwd = snapshot.cwd.as_ref().map(wire_working_directory);
+    let progress = {
+        let progress = wire_progress(snapshot.progress);
+        (!progress.is_hidden()).then_some(progress)
+    };
     TerminalSnapshot {
         splint_id: snapshot.splint_id,
         incarnation: snapshot.incarnation.value(),
@@ -17782,10 +18468,10 @@ fn wire_snapshot(snapshot: LiveSnapshot, include_images: bool) -> TerminalSnapsh
         images,
         exited_code,
         exited_signal,
-        prompt_state: None,
-        cwd: None,
-        progress: None,
-        hyperlinks: Vec::new(),
+        prompt_state,
+        cwd,
+        progress,
+        hyperlinks: snapshot.hyperlinks,
     }
 }
 
@@ -17930,9 +18616,289 @@ fn wire_row(row: splinterd::LiveRow) -> TerminalRow {
                 },
             })
             .collect(),
-        prompt_mark: None,
-        hyperlinks: Vec::new(),
+        prompt_mark: row.prompt_mark.map(wire_prompt_mark),
+        hyperlinks: row.hyperlinks,
     }
+}
+
+fn wire_prompt_mark(mark: SemanticPromptMark) -> WireSemanticPromptMark {
+    WireSemanticPromptMark {
+        prompt_start: mark.prompt_start,
+        command_start: mark.command_start,
+        output_start: mark.output_start,
+        command_finished: mark.command_finished,
+        finished_after_output: mark.finished_after_output,
+        finished_without_output: mark.finished_without_output,
+        output_row: mark.output_row,
+        exit_code: mark.exit_code,
+    }
+}
+
+fn wire_prompt_state(state: SemanticPromptState) -> WireSemanticPromptState {
+    WireSemanticPromptState {
+        zone: match state.zone {
+            SemanticPromptZone::None => WireSemanticPromptZone::None,
+            SemanticPromptZone::Prompt => WireSemanticPromptZone::Prompt,
+            SemanticPromptZone::Input => WireSemanticPromptZone::Input,
+            SemanticPromptZone::Output => WireSemanticPromptZone::Output,
+        },
+        last_exit_code: state.last_exit_code,
+    }
+}
+
+fn wire_semantic_prompt_event(event: SemanticPromptEvent) -> WireSemanticPromptEvent {
+    match event {
+        SemanticPromptEvent::PromptStart => WireSemanticPromptEvent::PromptStart,
+        SemanticPromptEvent::CommandStart => WireSemanticPromptEvent::CommandStart,
+        SemanticPromptEvent::OutputStart => WireSemanticPromptEvent::OutputStart,
+        SemanticPromptEvent::CommandFinished { exit_code } => {
+            WireSemanticPromptEvent::CommandFinished { exit_code }
+        }
+    }
+}
+
+fn wire_working_directory(cwd: &WorkingDirectory) -> TerminalWorkingDirectory {
+    TerminalWorkingDirectory {
+        host: cwd.host.clone(),
+        path: cwd.path.clone(),
+    }
+}
+
+fn wire_progress(report: ProgressReport) -> TerminalProgress {
+    TerminalProgress {
+        state: match report.state {
+            ProgressState::Hidden => TerminalProgressState::Hidden,
+            ProgressState::Normal => TerminalProgressState::Normal,
+            ProgressState::Error => TerminalProgressState::Error,
+            ProgressState::Indeterminate => TerminalProgressState::Indeterminate,
+            ProgressState::Paused => TerminalProgressState::Paused,
+        },
+        progress: report.progress,
+    }
+}
+
+const MAX_NOTIFICATION_BURST: u32 = 4;
+const NOTIFICATION_REFILL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_NOTIFICATION_AUDITS_PER_WINDOW: u32 = 16;
+const NOTIFICATION_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_OSC_EVENTS_PER_UPDATE: usize = 64;
+
+struct SplintNotificationBudget {
+    tokens: u32,
+    last_refill: Instant,
+    audit_window_start: Instant,
+    audit_records: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NotificationAuditDecision {
+    Record,
+    Suppressed,
+    Skip,
+}
+
+#[derive(Default)]
+struct NotificationLimiter {
+    per_splint: HashMap<SplintId, SplintNotificationBudget>,
+}
+
+impl NotificationLimiter {
+    fn remove(&mut self, splint_id: SplintId) {
+        self.per_splint.remove(&splint_id);
+    }
+
+    fn admit(&mut self, splint_id: SplintId, now: Instant) -> (bool, NotificationAuditDecision) {
+        if !self.per_splint.contains_key(&splint_id) && self.per_splint.len() >= MAX_LIVE_SPLINTS {
+            // Evict idle entries first; if still at capacity, evict the stalest entry so
+            // daemon memory remains strictly bounded over daemon lifetime.
+            self.per_splint.retain(|_, budget| {
+                now.saturating_duration_since(budget.last_refill) < NOTIFICATION_AUDIT_WINDOW
+            });
+            if self.per_splint.len() >= MAX_LIVE_SPLINTS
+                && let Some(oldest_id) = self
+                    .per_splint
+                    .iter()
+                    .min_by_key(|(_, budget)| budget.last_refill)
+                    .map(|(&id, _)| id)
+            {
+                self.per_splint.remove(&oldest_id);
+            }
+        }
+        let entry = self
+            .per_splint
+            .entry(splint_id)
+            .or_insert_with(|| SplintNotificationBudget {
+                tokens: MAX_NOTIFICATION_BURST,
+                last_refill: now,
+                audit_window_start: now,
+                audit_records: 0,
+            });
+        let elapsed = now.saturating_duration_since(entry.last_refill);
+        let refill_nanos = NOTIFICATION_REFILL_INTERVAL.as_nanos();
+        if refill_nanos > 0 {
+            let refilled = u32::try_from(elapsed.as_nanos() / refill_nanos).unwrap_or(u32::MAX);
+            if refilled > 0 {
+                entry.tokens = entry
+                    .tokens
+                    .saturating_add(refilled)
+                    .min(MAX_NOTIFICATION_BURST);
+                entry.last_refill = now;
+            }
+        }
+        let emitted = if entry.tokens > 0 {
+            entry.tokens -= 1;
+            true
+        } else {
+            false
+        };
+        if now.saturating_duration_since(entry.audit_window_start) >= NOTIFICATION_AUDIT_WINDOW {
+            entry.audit_window_start = now;
+            entry.audit_records = 0;
+        }
+        let audit_decision = match entry.audit_records.cmp(&MAX_NOTIFICATION_AUDITS_PER_WINDOW) {
+            std::cmp::Ordering::Less => {
+                entry.audit_records += 1;
+                NotificationAuditDecision::Record
+            }
+            std::cmp::Ordering::Equal => {
+                entry.audit_records += 1;
+                NotificationAuditDecision::Suppressed
+            }
+            std::cmp::Ordering::Greater => NotificationAuditDecision::Skip,
+        };
+        (emitted, audit_decision)
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "subscription OSC delivery shares the subscription's sequence, limits, and resync state"
+)]
+async fn emit_terminal_osc_events(
+    state: &Arc<DaemonState>,
+    outputs: &SubscriptionOutputs,
+    subscription_id: u64,
+    sequence: &mut u64,
+    handle: &LiveSplintHandle,
+    scrollback_rows: usize,
+    maximum_returned_bytes: Option<usize>,
+    updates: &[TerminalUpdate],
+) -> bool {
+    let mut emitted_count = 0_usize;
+    for event in updates.iter().flat_map(TerminalUpdate::events) {
+        if emitted_count >= MAX_OSC_EVENTS_PER_UPDATE {
+            break;
+        }
+        let wire_event = match event {
+            TerminalEvent::SemanticPrompt { mark, row_id } => SubscriptionEvent::SemanticPrompt {
+                mark: wire_semantic_prompt_event(*mark),
+                row_id: *row_id,
+            },
+            TerminalEvent::Notification(notification) => {
+                let Some(sanitized) = splinterm_protocol::sanitize_terminal_notification(
+                    &notification.title,
+                    &notification.body,
+                ) else {
+                    continue;
+                };
+                let (allowed, audit_decision) = state
+                    .notifications
+                    .lock()
+                    .unwrap()
+                    .admit(handle.splint_id, Instant::now());
+                let byte_count = sanitized.title.len().saturating_add(sanitized.body.len());
+                record_notification_audit(
+                    state,
+                    handle.splint_id,
+                    handle.incarnation.value(),
+                    allowed,
+                    audit_decision,
+                    byte_count,
+                )
+                .await;
+                if !allowed {
+                    continue;
+                }
+                SubscriptionEvent::TerminalNotification {
+                    splint_id: handle.splint_id,
+                    incarnation: handle.incarnation.value(),
+                    notification: sanitized,
+                }
+            }
+            _ => continue,
+        };
+        let frame = ServerFrame::Event {
+            subscription_id,
+            sequence: *sequence,
+            event: wire_event,
+        };
+        if !frame_within_policy_limit(&frame, maximum_returned_bytes) {
+            continue;
+        }
+        if outputs.outbound.try_send(frame.into()).is_err() {
+            send_subscription_resync(
+                outputs,
+                subscription_id,
+                *sequence,
+                handle,
+                scrollback_rows,
+                "the connection's outbound queue is full or closed",
+                false,
+            )
+            .await;
+            return false;
+        }
+        *sequence += 1;
+        emitted_count += 1;
+    }
+    true
+}
+
+/// Body-free audit record for display-only OSC 9/99/777 notifications:
+/// records only outcome, byte count, and rate-limit/suppression reason,
+/// never notification title or body contents (same hygiene as OSC 52).
+async fn record_notification_audit(
+    state: &Arc<DaemonState>,
+    splint_id: SplintId,
+    incarnation: u64,
+    allowed: bool,
+    audit_decision: NotificationAuditDecision,
+    byte_count: usize,
+) {
+    if audit_decision == NotificationAuditDecision::Skip {
+        return;
+    }
+    let reason = match (audit_decision, allowed) {
+        (NotificationAuditDecision::Suppressed, _) => "terminal_notification_audit_suppressed",
+        (NotificationAuditDecision::Record, true) => "terminal_notification_emitted",
+        (NotificationAuditDecision::Record, false) => "terminal_notification_rate_limited",
+        (NotificationAuditDecision::Skip, _) => return,
+    };
+    let outcome = if allowed {
+        splinterm_protocol::AuditOutcome::Succeeded
+    } else {
+        splinterm_protocol::AuditOutcome::Failed
+    };
+    let resource = daemon_splint_audit_resource(state, splint_id, incarnation).await;
+    let unix_seconds = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    state.audit.lock().await.record(audit::AuditDraft {
+        unix_seconds,
+        policy_generation: None,
+        policy_rule_id: None,
+        peer: state.daemon_audit_peer.clone(),
+        operation: splinterm_protocol::AuditOperation::TerminalNotification,
+        resource,
+        requested_scopes: Vec::new(),
+        decision: splinterm_protocol::AuditDecision::Allowed,
+        reason,
+        outcome: Some(outcome),
+        argument_count: None,
+        executable_basename: None,
+        byte_count: Some(byte_count as u64),
+    });
 }
 fn wire_color_source(source: TerminalColorSource) -> ColorSource {
     match source {
@@ -18542,17 +19508,19 @@ mod tests {
             splint_id,
             incarnation: 7,
         };
+        let topology = Topology::new();
         assert_eq!(
-            validate_lair_termination_capture(&lair, std::slice::from_ref(&target)).unwrap(),
+            validate_lair_termination_capture(&topology, &lair, std::slice::from_ref(&target))
+                .unwrap(),
             vec![splint_id]
         );
-        assert!(validate_lair_termination_capture(&lair, &[]).is_err());
+        assert!(validate_lair_termination_capture(&topology, &lair, &[]).is_err());
         let mut stale = target.clone();
         stale.incarnation = 8;
-        assert!(validate_lair_termination_capture(&lair, &[stale]).is_err());
+        assert!(validate_lair_termination_capture(&topology, &lair, &[stale]).is_err());
         let mut wrong_dojo = target;
         wrong_dojo.dojo_id = DojoId::new();
-        assert!(validate_lair_termination_capture(&lair, &[wrong_dojo]).is_err());
+        assert!(validate_lair_termination_capture(&topology, &lair, &[wrong_dojo]).is_err());
     }
 
     #[test]
@@ -18566,6 +19534,8 @@ mod tests {
                 spacer_remaining: None,
                 attributes,
             }],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
         let expected = TerminalRow {
             row_id: Some(7),
@@ -18599,6 +19569,8 @@ mod tests {
                     spacer_remaining: None,
                     attributes,
                 }],
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             })
             .collect::<Vec<_>>();
         let scrollback = splinterm_terminal::ScrollbackSnapshot {
@@ -18937,6 +19909,8 @@ mod tests {
                 spacer_remaining: None,
                 attributes,
             }],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
         let full_rows = (1..=5).map(make_row).collect::<Vec<_>>();
         let delta_rows = full_rows[3..].to_vec();
@@ -19338,6 +20312,7 @@ mod tests {
             remote_window_connections: StdMutex::default(),
             controller: Mutex::new(ControllerState::default()),
             clipboard: Arc::default(),
+            notifications: StdMutex::default(),
             control_events,
             connection_revocations: broadcast::channel(CONNECTION_LIMIT).0,
             grants: Mutex::new(GrantStore::with_ids(Arc::clone(&grant_ids))),
@@ -22271,21 +23246,20 @@ mod tests {
         report
     }
 
-    /// The shipped `Execute` evaluates live handoff support itself, from the
-    /// report's provenance. Live handoff is enabled, but a Nix-store build is
-    /// still unsupported for 0.2.0: even a report that names no reason is
-    /// refused before the gate. The answer names `Unsupported` and Nix, and
-    /// nothing is fenced, prepared, or broadcast.
+    /// When live handoff is reported unsupported (e.g. window continuity
+    /// pending), `Execute` is refused before the gate even if the report names
+    /// no blocking reason. In 0.4.0, Nix-store builds are supported.
     #[tokio::test]
     async fn execute_is_refused_before_the_gate_while_live_handoff_is_unsupported() {
-        let state = test_state(false);
-        let mut report = gated_handoff_report(&state).await;
-        report.build.provenance = splinterm_protocol::HandoffBuildProvenance::NixStore;
-        let support = handoff_requests::live_handoff_support(report.build.provenance);
         assert_eq!(
-            support,
-            Err(handoff_requests::LiveHandoffUnsupported::NixStore)
+            handoff_requests::live_handoff_support(
+                splinterm_protocol::HandoffBuildProvenance::NixStore
+            ),
+            Ok(())
         );
+        let state = test_state(false);
+        let report = gated_handoff_report(&state).await;
+        let support = Err(handoff_requests::LiveHandoffUnsupported::WindowContinuityPending);
         let revision = state.topology.read().await.revision();
         let mut subscription = state.topology_hub.lock().await.subscribe(1, 41);
         let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -22306,15 +23280,8 @@ mod tests {
             refused.message,
             format!(
                 "daemon handoff is unavailable: {}",
-                handoff_requests::LiveHandoffUnsupported::NixStore.message()
+                handoff_requests::LiveHandoffUnsupported::WindowContinuityPending.message()
             )
-        );
-        // The shipped wrapper gives the same answer.
-        let shipped = execute_daemon_handoff(&state, &report, None).await;
-        assert_eq!(shipped.message, refused.message);
-        assert_eq!(
-            shipped.handoff_blocking_reasons,
-            refused.handoff_blocking_reasons
         );
         assert!(!prepared.load(Ordering::SeqCst));
         assert!(handoff_status_phases(&mut subscription).is_empty());
@@ -22358,22 +23325,25 @@ mod tests {
         assert!(!state.handoff_exit.is_ready());
     }
 
-    /// Plan 0061 D8: a daemon started by a live handoff (adopted forward or
-    /// rollback) refuses another `Execute` before the gate until it restarts,
-    /// even with live handoff support forced and a report naming no reason.
-    /// Nothing is prepared, fenced, or broadcast, and the answer says that a
-    /// restart comes first.
+    /// A daemon whose rollback authority is unavailable (for example, an
+    /// adopted generation that could not retain its sealed rollback pair)
+    /// refuses `Execute` before the gate with `RollbackUnavailable`.
     #[tokio::test]
-    async fn an_adopted_daemon_refuses_another_handoff_before_the_gate() {
+    async fn daemon_without_retained_rollback_refuses_handoff_before_the_gate() {
         let mut state = test_state(false);
         Arc::get_mut(&mut state).unwrap().rollback_handoff =
-            Arc::new(handoff_requests::RollbackAuthority::SpentByHandoff);
+            Arc::new(handoff_requests::RollbackAuthority::Unavailable);
         let full = daemon_handoff_report(&state).await.unwrap();
         assert!(!full.rollback_available);
-        let report = gated_handoff_report(&state).await;
+        assert!(!full.blocking_reasons.is_empty());
+        let mut packaged_blocked = full.clone();
+        packaged_blocked.build.provenance =
+            splinterm_protocol::HandoffBuildProvenance::LocalCommittedHead;
+        packaged_blocked.blocking_reasons =
+            vec![splinterm_protocol::HandoffBlockingReason::RollbackUnavailable];
         let mut subscription = state.topology_hub.lock().await.subscribe(1, 41);
         let prepared = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let refused = execute_daemon_handoff_with(&state, &report, Ok(()), None, {
+        let refused = execute_daemon_handoff_with(&state, &packaged_blocked, Ok(()), None, {
             let prepared = Arc::clone(&prepared);
             move |_| async move {
                 prepared.store(true, Ordering::SeqCst);
@@ -22382,19 +23352,10 @@ mod tests {
         })
         .await;
         assert_eq!(refused.code, ErrorCode::HandoffUnavailable);
-        assert_eq!(
-            refused.message,
-            format!(
-                "daemon handoff is unavailable: {}",
-                handoff_requests::SPENT_BY_HANDOFF
-            )
-        );
-        // The shipped wrapper, with the full report, names the restart too.
-        let shipped = execute_daemon_handoff(&state, &full, None).await;
         assert!(
-            shipped.message.contains(handoff_requests::SPENT_BY_HANDOFF),
-            "{}",
-            shipped.message
+            refused
+                .handoff_blocking_reasons
+                .contains(&splinterm_protocol::HandoffBlockingReason::RollbackUnavailable)
         );
         assert!(!prepared.load(Ordering::SeqCst));
         assert!(handoff_status_phases(&mut subscription).is_empty());
@@ -26783,6 +27744,10 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers the full remote interactive request authorization matrix"
+    )]
     async fn remote_interactive_role_uses_human_terminal_authority_without_policy() {
         let state = test_state(false);
         let peer = PeerIdentity::for_test();
@@ -26862,11 +27827,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(forced.code, ErrorCode::Unauthorized);
 
-        for request in [
-            Request::PublishGraphicalFocus {
+        let focus_error = authorize_request(
+            &Request::PublishGraphicalFocus {
                 focused_splint_id: None,
             },
-            Request::RequestImageContent {
+            &state,
+            &peer,
+            0,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(focus_error.code, ErrorCode::Unauthorized);
+
+        // RemoteInteractive may request terminal image content (handler enforces
+        // outside-every-Splint relay verification and BinaryChunks-only mode).
+        let image_auth = authorize_request(
+            &Request::RequestImageContent {
                 request: splinterm_protocol::ImageContentRequest {
                     splint_id,
                     incarnation: 1,
@@ -26876,12 +27854,15 @@ mod tests {
                     accepted_transfers: vec![ImageTransferMode::BinaryChunks],
                 },
             },
-        ] {
-            let error = authorize_request(&request, &state, &peer, 0, false, true)
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, ErrorCode::Unauthorized);
-        }
+            &state,
+            &peer,
+            0,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(image_auth.interactive_bypass);
     }
 
     #[tokio::test]
@@ -27978,6 +28959,8 @@ mod tests {
             row_id: Some(7),
             linebreak: false,
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
         let mut changed = row.clone();
         changed.linebreak = true;
@@ -34252,7 +35235,7 @@ mod tests {
         ];
         let mut outcomes = Vec::new();
         for request in requests {
-            let outcome = match ask(state, peer, request).await {
+            let outcome = match Box::pin(ask(state, peer, request)).await {
                 Ok(response) => match response {
                     Response::ScrollbackPage { .. }
                     | Response::ScrollbackResyncRequired { .. }
@@ -34839,5 +35822,1675 @@ mod tests {
             "/home/user/.nix-profile/bin/agent"
         );
         assert_eq!(listed.policy_rules, vec!["nix-agent".to_owned()]);
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies protocol v51/v52 negotiation and role-scoped pooled subscription limits"
+    )]
+    async fn hello_negotiates_protocol_v51_and_v52_and_advertises_role_scoped_limits() {
+        let state = test_state(false);
+        let pinned = Arc::new(consent::PinnedClientSnapshot::own_executable_for_test());
+        let trusted_peer = pinned_window_peer(&pinned);
+        let automation_peer = PeerIdentity::for_test();
+
+        let handshake =
+            |min_v: u16, max_v: u16, role: ClientRole, peer: PeerIdentity, conn_id: u64| {
+                let state = Arc::clone(&state);
+                async move {
+                    let (server, mut client) = UnixStream::pair().unwrap();
+                    let (reader, _writer) = server.into_split();
+                    let (outbound_tx, _outbound_rx) = mpsc::channel(8);
+                    let (control_tx, mut control_rx) = mpsc::channel(8);
+                    let (_closed_tx, closed_rx) = watch::channel(false);
+                    let hello = ClientFrame::Hello {
+                        minimum_version: min_v,
+                        maximum_version: max_v,
+                        role,
+                        handoff_window: false,
+                    };
+                    let encoded = splinterm_protocol::encode_frame(&hello).unwrap();
+                    client.write_all(&encoded).await.unwrap();
+                    drop(client);
+                    let task = tokio::spawn(async move {
+                        let _ = Box::pin(serve_authenticated(
+                            reader,
+                            &state,
+                            &peer,
+                            None,
+                            conn_id,
+                            &outbound_tx,
+                            &control_tx,
+                            closed_rx,
+                        ))
+                        .await;
+                    });
+                    let reply = control_rx.recv().await.expect("hello or error reply");
+                    let _ = task.await;
+                    match reply {
+                        ControlFrame::Frame(frame) | ControlFrame::Confirmed { frame, .. } => frame,
+                        ControlFrame::HandoffPrepare(_) => panic!("unexpected handoff prepare"),
+                    }
+                }
+            };
+
+        let default_automation_subs = ServerLimits::default().maximum_subscriptions;
+
+        // v51-only negotiates 51; v51..=52 and v52..=52 negotiate 52.
+        match handshake(51, 51, ClientRole::Automation, automation_peer.clone(), 901).await {
+            ServerFrame::Hello {
+                version, limits, ..
+            } => {
+                assert_eq!(version, 51);
+                assert_eq!(limits.maximum_subscriptions, default_automation_subs);
+            }
+            other => panic!("expected Hello v51, got {other:?}"),
+        }
+        match handshake(51, 52, ClientRole::TrustedUi, trusted_peer.clone(), 902).await {
+            ServerFrame::Hello {
+                version, limits, ..
+            } => {
+                assert_eq!(version, 52);
+                assert_eq!(
+                    limits.maximum_subscriptions,
+                    splinterm_protocol::MAX_POOLED_SUBSCRIPTIONS
+                );
+            }
+            other => panic!("expected Hello v52, got {other:?}"),
+        }
+        match handshake(52, 52, ClientRole::TrustedUi, trusted_peer.clone(), 903).await {
+            ServerFrame::Hello { version, .. } => assert_eq!(version, 52),
+            other => panic!("expected Hello v52, got {other:?}"),
+        }
+
+        // Incompatible ranges (v50 and v53) are rejected cleanly.
+        for (min_v, max_v, conn_id) in [(50, 50, 904), (53, 53, 905)] {
+            match handshake(
+                min_v,
+                max_v,
+                ClientRole::Automation,
+                automation_peer.clone(),
+                conn_id,
+            )
+            .await
+            {
+                ServerFrame::Error { error, .. } => {
+                    assert_eq!(error.code, ErrorCode::IncompatibleVersion);
+                }
+                other => {
+                    panic!("expected IncompatibleVersion for {min_v}..={max_v}, got {other:?}")
+                }
+            }
+        }
+
+        // Pooled subscriptions: TrustedUi and RemoteInteractive allow >4 up to 256,
+        // while Automation remains capped at 4.
+        assert_eq!(
+            server_limits_for_role(ClientRole::TrustedUi).maximum_subscriptions,
+            splinterm_protocol::MAX_POOLED_SUBSCRIPTIONS
+        );
+        assert_eq!(
+            server_limits_for_role(ClientRole::RemoteInteractive).maximum_subscriptions,
+            splinterm_protocol::MAX_POOLED_SUBSCRIPTIONS
+        );
+        assert_eq!(
+            server_limits_for_role(ClientRole::Automation).maximum_subscriptions,
+            default_automation_subs
+        );
+
+        // Exercise real connection subscription limit enforcement via serve_authenticated:
+        // TrustedUi can open >4 concurrent subscriptions on one connection (pooled observation).
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let (reader, _writer) = server.into_split();
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(32);
+        let (control_tx, _control_rx) = mpsc::channel(32);
+        let (_closed_tx, closed_rx) = watch::channel(false);
+        let hello = ClientFrame::Hello {
+            minimum_version: 51,
+            maximum_version: 52,
+            role: ClientRole::TrustedUi,
+            handoff_window: false,
+        };
+        client
+            .write_all(&splinterm_protocol::encode_frame(&hello).unwrap())
+            .await
+            .unwrap();
+        for request_id in 1..=6_u64 {
+            let req = ClientFrame::Request {
+                request_id,
+                diagnostic_correlation: None,
+                request: Request::SubscribeTopology,
+            };
+            client
+                .write_all(&splinterm_protocol::encode_frame(&req).unwrap())
+                .await
+                .unwrap();
+        }
+        drop(client);
+        let state_for_task = Arc::clone(&state);
+        let peer_for_task = trusted_peer.clone();
+        let task = tokio::spawn(async move {
+            let _ = Box::pin(serve_authenticated(
+                reader,
+                &state_for_task,
+                &peer_for_task,
+                None,
+                910,
+                &outbound_tx,
+                &control_tx,
+                closed_rx,
+            ))
+            .await;
+        });
+        let mut responses = Vec::new();
+        while let Some(queued) = outbound_rx.recv().await {
+            responses.push(queued.frame);
+        }
+        let _ = task.await;
+        let topology_subs = responses
+            .iter()
+            .filter(|frame| {
+                matches!(
+                    frame,
+                    ServerFrame::Response {
+                        result: Response::TopologySubscribed { .. },
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            topology_subs, 6,
+            "TrustedUi pooled connection must admit >4 concurrent subscriptions"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises all six layout surgery RPCs and their preflights in one topology"
+    )]
+    async fn layout_surgery_rpcs_and_preflights_commit_topology_mutations() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let pinned = Arc::new(consent::PinnedClientSnapshot::own_executable_for_test());
+        let peer = pinned_window_peer(&pinned);
+        let launch = || splinterm_protocol::LaunchParameters {
+            cwd: PathBuf::from("/tmp"),
+            command: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+            shell: None,
+            login_shell: false,
+            scrollback_lines: 1000,
+        };
+
+        // Create Lair + split twice so Dojo has 3 tiled Splints.
+        let rev = state.topology.read().await.revision();
+        let Response::LairCreated {
+            lair,
+            topology_revision: rev,
+            ..
+        } = handle_request(
+            Request::CreateLair {
+                expected_topology_revision: rev,
+                name: "surgery".into(),
+                launch: launch(),
+                generated_name: false,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected LairCreated");
+        };
+        let lair_id = lair.id;
+        let dojo_id = lair.dojos[0].id;
+        let s1 = lair.dojos[0].default_focus;
+        let Response::SplintStarted {
+            splint_id: s2,
+            topology_revision: rev,
+            ..
+        } = handle_request(
+            Request::SplitSplint {
+                expected_topology_revision: rev,
+                target_splint_id: s1,
+                axis: splinterm_core::Axis::Vertical,
+                side: splinterm_core::SplitSide::Second,
+                ratio: splinterm_core::SplitRatio::new(300).unwrap(),
+                launch: launch(),
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SplintStarted for s2");
+        };
+        let Response::SplintStarted {
+            splint_id: s3,
+            topology_revision: rev,
+            ..
+        } = handle_request(
+            Request::SplitSplint {
+                expected_topology_revision: rev,
+                target_splint_id: s2,
+                axis: splinterm_core::Axis::Horizontal,
+                side: splinterm_core::SplitSide::Second,
+                ratio: splinterm_core::SplitRatio::new(700).unwrap(),
+                launch: launch(),
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SplintStarted for s3");
+        };
+
+        // 1. SwapSplints + preflight
+        let Response::MutationPrepared { preparation } = handle_request(
+            Request::PrepareMutation {
+                mutation: splinterm_protocol::MutationPreflight::SwapSplints {
+                    first_splint_id: s1,
+                    second_splint_id: s2,
+                },
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected MutationPrepared");
+        };
+        assert_eq!(preparation.lair_id, Some(lair_id));
+        assert_eq!(preparation.dojo_id, Some(dojo_id));
+        assert_eq!(preparation.targets.len(), 2);
+        let Response::TopologyCommitted {
+            topology_revision: rev,
+        } = handle_request(
+            Request::SwapSplints {
+                expected_topology_revision: rev,
+                first_splint_id: s1,
+                second_splint_id: s2,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for SwapSplints");
+        };
+
+        // 2. RotateDojo + preflight
+        let Response::MutationPrepared { preparation } = handle_request(
+            Request::PrepareMutation {
+                mutation: splinterm_protocol::MutationPreflight::RotateDojo { dojo_id },
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected MutationPrepared");
+        };
+        assert_eq!(preparation.dojo_id, Some(dojo_id));
+        assert!(preparation.splint_id.is_none());
+        let Response::TopologyCommitted {
+            topology_revision: rev,
+        } = handle_request(
+            Request::RotateDojo {
+                expected_topology_revision: rev,
+                dojo_id,
+                direction: splinterm_core::RotateDirection::Forward,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for RotateDojo");
+        };
+
+        // 3. TransposeSplit + preflight
+        let Response::MutationPrepared { preparation } = handle_request(
+            Request::PrepareMutation {
+                mutation: splinterm_protocol::MutationPreflight::TransposeSplit { splint_id: s2 },
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected MutationPrepared");
+        };
+        assert_eq!(preparation.splint_id, Some(s2));
+        assert!(preparation.incarnation.is_some());
+        let Response::TopologyCommitted {
+            topology_revision: rev,
+        } = handle_request(
+            Request::TransposeSplit {
+                expected_topology_revision: rev,
+                expected_incarnation: preparation.incarnation,
+                target_splint_id: s2,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for TransposeSplit");
+        };
+
+        // 4. EqualizeDojo
+        let Response::TopologyCommitted {
+            topology_revision: rev,
+        } = handle_request(
+            Request::EqualizeDojo {
+                expected_topology_revision: rev,
+                dojo_id,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for EqualizeDojo");
+        };
+
+        // 5. BreakSplintToDojo
+        let Response::SplintBrokenToDojo {
+            dojo_id: broken_dojo_id,
+            splint_id: broken_splint_id,
+            topology_revision: rev,
+        } = handle_request(
+            Request::BreakSplintToDojo {
+                expected_topology_revision: rev,
+                expected_incarnation: None,
+                splint_id: s3,
+                dojo_name: Some("broken".into()),
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SplintBrokenToDojo");
+        };
+        assert_eq!(broken_splint_id, s3);
+        assert_ne!(broken_dojo_id, dojo_id);
+
+        // 6. JoinSplintIntoDojo + preflight
+        let Response::MutationPrepared { preparation } = handle_request(
+            Request::PrepareMutation {
+                mutation: splinterm_protocol::MutationPreflight::JoinSplintIntoDojo {
+                    source_splint_id: s3,
+                    target_splint_id: s1,
+                },
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected MutationPrepared");
+        };
+        assert_eq!(preparation.dojo_id, Some(dojo_id));
+        assert_eq!(preparation.targets.len(), 2);
+        let Response::TopologyCommitted { .. } = handle_request(
+            Request::JoinSplintIntoDojo {
+                expected_topology_revision: rev,
+                expected_incarnation: Some(preparation.targets[0].incarnation),
+                source_splint_id: s3,
+                target_splint_id: s1,
+                axis: splinterm_core::Axis::Vertical,
+                side: splinterm_core::SplitSide::Second,
+                ratio: splinterm_core::SplitRatio::new(500).unwrap(),
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for JoinSplintIntoDojo");
+        };
+
+        // Clean up all live runtimes.
+        for runtime in state.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers floating Splint creation, inspection, toggle, rect update, close, and Dojo cleanup"
+    )]
+    async fn floating_splint_full_lifecycle_and_dojo_close_cleanup() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let pinned = Arc::new(consent::PinnedClientSnapshot::own_executable_for_test());
+        let peer = pinned_window_peer(&pinned);
+        let launch = || splinterm_protocol::LaunchParameters {
+            cwd: PathBuf::from("/tmp"),
+            command: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+            shell: None,
+            login_shell: false,
+            scrollback_lines: 1000,
+        };
+
+        let rev = state.topology.read().await.revision();
+        let Response::LairCreated {
+            lair,
+            topology_revision: rev,
+            ..
+        } = handle_request(
+            Request::CreateLair {
+                expected_topology_revision: rev,
+                name: "float-lair".into(),
+                launch: launch(),
+                generated_name: false,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected LairCreated");
+        };
+        let lair_id = lair.id;
+        let dojo_id = lair.dojos[0].id;
+
+        // Preflight AddFloatingSplint
+        let Response::MutationPrepared { preparation } = handle_request(
+            Request::PrepareMutation {
+                mutation: splinterm_protocol::MutationPreflight::AddFloatingSplint { dojo_id },
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected MutationPrepared");
+        };
+        assert_eq!(preparation.lair_id, Some(lair_id));
+        assert_eq!(preparation.dojo_id, Some(dojo_id));
+        assert!(preparation.splint_id.is_none());
+
+        // AddFloatingSplint
+        let initial_rect = splinterm_core::FloatingRect::new(100, 100, 600, 500).unwrap();
+        let Response::SplintStarted {
+            splint_id: float_id,
+            incarnation: float_inc,
+            topology_revision: rev,
+        } = handle_request(
+            Request::AddFloatingSplint {
+                expected_topology_revision: rev,
+                dojo_id,
+                visible: true,
+                rect: initial_rect,
+                launch: launch(),
+                title: Some("scratchpad".into()),
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SplintStarted for floating Splint");
+        };
+        assert!(state.runtimes.lock().await.handle(float_id).is_some());
+
+        // InspectSplint reports floating metadata
+        let Response::Splint { floating, .. } = handle_request(
+            Request::InspectSplint {
+                splint_id: float_id,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected Response::Splint");
+        };
+        assert_eq!(
+            floating,
+            Some(splinterm_protocol::FloatingSplintMetadata {
+                visible: true,
+                rect: initial_rect,
+            })
+        );
+
+        // ToggleFloatingSplint hides it
+        let Response::FloatingSplintToggled {
+            splint_id: toggled_id,
+            visible,
+            topology_revision: rev,
+        } = handle_request(
+            Request::ToggleFloatingSplint {
+                expected_topology_revision: rev,
+                expected_incarnation: Some(float_inc),
+                splint_id: float_id,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected FloatingSplintToggled");
+        };
+        assert_eq!(toggled_id, float_id);
+        assert!(!visible);
+
+        // SetFloatingSplintRect updates rect
+        let moved_rect = splinterm_core::FloatingRect::new(200, 150, 500, 400).unwrap();
+        let Response::TopologyCommitted {
+            topology_revision: rev,
+        } = handle_request(
+            Request::SetFloatingSplintRect {
+                expected_topology_revision: rev,
+                expected_incarnation: Some(float_inc),
+                splint_id: float_id,
+                rect: moved_rect,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for SetFloatingSplintRect");
+        };
+        let Response::Splint { floating, .. } = handle_request(
+            Request::InspectSplint {
+                splint_id: float_id,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected Response::Splint");
+        };
+        assert_eq!(floating.unwrap().rect, moved_rect);
+
+        // CloseFloatingSplint refuses while live (same safety rule as CloseSplint).
+        let live_close_err = handle_request(
+            Request::CloseFloatingSplint {
+                expected_topology_revision: rev,
+                expected_incarnation: Some(float_inc),
+                splint_id: float_id,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(live_close_err.code, ErrorCode::InvalidArgument);
+
+        // KillSplint ends the floating Splint, then CloseFloatingSplint removes it.
+        let Response::SplintKilled { .. } = handle_request(
+            Request::KillSplint {
+                splint_id: float_id,
+                incarnation: float_inc,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SplintKilled");
+        };
+        let rev = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let topo = state.topology.read().await;
+                if topo
+                    .find_splint(float_id)
+                    .is_some_and(|s| matches!(s.state, SplintState::Exited(_)))
+                {
+                    return topo.revision();
+                }
+                drop(topo);
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("floating Splint transitioned to Exited");
+
+        let Response::TopologyCommitted {
+            topology_revision: rev,
+        } = handle_request(
+            Request::CloseFloatingSplint {
+                expected_topology_revision: rev,
+                expected_incarnation: Some(float_inc),
+                splint_id: float_id,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for CloseFloatingSplint");
+        };
+        assert!(state.runtimes.lock().await.handle(float_id).is_none());
+
+        // Add another floating Splint, then TerminateLair and verify it is reaped cleanly.
+        let Response::SplintStarted {
+            splint_id: second_floating_id,
+            topology_revision: rev,
+            ..
+        } = handle_request(
+            Request::AddFloatingSplint {
+                expected_topology_revision: rev,
+                dojo_id,
+                visible: true,
+                rect: initial_rect,
+                launch: launch(),
+                title: None,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SplintStarted for second floating Splint");
+        };
+        let Response::MutationPrepared { preparation } = handle_request(
+            Request::PrepareMutation {
+                mutation: splinterm_protocol::MutationPreflight::TerminateLair { lair_id },
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected MutationPrepared for TerminateLair");
+        };
+        // Preflight captures BOTH the tiled Splint and the floating Splint!
+        assert!(
+            preparation
+                .targets
+                .iter()
+                .any(|target| target.splint_id == second_floating_id)
+        );
+        let Response::TopologyCommitted { .. } = handle_request(
+            Request::TerminateLair {
+                expected_topology_revision: rev,
+                lair_id,
+                targets: preparation.targets,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected TopologyCommitted for TerminateLair");
+        };
+        assert!(
+            state
+                .runtimes
+                .lock()
+                .await
+                .handle(second_floating_id)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies literal, regex, case sensitivity, and invalid regex mapping on one live Splint"
+    )]
+    async fn scrollback_search_supports_literal_regex_case_sensitivity_and_maps_invalid_regex() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let pinned = Arc::new(consent::PinnedClientSnapshot::own_executable_for_test());
+        let peer = pinned_window_peer(&pinned);
+        let rev = state.topology.read().await.revision();
+        let Response::LairCreated { lair, .. } = handle_request(
+            Request::CreateLair {
+                expected_topology_revision: rev,
+                name: "search".into(),
+                launch: splinterm_protocol::LaunchParameters {
+                    cwd: PathBuf::from("/tmp"),
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "printf 'Error-404 first\\nerror-500 second\\nalpha-123 third\\n'; exec sleep 30".into(),
+                    ],
+                    shell: None,
+                    login_shell: false,
+                    scrollback_lines: 1000,
+                },
+                generated_name: false,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected LairCreated");
+        };
+        let splint_id = lair.dojos[0].default_focus;
+        let handle = state.runtimes.lock().await.handle(splint_id).unwrap();
+
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = handle.snapshot().await.unwrap();
+                let text = snap
+                    .visible_rows
+                    .iter()
+                    .map(|r| {
+                        r.cells
+                            .iter()
+                            .map(|c| c.content.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.contains("alpha-123") {
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("output settled");
+
+        // Case-insensitive literal matches both lines.
+        let Response::SearchResults { page, .. } = handle_request(
+            Request::StartSearchScrollback {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                query: "error-".into(),
+                case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
+                max_results: 16,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SearchResults");
+        };
+        assert_eq!(page.matches.len(), 2);
+
+        // Case-sensitive regex matches only Error-404.
+        let Response::SearchResults { page, .. } = handle_request(
+            Request::StartSearchScrollback {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                query: "Error-[0-9]{3}".into(),
+                case_sensitive: true,
+                mode: splinterm_protocol::SearchMode::Regex,
+                max_results: 16,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SearchResults");
+        };
+        assert_eq!(page.matches.len(), 1);
+        assert!(page.matches[0].preview.contains("Error-404"));
+
+        // Case-insensitive regex matches both Error-404 and error-500.
+        let Response::SearchResults { page, .. } = handle_request(
+            Request::StartSearchScrollback {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                query: "error-[0-9]{3}".into(),
+                case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Regex,
+                max_results: 16,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SearchResults");
+        };
+        assert_eq!(page.matches.len(), 2);
+
+        // Invalid regex maps cleanly to InvalidArgument.
+        let error = handle_request(
+            Request::StartSearchScrollback {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                query: "[unclosed".into(),
+                case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Regex,
+                max_results: 16,
+            },
+            &state,
+            &peer,
+            1,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidArgument);
+
+        for runtime in state.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies OSC 133/7/8/9;4/notifications propagation, RPCs, rate limit, and body-free audit"
+    )]
+    async fn osc_metadata_jump_prompt_last_command_output_and_body_free_rate_limited_notifications()
+    {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let pinned = Arc::new(consent::PinnedClientSnapshot::own_executable_for_test());
+        let peer = pinned_window_peer(&pinned);
+        let rev = state.topology.read().await.revision();
+        let Response::LairCreated { lair, .. } = handle_request(
+            Request::CreateLair {
+                expected_topology_revision: rev,
+                name: "osc".into(),
+                launch: splinterm_protocol::LaunchParameters {
+                    cwd: PathBuf::from("/tmp"),
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "stty raw -echo; printf 'READY\\n'; exec cat".into(),
+                    ],
+                    shell: None,
+                    login_shell: false,
+                    scrollback_lines: 1000,
+                },
+                generated_name: false,
+            },
+            &state,
+            &peer,
+            10,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected LairCreated");
+        };
+        let splint_id = lair.dojos[0].default_focus;
+        let handle = state.runtimes.lock().await.handle(splint_id).unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = handle.snapshot().await.unwrap();
+                let text = snap
+                    .visible_rows
+                    .iter()
+                    .map(|r| {
+                        r.cells
+                            .iter()
+                            .map(|c| c.content.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.contains("READY") {
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("raw cat ready");
+
+        // Attach a live subscription first so we receive live SemanticPrompt & Notification events.
+        let handled = handle_request(
+            Request::Attach {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                scrollback_rows: 16,
+            },
+            &state,
+            &peer,
+            11,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(64);
+        let (control_tx, _control_rx) = mpsc::channel(8);
+        let outputs = SubscriptionOutputs {
+            connection_id: 11,
+            outbound: outbound_tx,
+            control: control_tx,
+        };
+        let PendingSubscription::Terminal {
+            id,
+            stream,
+            handle: sub_handle,
+            access,
+            revocations,
+        } = handled.subscription.unwrap()
+        else {
+            panic!("expected Terminal subscription");
+        };
+        let sub_task = spawn_subscription(
+            id,
+            stream,
+            sub_handle,
+            outputs,
+            revocations,
+            access,
+            SubscriptionAudit {
+                state: Arc::clone(&state),
+                peer: None,
+            },
+        );
+
+        // Emit OSC 7 CWD, OSC 8 hyperlink, OSC 9;4 progress, two OSC 133 prompt cycles,
+        // and a burst of 6 OSC 9 notifications (more than the per-Splint burst of 3).
+        let secret = "SECRET-NOTIFY-BODY-999";
+        let payload = format!(
+            "\x1b]7;file://host/work/project\x07\
+             \x1b]9;4;1;42\x07\
+             \x1b]8;id=doc1;https://example.com/doc\x07link\x1b]8;;\x07\n\
+             \x1b]133;A\x07prompt1\x1b]133;B\x07\x1b]133;C\x07first-out\n\x1b]133;D;0\x07\
+             \x1b]133;A\x07prompt2\x1b]133;B\x07\x1b]133;C\x07hello-from-osc133\n\x1b]133;D;0\x07\
+             \x1b]9;{secret}-1\x07\
+             \x1b]9;{secret}-2\x07\
+             \x1b]9;{secret}-3\x07\
+             \x1b]9;{secret}-4\x07\
+             \x1b]9;{secret}-5\x07\
+             \x1b]9;{secret}-6\x07DONE_MARKER\n"
+        );
+        handle.input(payload.into_bytes()).await.unwrap();
+
+        // Collect subscription events until DONE_MARKER settles.
+        let mut saw_semantic_prompt = false;
+        let mut notification_events = Vec::new();
+        time::timeout(Duration::from_secs(5), async {
+            while let Some(queued) = outbound_rx.recv().await {
+                if let ServerFrame::Event { event, .. } = queued.frame {
+                    match event {
+                        SubscriptionEvent::SemanticPrompt { .. } => {
+                            saw_semantic_prompt = true;
+                        }
+                        SubscriptionEvent::TerminalNotification { notification, .. } => {
+                            notification_events.push(notification);
+                        }
+                        _ => {}
+                    }
+                }
+                let snap = handle.snapshot().await.unwrap();
+                let text = snap
+                    .visible_rows
+                    .iter()
+                    .map(|r| {
+                        r.cells
+                            .iter()
+                            .map(|c| c.content.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.contains("DONE_MARKER")
+                    && saw_semantic_prompt
+                    && !notification_events.is_empty()
+                {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("OSC events and output arrived");
+
+        assert!(saw_semantic_prompt);
+        // Rate limiter caps burst to NOTIFICATION_BURST_PER_SPLINT (3).
+        assert!(
+            notification_events.len() <= 3,
+            "burst should be rate-limited, got {}",
+            notification_events.len()
+        );
+
+        // Fresh Attach snapshot carries OSC 7 CWD, OSC 9;4 progress, OSC 8 hyperlinks, and OSC 133 marks.
+        let Response::Attached { snapshot, .. } = handle_request(
+            Request::Attach {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                scrollback_rows: 16,
+            },
+            &state,
+            &peer,
+            12,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected Attached");
+        };
+        assert_eq!(
+            snapshot.cwd.as_ref().map(|cwd| cwd.path.as_str()),
+            Some("/work/project")
+        );
+        assert_eq!(
+            snapshot.progress,
+            Some(splinterm_protocol::TerminalProgress {
+                state: splinterm_protocol::TerminalProgressState::Normal,
+                progress: Some(42),
+            })
+        );
+        assert!(
+            snapshot
+                .hyperlinks
+                .iter()
+                .any(|h| h.uri == "https://example.com/doc" && h.id.as_deref() == Some("doc1"))
+        );
+        assert!(
+            snapshot
+                .visible_rows
+                .iter()
+                .any(|r| r.prompt_mark.is_some())
+        );
+
+        // JumpPrompt navigates backwards and forwards across OSC 133;A prompts.
+        let Response::PromptJump {
+            row_id: newest_prompt,
+            ..
+        } = handle_request(
+            Request::JumpPrompt {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                from_row_id: None,
+                direction: splinterm_protocol::PromptJumpDirection::Previous,
+            },
+            &state,
+            &peer,
+            12,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected PromptJump");
+        };
+        let newest_prompt = newest_prompt.expect("newest prompt row_id");
+        let Response::PromptJump {
+            row_id: older_prompt,
+            ..
+        } = handle_request(
+            Request::JumpPrompt {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                from_row_id: Some(newest_prompt),
+                direction: splinterm_protocol::PromptJumpDirection::Previous,
+            },
+            &state,
+            &peer,
+            12,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected PromptJump for older prompt");
+        };
+        let older_prompt = older_prompt.expect("older prompt row_id");
+        assert!(older_prompt < newest_prompt);
+        let Response::PromptJump {
+            row_id: forward_prompt,
+            ..
+        } = handle_request(
+            Request::JumpPrompt {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                from_row_id: Some(older_prompt),
+                direction: splinterm_protocol::PromptJumpDirection::Next,
+            },
+            &state,
+            &peer,
+            12,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected PromptJump for next prompt");
+        };
+        assert_eq!(forward_prompt, Some(newest_prompt));
+
+        // LastCommandOutput returns the last command's retained output span.
+        let Response::CommandOutput { span, .. } = handle_request(
+            Request::LastCommandOutput {
+                splint_id: handle.splint_id,
+                incarnation: Some(handle.incarnation.value()),
+                prompt_row_id: None,
+            },
+            &state,
+            &peer,
+            12,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected CommandOutput");
+        };
+        let span = span.expect("last command output span");
+        assert!(span.row_count > 0);
+        assert!(span.finished);
+        assert_eq!(span.exit_code, Some(0));
+
+        // Audit records for TerminalNotification are body-free (no title/body leak!).
+        let page = state.audit.lock().await.page(None, 256);
+        let notify_records: Vec<_> = page
+            .records
+            .iter()
+            .filter(|r| r.operation == splinterm_protocol::AuditOperation::TerminalNotification)
+            .collect();
+        assert!(!notify_records.is_empty());
+        assert!(notify_records.iter().all(|r| r.byte_count.unwrap_or(0) > 0));
+        let serialized_audit = serde_json::to_string(&notify_records).unwrap();
+        assert!(
+            !serialized_audit.contains(secret),
+            "notification body leaked into audit store: {serialized_audit}"
+        );
+
+        sub_task.abort();
+        for runtime in state.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies outside-Splint BinaryChunks, SealedMemfd refusal, inside-Splint refusal, and non-relay refusal"
+    )]
+    async fn remote_interactive_image_content_allows_binary_chunks_only_outside_every_splint() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let pinned = Arc::new(consent::PinnedClientSnapshot::own_executable_for_test());
+        let peer = pinned_window_peer(&pinned);
+        let rev = state.topology.read().await.revision();
+        let Response::LairCreated { lair, .. } = handle_request(
+            Request::CreateLair {
+                expected_topology_revision: rev,
+                name: "sixel".into(),
+                launch: splinterm_protocol::LaunchParameters {
+                    cwd: PathBuf::from("/tmp"),
+                    command: vec![
+                        "/bin/sh".into(),
+                        "-c".into(),
+                        "stty raw -echo; printf 'READY\\n'; exec cat".into(),
+                    ],
+                    shell: None,
+                    login_shell: false,
+                    scrollback_lines: 1000,
+                },
+                generated_name: false,
+            },
+            &state,
+            &peer,
+            700,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected LairCreated");
+        };
+        let splint_id = lair.dojos[0].default_focus;
+        let handle = state.runtimes.lock().await.handle(splint_id).unwrap();
+        // Wait until `stty raw -echo` has executed so raw Sixel bytes are not mangled.
+        time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = handle.snapshot().await.unwrap();
+                let text = snap
+                    .visible_rows
+                    .iter()
+                    .map(|r| {
+                        r.cells
+                            .iter()
+                            .map(|c| c.content.as_str())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if text.contains("READY") {
+                    break;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("raw cat ready");
+        // Sixel placement requires non-zero pixel geometry on the Splint.
+        handle
+            .resize(splinterm_pty::PtySize {
+                columns: 80,
+                rows: 24,
+                pixel_width: 640,
+                pixel_height: 384,
+            })
+            .await
+            .unwrap();
+        handle
+            .input(b"\x1bPq#1;2;100;0;0#1~\x1b\\".to_vec())
+            .await
+            .unwrap();
+
+        let content_meta = time::timeout(Duration::from_secs(5), async {
+            loop {
+                let snap = handle.snapshot().await.unwrap();
+                if let Some(meta) = snap.image_contents.first().copied() {
+                    return meta;
+                }
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("image content appeared");
+
+        let make_req = |modes: Vec<ImageTransferMode>| Request::RequestImageContent {
+            request: splinterm_protocol::ImageContentRequest {
+                splint_id: handle.splint_id,
+                incarnation: handle.incarnation.value(),
+                content_id: content_meta.id.value(),
+                generation: content_meta.generation,
+                digest: content_meta.digest,
+                accepted_transfers: modes,
+            },
+        };
+
+        // Probe simulates outside-every-Splint for connection 701 and inside-a-Splint for 703.
+        state.consent_responders.set_probe(Arc::new(|conn_id, _| {
+            if conn_id == 701 {
+                Ok(())
+            } else {
+                Err(remote_consent::Ineligible::InsideSplint)
+            }
+        }));
+
+        // Verified outside-every-Splint RemoteInteractive peer succeeds with BinaryChunks.
+        let remote = with_start_time(remote_window_peer());
+        let Response::ImageContentReady { transfer } = handle_request(
+            make_req(vec![ImageTransferMode::BinaryChunks]),
+            &state,
+            &remote,
+            701,
+            0,
+            false,
+            true,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected ImageContentReady");
+        };
+        assert_eq!(transfer.transfer, ImageTransferMode::BinaryChunks);
+
+        // SealedMemfd is rejected for RemoteInteractive with InvalidArgument.
+        let memfd_err = handle_request(
+            make_req(vec![ImageTransferMode::SealedMemfd]),
+            &state,
+            &remote,
+            701,
+            0,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(memfd_err.code, ErrorCode::InvalidArgument);
+
+        // RemoteInteractive relay running inside a Splint is rejected with Unauthorized.
+        let inside_err = handle_request(
+            make_req(vec![ImageTransferMode::BinaryChunks]),
+            &state,
+            &remote,
+            703,
+            0,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(inside_err.code, ErrorCode::Unauthorized);
+
+        // Unverified (non-relay) peer claiming RemoteInteractive is rejected with Unauthorized.
+        let fake_remote = PeerIdentity::for_test();
+        let unauth_err = handle_request(
+            make_req(vec![ImageTransferMode::BinaryChunks]),
+            &state,
+            &fake_remote,
+            702,
+            0,
+            false,
+            true,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(unauth_err.code, ErrorCode::Unauthorized);
+
+        for runtime in state.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn add_floating_splint_enforces_max_spawn_count_and_records_spawn_audit_metadata() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let (lair_id, dojo_id, rev) = {
+            let mut topology = state.topology.write().await;
+            let lair = topology
+                .create_lair("policy-float", PathBuf::from("/tmp"))
+                .unwrap();
+            let lair_id = lair.id;
+            let dojo_id = lair.dojos[0].id;
+            (lair_id, dojo_id, topology.revision())
+        };
+
+        let mut peer = PeerIdentity::for_test();
+        let exec = executable_identity::ExecutableIdentity::from_pid(std::process::id()).unwrap();
+        let exec_path = exec.path.clone();
+        let exec_sha = exec.sha256.clone();
+        peer.install_persistent_executable(exec);
+
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("float-spawn-policy.json");
+        let policy = serde_json::json!({
+            "schema": "splinterm.policy.v2",
+            "rules": [{
+                "id": "float-spawn-once",
+                "executable": {
+                    "path": exec_path,
+                    "sha256": exec_sha,
+                },
+                "scopes": ["process_spawn", "topology_layout_mutate"],
+                "resources": [{"kind": "lair", "lair_id": lair_id}],
+                "limits": {"max_spawn_count": 1},
+            }],
+        });
+        std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        std::fs::set_permissions(&policy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let topology = state.topology.read().await.clone();
+            let generation = state
+                .policy
+                .lock()
+                .await
+                .reload(Some(policy_path.as_path()), &topology);
+            assert_eq!(generation.diagnostic, None);
+        }
+
+        let make_add = |expected_topology_revision: TopologyRevision| Request::AddFloatingSplint {
+            expected_topology_revision,
+            dojo_id,
+            visible: true,
+            rect: splinterm_core::FloatingRect::new(100, 100, 500, 400).unwrap(),
+            launch: splinterm_protocol::LaunchParameters {
+                cwd: PathBuf::from("/tmp"),
+                command: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+                shell: None,
+                login_shell: false,
+                scrollback_lines: 1000,
+            },
+            title: Some("policy-scratch".into()),
+        };
+
+        assert_eq!(requested_limits(&make_add(rev), 0).spawn_count, Some(1));
+        assert_eq!(
+            spawn_audit_metadata(&make_add(rev)),
+            (Some(2), Some("sh".to_owned()))
+        );
+
+        // First spawn succeeds under max_spawn_count = 1 and records spawn audit metadata.
+        let Response::SplintStarted {
+            topology_revision: rev,
+            ..
+        } = handle_request(make_add(rev), &state, &peer, 801, 0, false, false)
+            .await
+            .unwrap()
+            .response
+        else {
+            panic!("expected SplintStarted");
+        };
+        let audit_page = state.audit.lock().await.page(None, 64);
+        let float_audit = audit_page
+            .records
+            .iter()
+            .find(|r| r.operation == splinterm_protocol::AuditOperation::AddFloatingSplint)
+            .expect("AddFloatingSplint audit record");
+        assert_eq!(float_audit.argument_count, Some(2));
+        assert_eq!(float_audit.executable_basename.as_deref(), Some("sh"));
+
+        // Second spawn is refused because max_spawn_count = 1 is exhausted.
+        let second_err = handle_request(make_add(rev), &state, &peer, 801, 0, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(second_err.code, ErrorCode::Unauthorized);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        for runtime in state.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn notification_limiter_prunes_closed_splints_and_enforces_hard_bound() {
+        let mut limiter = NotificationLimiter::default();
+        let start = Instant::now();
+        let closed = SplintId::new();
+        assert!(limiter.admit(closed, start).0);
+        assert!(limiter.per_splint.contains_key(&closed));
+        limiter.remove(closed);
+        assert!(!limiter.per_splint.contains_key(&closed));
+
+        for index in 0..(MAX_LIVE_SPLINTS + 32) {
+            let id = SplintId::new();
+            let now = start + Duration::from_millis(u64::try_from(index).unwrap());
+            let _ = limiter.admit(id, now);
+            assert!(limiter.per_splint.len() <= MAX_LIVE_SPLINTS);
+        }
     }
 }

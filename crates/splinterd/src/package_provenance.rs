@@ -38,7 +38,7 @@ const NIX_STORE: &str = "/nix/store";
 pub const MAX_PACKAGE_PROVENANCE_BYTES: usize = 4096;
 const MAX_PACKAGE_PROVENANCE_BYTES_U64: u64 = 4096;
 const PACKAGE_NAME: &str = "splinterm";
-const PACKAGE_ARCHITECTURE: &str = "x86_64";
+const PACKAGE_ARCHITECTURE: &str = std::env::consts::ARCH;
 const ZERO_COMMIT: &str = "0000000000000000000000000000000000000000";
 const MAX_PATH_BYTES: usize = 4096;
 
@@ -262,6 +262,18 @@ pub fn package_provenance_path(daemon: &Path) -> Result<PathBuf, PackageProvenan
         return Err(PackageProvenanceError::InvalidPath);
     }
     Ok(prefix.join(PACKAGE_PROVENANCE_RELATIVE_PATH))
+}
+
+/// Whether `path` is a direct Nix store output's `bin` directory
+/// (`/nix/store/<output>/bin`), in canonical absolute form.
+#[must_use]
+pub fn is_nix_store_bin_prefix(path: &Path) -> bool {
+    validate_path(path).is_ok()
+        && path.file_name() == Some(OsStr::new("bin"))
+        && path
+            .parent()
+            .and_then(Path::parent)
+            .is_some_and(|store| store == Path::new(NIX_STORE))
 }
 
 /// Whether a path is exactly the record of one direct store output, the only
@@ -824,7 +836,7 @@ mod tests {
         let mut value = serde_json::json!({
             "schema": 1,
             "package": "splinterm",
-            "architecture": "x86_64",
+            "architecture": PACKAGE_ARCHITECTURE,
             "provenance": "local-committed-head",
             "source_commit": "1234567890abcdef1234567890abcdef12345678",
             "build_version": "0.2.3-beta1",
@@ -1081,7 +1093,7 @@ mod tests {
         let value = serde_json::json!({
             "schema": 1,
             "package": "splinterm",
-            "architecture": "x86_64",
+            "architecture": PACKAGE_ARCHITECTURE,
             "provenance": "unpackaged",
             "source_commit": ZERO_COMMIT,
             "build_version": "0.2.3",
@@ -1102,7 +1114,7 @@ mod tests {
         let valid = serde_json::json!({
             "schema": 1,
             "package": "splinterm",
-            "architecture": "x86_64",
+            "architecture": PACKAGE_ARCHITECTURE,
             "provenance": "release-candidate",
             "source_commit": "a".repeat(40),
             "build_version": "0.2.0",
@@ -1221,7 +1233,7 @@ mod tests {
             serde_json::from_value(serde_json::json!({
                 "schema": 1,
                 "package": "splinterm",
-                "architecture": "x86_64",
+                "architecture": PACKAGE_ARCHITECTURE,
                 "provenance": provenance,
                 "source_commit": "1234567890abcdef1234567890abcdef12345678",
                 "build_version": "0.2.3",
