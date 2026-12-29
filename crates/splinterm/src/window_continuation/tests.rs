@@ -554,8 +554,8 @@ async fn adopted_relaunches_the_sealed_snapshot_with_the_record_and_continuation
         recorded.arguments,
         [
             "splinterm".to_owned(),
-            format!("--splinterm-internal-window-resume-fd-v1={resume}"),
-            format!("--splinterm-internal-continuation-fd-v1={continuation}"),
+            format!("--splinterm-internal-window-resume-fd-v2={resume}"),
+            format!("--splinterm-internal-continuation-fd-v2={continuation}"),
         ]
     );
     assert_eq!(recorded.record.daemon_generation, GENERATION);

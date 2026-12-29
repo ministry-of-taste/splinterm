@@ -2824,7 +2824,7 @@ mod tests {
         too_many_splints.dojos[0].root = running_layout_with_leaves(MAX_SPLINTS_PER_DOJO + 1);
         too_many_splints.dojos[0].default_focus = too_many_splints.dojos[0].root.first_splint_id();
         let too_many_splints = snapshot(vec![too_many_splints], &[]);
-        too_many_splints.validate().unwrap();
+        assert!(too_many_splints.validate().is_err());
         assert_eq!(
             NavigationProjection::build(&too_many_splints, context(&[])),
             Err(NavigationProjectionError::InvalidSnapshot)
