@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use splinterm_core::SplintId;
 use splinterm_protocol::{
     Request, Response, ServerFrame, SubscriptionEvent, TerminalProvenance, TerminalSnapshot,
@@ -188,6 +188,7 @@ impl PooledObservation {
                 "pooled observation subscription {subscription_id} received out-of-order sequence {sequence} (expected {expected_sequence})"
             );
         }
+        validate_pooled_event(*entry, &event)?;
         entry.last_sequence = sequence;
         let snapshot_entry = *entry;
         if matches!(
@@ -219,4 +220,37 @@ impl PooledObservation {
         self.by_subscription.remove(&entry.subscription_id);
         self.by_splint.remove(&(entry.splint_id, entry.incarnation));
     }
+}
+
+fn validate_pooled_event(entry: PooledSubscriptionEntry, event: &SubscriptionEvent) -> Result<()> {
+    match event {
+        SubscriptionEvent::TerminalNotification {
+            splint_id,
+            incarnation,
+            notification,
+        } => {
+            if *splint_id != entry.splint_id || *incarnation != entry.incarnation {
+                bail!(
+                    "pooled observation subscription {} received notification for mismatched Splint/incarnation",
+                    entry.subscription_id
+                );
+            }
+            notification.validate().map_err(|error| {
+                anyhow!("invalid pooled terminal notification: {}", error.message)
+            })?;
+        }
+        SubscriptionEvent::Snapshot { snapshot } => {
+            if snapshot.splint_id != entry.splint_id || snapshot.incarnation != entry.incarnation {
+                bail!(
+                    "pooled observation subscription {} received snapshot for mismatched Splint/incarnation",
+                    entry.subscription_id
+                );
+            }
+            snapshot
+                .validate()
+                .map_err(|error| anyhow!("invalid pooled terminal snapshot: {}", error.message))?;
+        }
+        _ => {}
+    }
+    Ok(())
 }

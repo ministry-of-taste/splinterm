@@ -6856,7 +6856,7 @@ mod tests {
             .await
             .unwrap();
         let mut pool = PooledObservation::new();
-        let (sub_a, _, _) = pool
+        let (sub_a, _, snapshot_a) = pool
             .attach(&mut connection, splint_a, None, 0)
             .await
             .unwrap();
@@ -6900,6 +6900,99 @@ mod tests {
             .to_string()
             .contains("out-of-order")
         );
+
+        // Unsanitized/oversized notifications and mismatched Splint/incarnation
+        // identities are rejected before advancing `last_sequence`.
+        assert!(
+            pool.route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 2,
+                event: SubscriptionEvent::TerminalNotification {
+                    splint_id: splint_b,
+                    incarnation: 1,
+                    notification: splinterm_protocol::TerminalNotification {
+                        title: "bad\x1btitle".to_owned(),
+                        body: "ok".to_owned(),
+                    },
+                },
+            })
+            .is_err()
+        );
+        assert!(
+            pool.route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 2,
+                event: SubscriptionEvent::TerminalNotification {
+                    splint_id: splint_b,
+                    incarnation: 1,
+                    notification: splinterm_protocol::TerminalNotification {
+                        title: "x"
+                            .repeat(splinterm_protocol::MAX_TERMINAL_NOTIFICATION_TITLE_BYTES + 1),
+                        body: String::new(),
+                    },
+                },
+            })
+            .is_err()
+        );
+        assert!(
+            pool.route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 2,
+                event: SubscriptionEvent::TerminalNotification {
+                    splint_id: splint_a,
+                    incarnation: 1,
+                    notification: splinterm_protocol::TerminalNotification {
+                        title: "spoofed".to_owned(),
+                        body: "wrong splint".to_owned(),
+                    },
+                },
+            })
+            .is_err()
+        );
+        assert!(
+            pool.route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 2,
+                event: SubscriptionEvent::TerminalNotification {
+                    splint_id: splint_b,
+                    incarnation: 99,
+                    notification: splinterm_protocol::TerminalNotification {
+                        title: "spoofed".to_owned(),
+                        body: "wrong incarnation".to_owned(),
+                    },
+                },
+            })
+            .is_err()
+        );
+        assert!(
+            pool.route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 2,
+                event: SubscriptionEvent::Snapshot {
+                    snapshot: snapshot_a,
+                },
+            })
+            .is_err()
+        );
+
+        // Because the invalid frames above did not advance `last_sequence`, a
+        // valid notification at sequence 2 succeeds and advances `last_sequence`.
+        let routed_notification = pool
+            .route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 2,
+                event: SubscriptionEvent::TerminalNotification {
+                    splint_id: splint_b,
+                    incarnation: 1,
+                    notification: splinterm_protocol::TerminalNotification {
+                        title: "Build".to_owned(),
+                        body: "Passed".to_owned(),
+                    },
+                },
+            })
+            .unwrap();
+        assert_eq!(routed_notification.splint_id, splint_b);
+        assert_eq!(routed_notification.sequence, 2);
 
         pool.detach(&mut connection, sub_b).await.unwrap();
         assert!(pool.is_empty());

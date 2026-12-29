@@ -229,13 +229,33 @@ enum OutputStartSearch {
     ScrolledOff,
 }
 
-fn find_output_start_before(rows: &[TerminalRow], end_index: usize) -> OutputStartSearch {
+fn is_output_row(row: &TerminalRow) -> bool {
+    row.prompt_mark
+        .is_some_and(|mark| mark.output_row || mark.finished_after_output)
+}
+
+fn resolve_output_start_index(rows: &[TerminalRow], output_start_index: usize) -> Option<usize> {
+    if is_output_row(&rows[output_start_index]) {
+        Some(output_start_index)
+    } else {
+        output_start_index.checked_add(1)
+    }
+}
+
+fn find_output_start_before(
+    rows: &[TerminalRow],
+    end_index: usize,
+    end_is_finish_row: bool,
+) -> OutputStartSearch {
     for index in (0..=end_index).rev() {
         let mark = rows[index].prompt_mark.unwrap_or_default();
         if mark.output_start {
             return OutputStartSearch::Found(index);
         }
-        if index < end_index && (mark.prompt_start || mark.command_start || mark.command_finished) {
+        if mark.prompt_start
+            || mark.command_start
+            || (mark.command_finished && !(end_is_finish_row && index == end_index))
+        {
             return OutputStartSearch::BoundaryWithoutOutputStart;
         }
     }
@@ -261,26 +281,21 @@ pub fn last_command_output_span(rows: &[TerminalRow]) -> Option<CommandOutputSpa
         if finish_mark.finished_without_output {
             return None;
         }
-        let (start_index, truncated) = if finish_mark.finished_after_output {
-            (finish_index, false)
-        } else {
-            let search_end = if finish_mark.output_row {
-                finish_index
-            } else {
-                finish_index.checked_sub(1)?
-            };
-            match find_output_start_before(rows, search_end) {
-                OutputStartSearch::Found(index) => (index, false),
-                OutputStartSearch::BoundaryWithoutOutputStart => return None,
-                OutputStartSearch::ScrolledOff => (0, true),
-            }
-        };
-        let end_index = if finish_mark.finished_after_output || finish_mark.output_row {
+        let end_is_finish_row = finish_mark.finished_after_output || finish_mark.output_row;
+        let end_index = if end_is_finish_row {
             finish_index
         } else {
             finish_index.checked_sub(1)?
         };
-        if start_index > end_index {
+        let (start_index, truncated) =
+            match find_output_start_before(rows, end_index, end_is_finish_row) {
+                OutputStartSearch::Found(index) => {
+                    (resolve_output_start_index(rows, index)?, false)
+                }
+                OutputStartSearch::BoundaryWithoutOutputStart => return None,
+                OutputStartSearch::ScrolledOff => (0, true),
+            };
+        if start_index > end_index || !rows[start_index..=end_index].iter().any(is_output_row) {
             return None;
         }
         let start_row_id = rows[start_index].row_id?;
@@ -300,13 +315,20 @@ pub fn last_command_output_span(rows: &[TerminalRow]) -> Option<CommandOutputSpa
             .is_some_and(|mark| mark.output_start)
             .then_some(index)
     })?;
-    let end_index = rows.len() - 1;
-    let start_row_id = rows[output_start_index].row_id?;
+    let start_index = resolve_output_start_index(rows, output_start_index)?;
+    if start_index >= rows.len() {
+        return None;
+    }
+    let end_index = rows[start_index..]
+        .iter()
+        .rposition(is_output_row)
+        .map(|offset| start_index + offset)?;
+    let start_row_id = rows[start_index].row_id?;
     let end_row_id = rows[end_index].row_id?;
     Some(CommandOutputSpan {
         start_row_id,
         end_row_id,
-        row_count: end_index - output_start_index + 1,
+        row_count: end_index - start_index + 1,
         exit_code: None,
         finished: false,
         truncated: false,
@@ -331,6 +353,7 @@ pub fn command_output_span_for_prompt(
     let start_offset = window
         .iter()
         .position(|row| row.prompt_mark.is_some_and(|mark| mark.output_start))?;
+    let start_index = resolve_output_start_index(rows, prompt_index + start_offset)?;
     let finish = window[start_offset..]
         .iter()
         .enumerate()
@@ -341,6 +364,9 @@ pub fn command_output_span_for_prompt(
         });
     let (end_index, exit_code, finished) = match finish {
         Some((finish_offset, finish_mark)) => {
+            if finish_mark.finished_without_output {
+                return None;
+            }
             let end_offset = if finish_mark.finished_after_output || finish_mark.output_row {
                 finish_offset
             } else {
@@ -354,6 +380,9 @@ pub fn command_output_span_for_prompt(
                 .and_then(|row| row.prompt_mark)
                 .filter(|mark| mark.command_finished && !mark.finished_after_output)
             {
+                if boundary_mark.finished_without_output {
+                    return None;
+                }
                 let end = if boundary_mark.output_row {
                     next_prompt
                 } else {
@@ -361,12 +390,19 @@ pub fn command_output_span_for_prompt(
                 };
                 (end, boundary_mark.exit_code, true)
             } else {
-                (prompt_index + window.len() - 1, None, false)
+                let window_end = prompt_index + window.len() - 1;
+                if start_index > window_end {
+                    return None;
+                }
+                let end = rows[start_index..=window_end]
+                    .iter()
+                    .rposition(is_output_row)
+                    .map(|offset| start_index + offset)?;
+                (end, None, false)
             }
         }
     };
-    let start_index = prompt_index + start_offset;
-    if start_index > end_index {
+    if start_index > end_index || !rows[start_index..=end_index].iter().any(is_output_row) {
         return None;
     }
     let start_row_id = rows[start_index].row_id?;

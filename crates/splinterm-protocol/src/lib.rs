@@ -11372,4 +11372,292 @@ mod tests {
             event
         );
     }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers OSC 133 command output span edge cases in one focused matrix"
+    )]
+    fn osc_133_output_span_handles_prompt_row_output_start_no_newline_scrolled_off_and_in_progress()
+    {
+        let row = |id: u64, mark: Option<SemanticPromptMark>| TerminalRow {
+            row_id: Some(id),
+            linebreak: true,
+            cells: Vec::new(),
+            prompt_mark: mark,
+            hyperlinks: Vec::new(),
+        };
+
+        // (a) Multi-row output ending without trailing newline (`finished_after_output: true`),
+        // with `133;C` emitted on the prompt row (`output_row: false`).
+        let no_newline_rows = vec![
+            row(
+                10,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                11,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                12,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    command_finished: true,
+                    finished_after_output: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        let expected_no_newline = CommandOutputSpan {
+            start_row_id: 11,
+            end_row_id: 12,
+            row_count: 2,
+            exit_code: Some(0),
+            finished: true,
+            truncated: false,
+        };
+        assert_eq!(
+            last_command_output_span(&no_newline_rows),
+            Some(expected_no_newline)
+        );
+        assert_eq!(
+            command_output_span_for_prompt(&no_newline_rows, 10),
+            Some(expected_no_newline)
+        );
+
+        // (b1) Normal output where `133;C` is on the prompt row (`output_row: false`)
+        // and `133;D` is on the next prompt row: prompt row 20 must NOT leak into span.
+        let prompt_row_c_rows = vec![
+            row(
+                20,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                21,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                22,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                23,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_finished: true,
+                    exit_code: Some(2),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        let expected_prompt_c = CommandOutputSpan {
+            start_row_id: 21,
+            end_row_id: 22,
+            row_count: 2,
+            exit_code: Some(2),
+            finished: true,
+            truncated: false,
+        };
+        assert_eq!(
+            last_command_output_span(&prompt_row_c_rows),
+            Some(expected_prompt_c)
+        );
+        assert_eq!(
+            command_output_span_for_prompt(&prompt_row_c_rows, 20),
+            Some(expected_prompt_c)
+        );
+
+        // (b2) Zero-output command (`true`): `133;C` on prompt row (`output_row: false`),
+        // `133;D` on next prompt row (`output_row: false`) — both with and without
+        // `finished_without_output` flag must return `None` (never the prompt row).
+        for finished_without_output in [false, true] {
+            let zero_output_rows = vec![
+                row(
+                    30,
+                    Some(SemanticPromptMark {
+                        prompt_start: true,
+                        command_start: true,
+                        output_start: true,
+                        ..SemanticPromptMark::default()
+                    }),
+                ),
+                row(
+                    31,
+                    Some(SemanticPromptMark {
+                        prompt_start: true,
+                        command_finished: true,
+                        finished_without_output,
+                        exit_code: Some(0),
+                        ..SemanticPromptMark::default()
+                    }),
+                ),
+            ];
+            assert_eq!(last_command_output_span(&zero_output_rows), None);
+            assert_eq!(command_output_span_for_prompt(&zero_output_rows, 30), None);
+        }
+
+        // Also check `finished_without_output` inside the prompt window itself.
+        let inner_zero_output = vec![
+            row(
+                35,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                36,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    command_finished: true,
+                    finished_without_output: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        assert_eq!(last_command_output_span(&inner_zero_output), None);
+        assert_eq!(command_output_span_for_prompt(&inner_zero_output, 35), None);
+
+        // (c1) `ScrolledOff` WITH output rows returns a truncated span.
+        let scrolled_with_output = vec![
+            row(
+                40,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                41,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                42,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_finished: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        assert_eq!(
+            last_command_output_span(&scrolled_with_output),
+            Some(CommandOutputSpan {
+                start_row_id: 40,
+                end_row_id: 41,
+                row_count: 2,
+                exit_code: Some(0),
+                finished: true,
+                truncated: true,
+            })
+        );
+
+        // (c2) `ScrolledOff` WITHOUT any `output_row` returns `None`.
+        let scrolled_without_output = vec![
+            row(45, None),
+            row(
+                46,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_finished: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        assert_eq!(last_command_output_span(&scrolled_without_output), None);
+
+        // (d) In-progress commands clamp trailing blank non-output rows and return `None`
+        // before any output row has been written.
+        let in_progress_no_output = vec![
+            row(
+                50,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(51, None),
+            row(52, None),
+        ];
+        assert_eq!(last_command_output_span(&in_progress_no_output), None);
+        assert_eq!(
+            command_output_span_for_prompt(&in_progress_no_output, 50),
+            None
+        );
+
+        let in_progress_with_trailing_blanks = vec![
+            row(
+                60,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                61,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                62,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(63, None),
+            row(64, None),
+        ];
+        let expected_in_progress = CommandOutputSpan {
+            start_row_id: 61,
+            end_row_id: 62,
+            row_count: 2,
+            exit_code: None,
+            finished: false,
+            truncated: false,
+        };
+        assert_eq!(
+            last_command_output_span(&in_progress_with_trailing_blanks),
+            Some(expected_in_progress)
+        );
+        assert_eq!(
+            command_output_span_for_prompt(&in_progress_with_trailing_blanks, 60),
+            Some(expected_in_progress)
+        );
+    }
 }
