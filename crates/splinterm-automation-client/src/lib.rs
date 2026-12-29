@@ -29,12 +29,13 @@ use splinterm_filemap::ReadOnlyFileMap;
 use splinterm_protocol::{
     AccessGrant, AccessScope, AgentState, AgentStatusSummary, AuditDecision, AuditOutcome,
     AuditPage, AutomationScope, ClientFrame, ClientRole, ControlStatus, ControlTransferOutcome,
-    ErrorCode, ImageContentMetadata, ImageContentRequest, ImageTransferMode, MAX_CWD_BYTES,
-    MAX_FRAME_BYTES, MAX_IMAGE_CHUNK_BYTES, MAX_IMAGE_CHUNK_WINDOW, MAX_TERMINAL_TRANSACTION_BYTES,
-    PROTOCOL_VERSION, PersistentAuthorizationStatus, Request, Response, RestoreLeafResult,
-    ScrollbackPage, SearchPage, ServerFrame, ServerFrameTransactionAssembler, ServerLimits,
-    SplintLifecycle, SplintRuntimeSummary, TerminalRow, TerminalSnapshot, TerminalUpdate,
-    TopologyChangeKind, TopologySnapshot, encode_frame, image_content_socket_path,
+    ErrorCode, ImageContentMetadata, ImageContentRequest, ImageContentTransfer, ImageTransferMode,
+    MAX_CWD_BYTES, MAX_FRAME_BYTES, MAX_IMAGE_CHUNK_BYTES, MAX_IMAGE_CHUNK_WINDOW,
+    MAX_TERMINAL_TRANSACTION_BYTES, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    PersistentAuthorizationStatus, Request, Response, RestoreLeafResult, ScrollbackPage,
+    SearchPage, ServerFrame, ServerFrameTransactionAssembler, ServerLimits, SplintLifecycle,
+    SplintRuntimeSummary, TerminalRow, TerminalSnapshot, TerminalUpdate, TopologyChangeKind,
+    TopologySnapshot, encode_frame, image_content_socket_path, protocol_version_supported,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -45,6 +46,7 @@ use tokio_util::sync::CancellationToken;
 mod access;
 mod daemon_handoff;
 mod mcp_setup;
+mod observation_pool;
 mod reconnect;
 
 pub use access::{
@@ -61,6 +63,7 @@ pub use mcp_setup::{
 pub use daemon_handoff::{
     DaemonHandoffOutcome, HANDOFF_DECISION_SAFETY_MARGIN, HandoffDecision, HandoffDecisionPrompt,
 };
+pub use observation_pool::{PooledObservation, PooledObservationEvent, PooledSubscriptionEntry};
 pub use reconnect::{
     DaemonChange, DaemonIdentity, RECONNECT_INITIAL_DELAY, RECONNECT_MAX_DELAY, ReconnectBackoff,
     is_connection_loss, retry_until,
@@ -69,6 +72,7 @@ pub use reconnect::{
 const READ_CHUNK_BYTES: usize = 16 * 1024;
 const MAX_BUFFERED_BYTES: usize = MAX_FRAME_BYTES + 4 + READ_CHUNK_BYTES;
 const MAX_QUEUED_EVENTS: usize = 64;
+const MAX_POOLED_QUEUED_EVENTS: usize = 1024;
 const MAX_QUEUED_EVENT_BYTES: usize = MAX_TERMINAL_TRANSACTION_BYTES + 4;
 const CLI_SCHEMA_V2: &str = "splinterm.cli.v2";
 const CLI_EVENT_SCHEMA_V2: &str = "splinterm.cli.event.v2";
@@ -650,11 +654,7 @@ pub fn project_terminal_rows(
 }
 
 fn blank_terminal_row(columns: usize) -> TerminalRow {
-    TerminalRow {
-        row_id: None,
-        linebreak: false,
-        cells: Vec::with_capacity(columns),
-    }
+    TerminalRow::new(None, false, Vec::with_capacity(columns))
 }
 
 /// Applies one validated aggregate update to a retained non-Wayland snapshot.
@@ -731,6 +731,21 @@ pub fn apply_terminal_update(
         candidate.scrollback_rows.clear();
         candidate.available_scrollback_rows = scrollback.available_rows;
         candidate.omitted_oldest_scrollback_rows = scrollback.available_rows;
+    }
+    if let Some(images) = update.images {
+        candidate.images = Some(images);
+    }
+    if let Some(prompt_state) = update.prompt_state {
+        candidate.prompt_state = Some(prompt_state);
+    }
+    if let Some(cwd) = update.cwd {
+        candidate.cwd = Some(cwd);
+    }
+    if let Some(progress) = update.progress {
+        candidate.progress = Some(progress);
+    }
+    if let Some(hyperlinks) = update.hyperlinks {
+        candidate.hyperlinks = hyperlinks;
     }
     candidate.revision = update.revision;
     candidate
@@ -1012,6 +1027,19 @@ fn topology_projection(snapshot: &TopologySnapshot) -> Result<InspectTopologyDat
                 name: checked_public_text(&dojo.name, "Dojo name")?,
             });
             append_splint_summaries(&dojo.root, snapshot, lair.id, dojo.id, &mut splints)?;
+            for entry in snapshot.topology.floating_splints(dojo.id) {
+                let runtime = runtime_for(snapshot, entry.splint.id)?;
+                splints.push(SplintSummaryV2 {
+                    lair_id: lair.id.to_string(),
+                    dojo_id: dojo.id.to_string(),
+                    splint_id: entry.splint.id.to_string(),
+                    title: checked_public_text(&entry.splint.title, "Splint title")?,
+                    lifecycle: public_lifecycle(runtime),
+                    current_incarnation: runtime.live_incarnation,
+                    last_incarnation: runtime.last_incarnation,
+                    agent_status: runtime_agent_status(runtime)?,
+                });
+            }
         }
     }
     if lairs.len() > 256 || dojos.len() > 1_024 || splints.len() > 4_096 {
@@ -1096,7 +1124,15 @@ pub fn inspect_splint_envelope(
         .map_err(|error| anyhow::anyhow!(error.message))?;
     for lair in snapshot.topology.lairs() {
         for dojo in &lair.dojos {
-            if let Some(splint) = dojo.root.find_splint(splint_id) {
+            let splint = dojo.root.find_splint(splint_id).or_else(|| {
+                snapshot
+                    .topology
+                    .floating_splints(dojo.id)
+                    .iter()
+                    .find(|entry| entry.splint.id == splint_id)
+                    .map(|entry| &entry.splint)
+            });
+            if let Some(splint) = splint {
                 let runtime = runtime_for(snapshot, splint_id)?;
                 let exit_code = runtime.exit_status.and_then(|status| status.code);
                 if exit_code.is_some_and(|code| !(0..=255).contains(&code)) {
@@ -1136,7 +1172,13 @@ pub fn agent_status_get_envelope(
         .map_err(|error| anyhow::anyhow!(error.message))?;
     for lair in snapshot.topology.lairs() {
         for dojo in &lair.dojos {
-            if dojo.root.find_splint(splint_id).is_some() {
+            let present = dojo.root.find_splint(splint_id).is_some()
+                || snapshot
+                    .topology
+                    .floating_splints(dojo.id)
+                    .iter()
+                    .any(|entry| entry.splint.id == splint_id);
+            if present {
                 let runtime = runtime_for(snapshot, splint_id)?;
                 return CliEnvelopeV2::success(
                     "agent_status_get",
@@ -2436,8 +2478,10 @@ impl CliEventV2 {
         let splint_count = snapshot
             .topology
             .lairs()
-            .flat_map(|dojo| &dojo.dojos)
-            .map(|dojo| dojo.root.splint_count())
+            .flat_map(|lair| &lair.dojos)
+            .map(|dojo| {
+                dojo.root.splint_count() + snapshot.topology.floating_splints(dojo.id).len()
+            })
             .sum();
         Ok(Self(CliEventDataV2::TopologySnapshot {
             schema: CLI_EVENT_SCHEMA_V2,
@@ -2531,8 +2575,10 @@ impl CliEventV2 {
         let splint_count = snapshot
             .topology
             .lairs()
-            .flat_map(|dojo| &dojo.dojos)
-            .map(|dojo| dojo.root.splint_count())
+            .flat_map(|lair| &lair.dojos)
+            .map(|dojo| {
+                dojo.root.splint_count() + snapshot.topology.floating_splints(dojo.id).len()
+            })
             .sum();
         let kind = match kind {
             TopologyChangeKind::LairCreated => "lair_created",
@@ -2548,6 +2594,16 @@ impl CliEventV2 {
             TopologyChangeKind::DojoRenamed => "dojo_renamed",
             TopologyChangeKind::DojoDefaultFocusChanged => "dojo_default_focus_changed",
             TopologyChangeKind::SplintRenamed => "splint_renamed",
+            TopologyChangeKind::SplintsSwapped => "splints_swapped",
+            TopologyChangeKind::DojoRotated => "dojo_rotated",
+            TopologyChangeKind::SplitTransposed => "split_transposed",
+            TopologyChangeKind::DojoEqualized => "dojo_equalized",
+            TopologyChangeKind::SplintBrokenToDojo => "splint_broken_to_dojo",
+            TopologyChangeKind::SplintJoinedIntoDojo => "splint_joined_into_dojo",
+            TopologyChangeKind::FloatingSplintAdded => "floating_splint_added",
+            TopologyChangeKind::FloatingSplintToggled => "floating_splint_toggled",
+            TopologyChangeKind::FloatingSplintRectChanged => "floating_splint_rect_changed",
+            TopologyChangeKind::FloatingSplintClosed => "floating_splint_closed",
             TopologyChangeKind::RuntimeChanged => "runtime_changed",
         };
         Ok(Self(CliEventDataV2::TopologyChanged {
@@ -2798,20 +2854,34 @@ impl CliEventV2 {
 const IMAGE_CONTENT_HEADER_BYTES: usize = 53;
 const IMAGE_MEMFD_HEADER_BYTES: usize = 45;
 
-async fn receive_image_content(
-    stream: &mut UnixStream,
+/// Receives a bounded, SHA-256-verified `SPIM\x01` binary-chunks image stream
+/// over any async transport (local `.content` Unix socket or SPGR v2 remote
+/// image channel).
+///
+/// # Errors
+///
+/// Returns an error if the stream closes prematurely, sends a header or chunk
+/// inconsistent with `metadata`, or fails SHA-256 digest verification.
+pub async fn receive_binary_image_content<S>(
+    stream: &mut S,
     metadata: &ImageContentMetadata,
-) -> Result<Vec<u8>> {
+) -> Result<Vec<u8>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
     let mut header = [0_u8; IMAGE_CONTENT_HEADER_BYTES];
     stream.read_exact(&mut header).await?;
+    let mut byte_len_bytes = [0_u8; 8];
+    byte_len_bytes.copy_from_slice(&header[5..13]);
+    let mut chunk_bytes = [0_u8; 4];
+    chunk_bytes.copy_from_slice(&header[45..49]);
+    let mut window_bytes = [0_u8; 4];
+    window_bytes.copy_from_slice(&header[49..53]);
     if &header[0..5] != b"SPIM\x01"
         || header[13..45] != metadata.digest
-        || usize::try_from(u64::from_be_bytes(header[5..13].try_into().unwrap())).ok()
-            != Some(metadata.byte_length)
-        || usize::try_from(u32::from_be_bytes(header[45..49].try_into().unwrap())).ok()
-            != Some(MAX_IMAGE_CHUNK_BYTES)
-        || usize::try_from(u32::from_be_bytes(header[49..53].try_into().unwrap())).ok()
-            != Some(MAX_IMAGE_CHUNK_WINDOW)
+        || usize::try_from(u64::from_be_bytes(byte_len_bytes)).ok() != Some(metadata.byte_length)
+        || usize::try_from(u32::from_be_bytes(chunk_bytes)).ok() != Some(MAX_IMAGE_CHUNK_BYTES)
+        || usize::try_from(u32::from_be_bytes(window_bytes)).ok() != Some(MAX_IMAGE_CHUNK_WINDOW)
     {
         bail!("image content header does not match negotiated metadata");
     }
@@ -2820,10 +2890,14 @@ async fn receive_image_content(
     while pixels.len() < metadata.byte_length {
         let mut chunk_header = [0_u8; 12];
         stream.read_exact(&mut chunk_header).await?;
-        let offset = usize::try_from(u64::from_be_bytes(chunk_header[0..8].try_into().unwrap()))
+        let mut offset_bytes = [0_u8; 8];
+        offset_bytes.copy_from_slice(&chunk_header[0..8]);
+        let mut length_bytes = [0_u8; 4];
+        length_bytes.copy_from_slice(&chunk_header[8..12]);
+        let offset = usize::try_from(u64::from_be_bytes(offset_bytes))
             .context("image chunk offset exceeds usize")?;
-        let length = usize::try_from(u32::from_be_bytes(chunk_header[8..12].try_into().unwrap()))
-            .expect("u32 image chunk length fits usize");
+        let length = usize::try_from(u32::from_be_bytes(length_bytes))
+            .context("image chunk length exceeds usize")?;
         if offset != pixels.len()
             || length == 0
             || length > MAX_IMAGE_CHUNK_BYTES
@@ -2853,6 +2927,13 @@ async fn receive_image_content(
         bail!("image content digest does not match metadata");
     }
     Ok(pixels)
+}
+
+async fn receive_image_content(
+    stream: &mut UnixStream,
+    metadata: &ImageContentMetadata,
+) -> Result<Vec<u8>> {
+    receive_binary_image_content(stream, metadata).await
 }
 
 async fn receive_image_memfd(
@@ -3183,12 +3264,13 @@ pub struct Connection {
     server_frame_assembler: ServerFrameTransactionAssembler,
     queued_events: VecDeque<(ServerFrame, usize)>,
     queued_event_bytes: usize,
+    protocol_version: u16,
     limits: ServerLimits,
     daemon_hostname: Option<String>,
     daemon_generation: u64,
     socket_path: Option<PathBuf>,
     daemon_pid: Option<u32>,
-    trusted_ui: bool,
+    role: ClientRole,
     unusable: bool,
 }
 
@@ -3201,9 +3283,10 @@ impl std::fmt::Debug for Connection {
                 &(self.reader.is_some() && self.writer.is_some()),
             )
             .field("next_request", &self.next_request)
+            .field("protocol_version", &self.protocol_version)
             .field("limits", &self.limits)
             .field("socket_path", &self.socket_path)
-            .field("trusted_ui", &self.trusted_ui)
+            .field("role", &self.role)
             .field("unusable", &self.unusable)
             .finish_non_exhaustive()
     }
@@ -3343,39 +3426,39 @@ impl Connection {
         write_frame(
             writer.as_mut(),
             &ClientFrame::Hello {
-                minimum_version: PROTOCOL_VERSION,
+                minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                 maximum_version: PROTOCOL_VERSION,
                 role,
                 handoff_window: false,
             },
         )
         .await?;
-        let (limits, daemon_hostname, daemon_generation) = match read_frame(reader.as_mut()).await?
-        {
-            ServerFrame::Hello {
-                version,
-                limits,
-                daemon_hostname,
-                daemon_generation,
-                ..
-            } if version == PROTOCOL_VERSION => {
-                // Every serving daemon generation is nonzero.
-                if daemon_generation == 0 {
-                    bail!("splinterd sent an invalid handshake");
+        let (protocol_version, limits, daemon_hostname, daemon_generation) =
+            match read_frame(reader.as_mut()).await? {
+                ServerFrame::Hello {
+                    version,
+                    limits,
+                    daemon_hostname,
+                    daemon_generation,
+                    ..
+                } if protocol_version_supported(version) => {
+                    // Every serving daemon generation is nonzero.
+                    if daemon_generation == 0 {
+                        bail!("splinterd sent an invalid handshake");
+                    }
+                    if let Err(error) = limits.validate_terminal_transport() {
+                        bail!(
+                            "splinterd advertised invalid terminal transport limits: {}",
+                            error.message
+                        );
+                    }
+                    (version, limits, daemon_hostname, daemon_generation)
                 }
-                if let Err(error) = limits.validate_terminal_transport() {
-                    bail!(
-                        "splinterd advertised invalid terminal transport limits: {}",
-                        error.message
-                    );
+                ServerFrame::Error { error, .. } => {
+                    return Err(anyhow::Error::new(DaemonProtocolFailure(error)));
                 }
-                (limits, daemon_hostname, daemon_generation)
-            }
-            ServerFrame::Error { error, .. } => {
-                return Err(anyhow::Error::new(DaemonProtocolFailure(error)));
-            }
-            _ => bail!("splinterd sent an invalid handshake"),
-        };
+                _ => bail!("splinterd sent an invalid handshake"),
+            };
         Ok(Self {
             reader: Some(reader),
             writer: Some(writer),
@@ -3387,14 +3470,33 @@ impl Connection {
             server_frame_assembler: ServerFrameTransactionAssembler::default(),
             queued_events: VecDeque::new(),
             queued_event_bytes: 0,
+            protocol_version,
             limits,
             daemon_hostname,
             daemon_generation,
             socket_path,
             daemon_pid: None,
-            trusted_ui: role == ClientRole::TrustedUi,
+            role,
             unusable: false,
         })
+    }
+
+    /// Private wire protocol version negotiated during the daemon handshake.
+    #[must_use]
+    pub const fn protocol_version(&self) -> u16 {
+        self.protocol_version
+    }
+
+    /// Role negotiated during the daemon handshake.
+    #[must_use]
+    pub const fn role(&self) -> ClientRole {
+        self.role
+    }
+
+    /// Maximum concurrent subscriptions negotiated for this connection.
+    #[must_use]
+    pub const fn max_subscriptions(&self) -> usize {
+        self.limits.maximum_subscriptions
     }
 
     /// Informational hostname advertised by the daemon at handshake time.
@@ -3432,7 +3534,8 @@ impl Connection {
         self.limits
     }
 
-    /// Retrieves one exact missing image body using the preferred negotiated source.
+    /// Retrieves one exact missing image body over the local daemon's
+    /// `.content` socket using the preferred negotiated source (`TrustedUi`).
     pub async fn image_content_source(
         &mut self,
         splint_id: SplintId,
@@ -3440,7 +3543,8 @@ impl Connection {
         metadata: &ImageContentMetadata,
         cancellation: &CancellationToken,
     ) -> Result<ImageContentSource> {
-        if !self.trusted_ui || (!self.limits.image.binary_chunks && !self.limits.image.sealed_memfd)
+        if self.role != ClientRole::TrustedUi
+            || (!self.limits.image.binary_chunks && !self.limits.image.sealed_memfd)
         {
             bail!("image content transport was not negotiated");
         }
@@ -3472,7 +3576,7 @@ impl Connection {
             bail!("splinterd returned an invalid image content response");
         };
         transfer
-            .validate_for(&request, metadata)
+            .validate_for_role(self.role, &request, metadata)
             .map_err(|error| anyhow::anyhow!(error.message))?;
         let control_socket = self
             .socket_path
@@ -3516,6 +3620,92 @@ impl Connection {
             } else {
                 let _ = stream.write_all(&[2]).await;
             }
+            bail!("image content transfer was cancelled")
+        }
+    }
+
+    /// Requests a single-use `BinaryChunks` transfer grant and fetches the
+    /// SHA-256-verified image body over a caller-opened async stream (such as
+    /// an `SPGR` v2 remote image channel).
+    ///
+    /// Permitted for `TrustedUi` and `RemoteInteractive` connections whenever
+    /// `limits.image.binary_chunks` was negotiated. Never requests or accepts
+    /// `ImageTransferMode::SealedMemfd`.
+    pub async fn image_content_source_over_stream<S, F, Fut>(
+        &mut self,
+        splint_id: SplintId,
+        incarnation: u64,
+        metadata: &ImageContentMetadata,
+        cancellation: &CancellationToken,
+        open_stream: F,
+    ) -> Result<ImageContentSource>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        F: FnOnce(ImageContentTransfer) -> Fut,
+        Fut: std::future::Future<Output = Result<S>>,
+    {
+        if !matches!(
+            self.role,
+            ClientRole::TrustedUi | ClientRole::RemoteInteractive
+        ) || !self.limits.image.binary_chunks
+        {
+            bail!("image content transport was not negotiated");
+        }
+        let request = ImageContentRequest {
+            splint_id,
+            incarnation,
+            content_id: metadata.content_id,
+            generation: metadata.generation,
+            digest: metadata.digest,
+            accepted_transfers: vec![ImageTransferMode::BinaryChunks],
+        };
+        let response = self
+            .request_with_cancellation(
+                Request::RequestImageContent {
+                    request: request.clone(),
+                },
+                Duration::from_secs(5),
+                cancellation,
+            )
+            .await?;
+        let Response::ImageContentReady { transfer } = response else {
+            bail!("splinterd returned an invalid image content response");
+        };
+        transfer
+            .validate_for_role(self.role, &request, metadata)
+            .map_err(|error| anyhow::anyhow!(error.message))?;
+        if transfer.transfer != ImageTransferMode::BinaryChunks {
+            bail!("stream image fetch requires binary_chunks transfer mode");
+        }
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_millis(u64::from(transfer.token_ttl_millis));
+        let mut stream = tokio::select! {
+            result = open_stream(transfer.clone()) => result?,
+            () = cancellation.cancelled() => bail!("image content transfer was cancelled"),
+            () = tokio::time::sleep_until(deadline) => bail!("image content transfer timed out"),
+        };
+        let outcome = {
+            let receive = async {
+                stream.write_all(&transfer.token).await?;
+                receive_binary_image_content(&mut stream, metadata)
+                    .await
+                    .map(|bytes| ImageContentSource::Buffered(bytes.into()))
+            };
+            tokio::pin!(receive);
+            let timeout = tokio::time::sleep_until(deadline);
+            tokio::pin!(timeout);
+            tokio::select! {
+                result = &mut receive => Ok(Some(result)),
+                () = cancellation.cancelled() => Ok(None),
+                () = &mut timeout => Err(anyhow::anyhow!("image content transfer timed out")),
+            }
+        }?;
+        if let Some(result) = outcome {
+            result
+        } else {
+            let mut cancel = [0_u8; 9];
+            cancel[0] = 2;
+            let _ = stream.write_all(&cancel).await;
             bail!("image content transfer was cancelled")
         }
     }
@@ -3709,6 +3899,20 @@ impl Connection {
         result
     }
 
+    const fn max_queued_events(&self) -> usize {
+        let scaled = self.limits.maximum_subscriptions.saturating_mul(4);
+        let bounded = if scaled > MAX_POOLED_QUEUED_EVENTS {
+            MAX_POOLED_QUEUED_EVENTS
+        } else {
+            scaled
+        };
+        if bounded < MAX_QUEUED_EVENTS {
+            MAX_QUEUED_EVENTS
+        } else {
+            bounded
+        }
+    }
+
     fn queue_event(&mut self, event: ServerFrame) -> Result<()> {
         let encoded_bytes = serde_json::to_vec(&event)?.len().saturating_add(4);
         if encoded_bytes > MAX_QUEUED_EVENT_BYTES {
@@ -3718,7 +3922,9 @@ impl Connection {
             .queued_event_bytes
             .checked_add(encoded_bytes)
             .context("splinterd queued-event byte count overflowed")?;
-        if self.queued_events.len() >= MAX_QUEUED_EVENTS || total_bytes > MAX_QUEUED_EVENT_BYTES {
+        if self.queued_events.len() >= self.max_queued_events()
+            || total_bytes > MAX_QUEUED_EVENT_BYTES
+        {
             bail!("splinterd sent too many events while a request was pending");
         }
         self.queued_events.push_back((event, encoded_bytes));
@@ -4378,10 +4584,12 @@ mod tests {
             default_colors: [0; 3],
             title: String::new(),
             visible_rows: (1..=u64::from(splinterm_protocol::MAX_ROWS))
-                .map(|row_id| TerminalRow {
-                    row_id: Some(row_id),
-                    linebreak: false,
-                    cells: vec![cell.clone(); usize::from(splinterm_protocol::MAX_COLUMNS)],
+                .map(|row_id| {
+                    TerminalRow::new(
+                        Some(row_id),
+                        false,
+                        vec![cell.clone(); usize::from(splinterm_protocol::MAX_COLUMNS)],
+                    )
                 })
                 .collect(),
             history_generation: 1,
@@ -4393,6 +4601,10 @@ mod tests {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         };
         snapshot.validate().unwrap();
         ServerFrame::Event {
@@ -4415,12 +4627,13 @@ mod tests {
             server_frame_assembler: ServerFrameTransactionAssembler::default(),
             queued_events: VecDeque::new(),
             queued_event_bytes: 0,
+            protocol_version: PROTOCOL_VERSION,
             limits: ServerLimits::default(),
             daemon_hostname: None,
             daemon_generation: 1,
             socket_path: None,
             daemon_pid: None,
-            trusted_ui: false,
+            role: ClientRole::Automation,
             unusable: false,
         }
     }
@@ -4505,10 +4718,10 @@ mod tests {
     }
 
     fn reviewed_row() -> TerminalRow {
-        TerminalRow {
-            row_id: Some(2),
-            linebreak: true,
-            cells: vec![TerminalCell {
+        TerminalRow::new(
+            Some(2),
+            true,
+            vec![TerminalCell {
                 content: "ok".to_owned(),
                 spacer_remaining: None,
                 attributes: CellAttributes {
@@ -4528,16 +4741,16 @@ mod tests {
                     background: 0,
                 },
             }],
-        }
+        )
     }
 
     #[test]
     fn shared_terminal_projection_preserves_semantic_cells_and_bounds() {
         let attributes = reviewed_row().cells[0].attributes;
-        let row = TerminalRow {
-            row_id: Some(9),
-            linebreak: true,
-            cells: vec![
+        let row = TerminalRow::new(
+            Some(9),
+            true,
+            vec![
                 TerminalCell {
                     content: "e\u{301}".to_owned(),
                     spacer_remaining: None,
@@ -4559,7 +4772,7 @@ mod tests {
                     attributes,
                 },
             ],
-        };
+        );
         assert_eq!(
             project_terminal_rows(&[row]).unwrap(),
             [ProjectedTerminalRow {
@@ -4829,6 +5042,7 @@ mod tests {
             newest_available_row_id: Some(2),
             rows: vec![reviewed_row()],
             has_older: true,
+            hyperlinks: Vec::new(),
         };
         let actual = serialized(&scrollback_page_envelope(lair_id, dojo_id, &page).unwrap());
         let mut expected = fixture_document(include_str!(
@@ -5691,7 +5905,7 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let _ = read_client_frame(&mut server).await;
             let frame = ServerFrame::Hello {
-                version: PROTOCOL_VERSION - 1,
+                version: MIN_COMPATIBLE_PROTOCOL_VERSION - 1,
                 limits: ServerLimits::default(),
                 development_terminal_access: false,
                 daemon_hostname: None,
@@ -5764,7 +5978,7 @@ mod tests {
             assert_eq!(
                 read_client_frame(&mut server).await,
                 ClientFrame::Hello {
-                    minimum_version: PROTOCOL_VERSION,
+                    minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                     maximum_version: PROTOCOL_VERSION,
                     role: ClientRole::RemoteInteractive,
                     handoff_window: false,
@@ -5774,7 +5988,7 @@ mod tests {
                 .write_all(
                     &encode_frame(&ServerFrame::Hello {
                         version: PROTOCOL_VERSION,
-                        limits: ServerLimits::default(),
+                        limits: ServerLimits::for_role(ClientRole::RemoteInteractive),
                         development_terminal_access: false,
                         daemon_hostname: None,
                         daemon_generation: 1,
@@ -5788,7 +6002,8 @@ mod tests {
         let connection = Connection::connect_remote_interactive_transport(reader, writer)
             .await
             .unwrap();
-        assert!(!connection.trusted_ui);
+        assert_eq!(connection.role(), ClientRole::RemoteInteractive);
+        assert_eq!(connection.protocol_version(), PROTOCOL_VERSION);
         daemon.await.unwrap();
     }
 
@@ -5821,7 +6036,7 @@ mod tests {
         let connection = Connection::connect_automation_transport(reader, writer)
             .await
             .unwrap();
-        assert!(!connection.trusted_ui);
+        assert_eq!(connection.role(), ClientRole::Automation);
         assert!(connection.socket_path.is_none());
         server_task.await.unwrap();
     }
@@ -6293,5 +6508,458 @@ mod tests {
         assert_eq!(connection.next_server_frame().await.unwrap(), expected);
         assert!(connection.read_buffer.is_empty());
         writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_negotiates_both_v51_and_v52_and_rejects_outside_range() {
+        for version in [MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION] {
+            let (client, mut server) = UnixStream::pair().unwrap();
+            let server_task = tokio::spawn(async move {
+                assert_eq!(
+                    read_client_frame(&mut server).await,
+                    ClientFrame::Hello {
+                        minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
+                        maximum_version: PROTOCOL_VERSION,
+                        role: ClientRole::TrustedUi,
+                        handoff_window: false,
+                    }
+                );
+                server
+                    .write_all(
+                        &encode_frame(&ServerFrame::Hello {
+                            version,
+                            limits: ServerLimits::for_role(ClientRole::TrustedUi),
+                            development_terminal_access: false,
+                            daemon_hostname: None,
+                            daemon_generation: 2,
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            });
+            let connection = Connection::connect_stream(client, ClientRole::TrustedUi)
+                .await
+                .unwrap();
+            assert_eq!(connection.protocol_version(), version);
+            assert_eq!(
+                connection.max_subscriptions(),
+                splinterm_protocol::MAX_POOLED_SUBSCRIPTIONS
+            );
+            server_task.await.unwrap();
+        }
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = read_client_frame(&mut server).await;
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Hello {
+                        version: PROTOCOL_VERSION + 1,
+                        limits: ServerLimits::default(),
+                        development_terminal_access: false,
+                        daemon_hostname: None,
+                        daemon_generation: 1,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+        assert!(
+            Connection::connect_stream(client, ClientRole::TrustedUi)
+                .await
+                .is_err()
+        );
+        server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end duplex control+image transport test keeps both halves in one test"
+    )]
+    async fn remote_interactive_fetches_binary_chunks_over_stream_and_never_requests_memfd() {
+        let pixels = [10_u8, 20, 30, 255];
+        let digest: [u8; 32] = Sha256::digest(pixels).into();
+        let splint_id = SplintId::new();
+        let metadata = ImageContentMetadata {
+            content_id: 7,
+            generation: 3,
+            width: 1,
+            height: 1,
+            source_format: splinterm_protocol::ImageSourceFormat::KittyRgba,
+            alpha_mode: splinterm_protocol::ImageAlphaMode::Premultiplied,
+            digest,
+            byte_length: pixels.len(),
+            retention: splinterm_protocol::ImageRetention::WhilePlaced,
+        };
+        let token = [0xab_u8; splinterm_protocol::IMAGE_TRANSFER_TOKEN_BYTES];
+
+        let (control_client, mut control_server) = tokio::io::duplex(64 * 1024);
+        let (control_reader, control_writer) = tokio::io::split(control_client);
+        let control_task = tokio::spawn(async move {
+            let _ = read_client_frame(&mut control_server).await;
+            control_server
+                .write_all(
+                    &encode_frame(&ServerFrame::Hello {
+                        version: PROTOCOL_VERSION,
+                        limits: ServerLimits::for_role(ClientRole::RemoteInteractive),
+                        development_terminal_access: false,
+                        daemon_hostname: Some("remote-box".to_owned()),
+                        daemon_generation: 1,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            let ClientFrame::Request {
+                request_id,
+                request: Request::RequestImageContent { request },
+                ..
+            } = read_client_frame(&mut control_server).await
+            else {
+                panic!("expected RequestImageContent");
+            };
+            assert_eq!(
+                request.accepted_transfers,
+                vec![ImageTransferMode::BinaryChunks],
+                "remote interactive must never offer SealedMemfd"
+            );
+            control_server
+                .write_all(
+                    &encode_frame(&ServerFrame::Response {
+                        request_id,
+                        result: Response::ImageContentReady {
+                            transfer: ImageContentTransfer {
+                                splint_id,
+                                incarnation: 2,
+                                content_id: 7,
+                                generation: 3,
+                                digest,
+                                byte_length: pixels.len(),
+                                transfer: ImageTransferMode::BinaryChunks,
+                                token,
+                                token_ttl_millis: 5_000,
+                            },
+                        },
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let mut connection =
+            Connection::connect_remote_interactive_transport(control_reader, control_writer)
+                .await
+                .unwrap();
+
+        let (image_client, mut image_server) = tokio::io::duplex(64 * 1024);
+        let image_task = tokio::spawn(async move {
+            let mut got_token = [0_u8; splinterm_protocol::IMAGE_TRANSFER_TOKEN_BYTES];
+            image_server.read_exact(&mut got_token).await.unwrap();
+            assert_eq!(got_token, token);
+            let mut header = [0_u8; IMAGE_CONTENT_HEADER_BYTES];
+            header[0..5].copy_from_slice(b"SPIM\x01");
+            header[5..13].copy_from_slice(&4_u64.to_be_bytes());
+            header[13..45].copy_from_slice(&digest);
+            header[45..49]
+                .copy_from_slice(&u32::try_from(MAX_IMAGE_CHUNK_BYTES).unwrap().to_be_bytes());
+            header[49..53]
+                .copy_from_slice(&u32::try_from(MAX_IMAGE_CHUNK_WINDOW).unwrap().to_be_bytes());
+            image_server.write_all(&header).await.unwrap();
+            image_server.write_all(&0_u64.to_be_bytes()).await.unwrap();
+            image_server.write_all(&4_u32.to_be_bytes()).await.unwrap();
+            image_server.write_all(&pixels).await.unwrap();
+            let mut ack = [0_u8; 9];
+            image_server.read_exact(&mut ack).await.unwrap();
+            assert_eq!(ack[0], 1);
+            assert_eq!(u64::from_be_bytes(ack[1..9].try_into().unwrap()), 4);
+        });
+
+        let source = connection
+            .image_content_source_over_stream(
+                splint_id,
+                2,
+                &metadata,
+                &CancellationToken::new(),
+                |transfer| async move {
+                    assert_eq!(transfer.token, token);
+                    Ok(image_client)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(source.as_bytes(), &pixels);
+        control_task.await.unwrap();
+        image_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "exercises attach, routing, cap enforcement, sequence gap, and detach across panes"
+    )]
+    async fn pooled_observation_tracks_multiple_panes_sequences_and_limits() {
+        let lair_id = LairId::new();
+        let dojo_id = DojoId::new();
+        let splint_a = SplintId::new();
+        let splint_b = SplintId::new();
+        let splint_c = SplintId::new();
+
+        let make_snapshot = |splint_id: SplintId| TerminalSnapshot {
+            splint_id,
+            incarnation: 1,
+            revision: 1,
+            columns: 4,
+            rows: 1,
+            cursor_column: 0,
+            cursor_row: 0,
+            cursor_deferred_wrap: false,
+            active_screen: ActiveScreen::Normal,
+            input_modes: TerminalInputModes {
+                application_cursor: false,
+                application_keypad: false,
+                kitty_keyboard: 0,
+                focus_reporting: false,
+                bracketed_paste: false,
+                cursor_visible: true,
+                cursor_blink: false,
+                mouse_tracking: MouseTracking::None,
+                sgr_mouse: false,
+            },
+            palette: vec![0; 256],
+            default_colors: [0; 3],
+            title: "pane".to_owned(),
+            visible_rows: vec![TerminalRow::new(Some(1), true, Vec::new())],
+            history_generation: 1,
+            oldest_available_scrollback_row_id: None,
+            newest_available_scrollback_row_id: None,
+            scrollback_rows: Vec::new(),
+            available_scrollback_rows: 0,
+            omitted_oldest_scrollback_rows: 0,
+            images: None,
+            exited_code: None,
+            exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
+        };
+        let make_prov = move |splint_id: SplintId| splinterm_protocol::TerminalProvenance {
+            lair_id,
+            dojo_id,
+            splint_id,
+            incarnation: 1,
+            topology_revision: TopologyRevision::new(1),
+            terminal_revision: 1,
+            history_generation: 1,
+            title: "pane".to_owned(),
+        };
+
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = read_client_frame(&mut server).await;
+            let mut limits = ServerLimits::for_role(ClientRole::TrustedUi);
+            limits.maximum_subscriptions = 2;
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Hello {
+                        version: PROTOCOL_VERSION,
+                        limits,
+                        development_terminal_access: false,
+                        daemon_hostname: None,
+                        daemon_generation: 1,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            for (expected_splint, sub_id) in [(splint_a, 11_u64), (splint_b, 12_u64)] {
+                let ClientFrame::Request {
+                    request_id,
+                    request: Request::Attach { splint_id, .. },
+                    ..
+                } = read_client_frame(&mut server).await
+                else {
+                    panic!("expected Attach");
+                };
+                assert_eq!(splint_id, expected_splint);
+                server
+                    .write_all(
+                        &encode_frame(&ServerFrame::Response {
+                            request_id,
+                            result: Response::Attached {
+                                subscription_id: sub_id,
+                                provenance: make_prov(splint_id),
+                                snapshot: make_snapshot(splint_id),
+                            },
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Deliver interleaved events for both panes.
+            for frame in [
+                ServerFrame::Event {
+                    subscription_id: 12,
+                    sequence: 1,
+                    event: SubscriptionEvent::ResyncRequired {
+                        current_revision: 2,
+                    },
+                },
+                ServerFrame::Event {
+                    subscription_id: 11,
+                    sequence: 1,
+                    event: SubscriptionEvent::Exited {
+                        code: Some(0),
+                        signal: None,
+                    },
+                },
+            ] {
+                server
+                    .write_all(&encode_frame(&frame).unwrap())
+                    .await
+                    .unwrap();
+            }
+
+            // Detach subscription 12.
+            let ClientFrame::Request {
+                request_id,
+                request:
+                    Request::Detach {
+                        subscription_id: 12,
+                    },
+                ..
+            } = read_client_frame(&mut server).await
+            else {
+                panic!("expected Detach");
+            };
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Response {
+                        request_id,
+                        result: Response::Acknowledged,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let mut connection = Connection::connect_stream(client, ClientRole::TrustedUi)
+            .await
+            .unwrap();
+        let mut pool = PooledObservation::new();
+        let (sub_a, _, _) = pool
+            .attach(&mut connection, splint_a, None, 0)
+            .await
+            .unwrap();
+        let (sub_b, _, _) = pool
+            .attach(&mut connection, splint_b, None, 0)
+            .await
+            .unwrap();
+        assert_eq!(pool.len(), 2);
+        assert_eq!(pool.subscription_for(splint_a, 1), Some(sub_a));
+        assert_eq!(pool.subscription_for(splint_b, 1), Some(sub_b));
+
+        // Third attach exceeds negotiated limit of 2 before touching the wire.
+        assert!(
+            pool.attach(&mut connection, splint_c, None, 0)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("subscription limit")
+        );
+
+        let first = pool.next_event(&mut connection).await.unwrap();
+        assert_eq!(first.splint_id, splint_b);
+        assert_eq!(first.sequence, 1);
+
+        // Exited removes sub_a automatically from the pool.
+        let second = pool.next_event(&mut connection).await.unwrap();
+        assert_eq!(second.splint_id, splint_a);
+        assert_eq!(pool.len(), 1);
+        assert!(!pool.contains_subscription(sub_a));
+
+        // Sequence gap on sub_b is rejected.
+        assert!(
+            pool.route_frame(ServerFrame::Event {
+                subscription_id: sub_b,
+                sequence: 3,
+                event: SubscriptionEvent::ResyncRequired {
+                    current_revision: 3,
+                },
+            })
+            .unwrap_err()
+            .to_string()
+            .contains("out-of-order")
+        );
+
+        pool.detach(&mut connection, sub_b).await.unwrap();
+        assert!(pool.is_empty());
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    fn floating_splints_are_included_in_topology_projections_and_events() {
+        let mut topology = Topology::new();
+        let lair_id = topology
+            .create_lair("work", PathBuf::from("/tmp"))
+            .unwrap()
+            .id;
+        let dojo_id = topology.find_lair(lair_id).unwrap().dojos[0].id;
+        let tiled_id = topology.find_lair(lair_id).unwrap().dojos[0]
+            .root
+            .first_splint_id();
+        topology.set_splint_last_incarnation(tiled_id, 1);
+        let mut floating = Splint::shell(PathBuf::from("/tmp"));
+        floating.title = "scratch".to_owned();
+        floating.last_incarnation = Some(2);
+        let floating_id = floating.id;
+        topology
+            .add_floating_splint_at(
+                topology.revision(),
+                dojo_id,
+                floating,
+                true,
+                splinterm_core::FloatingRect::default(),
+            )
+            .unwrap();
+
+        let runtime = |splint_id, inc| SplintRuntimeSummary {
+            splint_id,
+            live_incarnation: Some(inc),
+            last_incarnation: Some(inc),
+            restorable: false,
+            lifecycle: SplintLifecycle::Running,
+            exit_status: None,
+            agent_status: None,
+            foreground_app: None,
+        };
+        let snapshot = TopologySnapshot {
+            revision: topology.revision(),
+            topology,
+            runtimes: vec![runtime(tiled_id, 1), runtime(floating_id, 2)],
+            presentation_offers: Vec::new(),
+        };
+
+        let topo_json = serialized(&inspect_topology_envelope(&snapshot).unwrap());
+        assert_eq!(topo_json["data"]["splints"].as_array().unwrap().len(), 2);
+
+        let inspect_json = serialized(&inspect_splint_envelope(&snapshot, floating_id).unwrap());
+        assert_eq!(inspect_json["data"]["title"], "scratch");
+
+        let event_json = serialized(
+            &CliEventV2::topology_changed(1, 1, TopologyChangeKind::FloatingSplintAdded, &snapshot)
+                .unwrap(),
+        );
+        assert_eq!(event_json["data"]["kind"], "floating_splint_added");
+        assert_eq!(event_json["data"]["splint_count"], 2);
     }
 }
