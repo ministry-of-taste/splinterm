@@ -14,7 +14,7 @@ pub use checkpoint::{
 };
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -22,17 +22,24 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::{
     ActiveScreen, Attributes, CellContent, ChangeSet, ClipboardSelection, Color, ColorSource,
-    ComposedTable, Coordinate, Cursor, CursorSnapshot, Dimensions, Grid, ImageAlphaMode,
-    ImageContent, ImageContentId, ImageErasePolicy, ImageError, ImageMetrics, ImagePlacement,
-    ImagePlacementId, ImagePlane, ImageRetention, ImageSourceFormat, MouseTracking,
-    NewImageContent, NewImagePlacement, NewImagePlacementOptions, OSC52_MAX_BYTES, PixelRect,
-    PixelSize, ReplyTerminator, ResnapshotRequired, RowSnapshot, ScrollDirection, ScrollRegion,
-    ScrollbackSnapshot, SearchMatch, SearchPage, SharedKittyUploadBudget, SnapshotRequest,
-    TerminalConfig, TerminalDamage, TerminalEvent, TerminalModes, TerminalRevision,
-    TerminalSnapshot, TerminalUpdate, UnderlineStyle, UpdateBatch,
+    CommandOutputSpan, ComposedTable, Coordinate, Cursor, CursorSnapshot, Dimensions, Grid,
+    Hyperlink, HyperlinkId, ImageAlphaMode, ImageContent, ImageContentId, ImageErasePolicy,
+    ImageError, ImageMetrics, ImagePlacement, ImagePlacementId, ImagePlane, ImageRetention,
+    ImageSourceFormat, MouseTracking, NewImageContent, NewImagePlacement, NewImagePlacementOptions,
+    OSC8_MAX_ENTRIES, OSC52_MAX_BYTES, PixelRect, PixelSize, ProgressReport, ReplyTerminator,
+    ResnapshotRequired, RowSnapshot, ScrollDirection, ScrollRegion, ScrollbackSnapshot,
+    SearchMatch, SearchPage, SemanticPromptEvent, SemanticPromptState, SemanticPromptZone,
+    SharedKittyUploadBudget, SnapshotRequest, TerminalConfig, TerminalDamage, TerminalEvent,
+    TerminalModes, TerminalRevision, TerminalSnapshot, TerminalUpdate, UnderlineStyle, UpdateBatch,
+    WorkingDirectory,
+    hyperlink::{HyperlinkTable, Osc8Action, parse_osc8},
     image::{
         KittyUploadReservation, MAX_SIXEL_COLORS, SixelDecoder, SixelError, SixelImage, iterm,
         kitty::{self, Command as KittyCommand, Error as KittyError},
+    },
+    semantic::{
+        Osc99Assembler, parse_osc7, parse_osc9_notification, parse_osc9_progress, parse_osc133,
+        parse_osc777_notification,
     },
     vt::{Action, Param, Params, Parser, StringTerminator},
 };
@@ -74,6 +81,13 @@ pub struct Terminal {
     sixel_maximum_width: u32,
     sixel_maximum_height: u32,
     title: String,
+    semantic_prompt: SemanticPromptState,
+    cwd: Option<WorkingDirectory>,
+    hyperlinks: HyperlinkTable,
+    active_hyperlink: Option<HyperlinkId>,
+    hyperlink_inserts_since_gc: usize,
+    progress: ProgressReport,
+    pending_osc99: Osc99Assembler,
     palette: [u32; 256],
     initial_palette: [u32; 256],
     default_colors: [u32; 3],
@@ -328,6 +342,13 @@ impl Terminal {
             sixel_maximum_width: config.image_limits.maximum_dimension,
             sixel_maximum_height: config.image_limits.maximum_dimension,
             title: String::new(),
+            semantic_prompt: SemanticPromptState::default(),
+            cwd: None,
+            hyperlinks: HyperlinkTable::default(),
+            active_hyperlink: None,
+            hyperlink_inserts_since_gc: 0,
+            progress: ProgressReport::default(),
+            pending_osc99: Osc99Assembler::default(),
             palette,
             initial_palette: palette,
             default_colors,
@@ -459,6 +480,8 @@ impl Terminal {
         }
         self.scroll_region = ScrollRegion::new(0, i32::try_from(rows).expect("rows fit in i32"));
         self.reset_tab_stops(columns);
+        self.clear_active_hyperlink();
+        self.gc_hyperlinks();
         let change = self
             .current_change
             .as_mut()
@@ -516,6 +539,164 @@ impl Terminal {
     #[must_use]
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Returns the current untrusted OSC 7 working-directory hint, if reported.
+    #[must_use]
+    pub const fn cwd(&self) -> Option<&WorkingDirectory> {
+        self.cwd.as_ref()
+    }
+
+    /// Returns the current OSC 9;4 progress indicator state.
+    #[must_use]
+    pub const fn progress(&self) -> ProgressReport {
+        self.progress
+    }
+
+    /// Returns the current normal-screen OSC 133 semantic prompt state.
+    #[must_use]
+    pub const fn semantic_prompt_state(&self) -> SemanticPromptState {
+        self.semantic_prompt
+    }
+
+    /// Resolves a retained OSC 8 hyperlink by its cell identifier.
+    #[must_use]
+    pub fn hyperlink(&self, id: HyperlinkId) -> Option<&Hyperlink> {
+        self.hyperlinks.get(id)
+    }
+
+    /// Returns the number of live entries retained in the OSC 8 hyperlink table.
+    #[must_use]
+    pub fn hyperlink_count(&self) -> usize {
+        self.hyperlinks.len()
+    }
+
+    /// Returns the currently open OSC 8 hyperlink identifier, if any.
+    #[must_use]
+    pub const fn active_hyperlink(&self) -> Option<HyperlinkId> {
+        self.active_hyperlink
+    }
+
+    /// Returns retained normal-screen row IDs that carry an `OSC 133;A` prompt
+    /// start mark, in chronological order (oldest scrollback to newest screen).
+    #[must_use]
+    pub fn prompt_row_ids(&self) -> Vec<u64> {
+        self.normal
+            .rows_chronological()
+            .filter_map(|(id, row)| {
+                row.semantic_prompt()
+                    .is_some_and(|mark| mark.prompt_start)
+                    .then_some(id)
+            })
+            .collect()
+    }
+
+    /// Finds the nearest retained normal-screen prompt (`133;A`) row strictly
+    /// older than `before_row_id`, or the most recent prompt row when `None`.
+    #[must_use]
+    pub fn previous_prompt_row(&self, before_row_id: Option<u64>) -> Option<u64> {
+        let mut last_prompt = None;
+        for (id, row) in self.normal.rows_chronological() {
+            if before_row_id == Some(id) {
+                return last_prompt;
+            }
+            if row.semantic_prompt().is_some_and(|mark| mark.prompt_start) {
+                last_prompt = Some(id);
+            }
+        }
+        if before_row_id.is_some() {
+            None
+        } else {
+            last_prompt
+        }
+    }
+
+    /// Finds the nearest retained normal-screen prompt (`133;A`) row strictly
+    /// newer than `after_row_id`, or the oldest prompt row when `None`.
+    #[must_use]
+    pub fn next_prompt_row(&self, after_row_id: Option<u64>) -> Option<u64> {
+        let mut seen_anchor = after_row_id.is_none();
+        for (id, row) in self.normal.rows_chronological() {
+            if !seen_anchor {
+                if after_row_id == Some(id) {
+                    seen_anchor = true;
+                }
+                continue;
+            }
+            if row.semantic_prompt().is_some_and(|mark| mark.prompt_start) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Returns the retained normal-screen row span for the most recent command's
+    /// output (in-progress if currently inside `133;C`, or the most recently
+    /// completed `133;D` command).
+    #[must_use]
+    pub fn last_command_output_span(&self) -> Option<CommandOutputSpan> {
+        let rows: Vec<(u64, crate::SemanticPromptMark)> = self
+            .normal
+            .rows_chronological()
+            .map(|(id, row)| (id, row.semantic_prompt().unwrap_or_default()))
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        if self.semantic_prompt.zone == SemanticPromptZone::Output {
+            let c_idx = rows.iter().rposition(|(_, mark)| mark.output_start);
+            return compute_output_span(&rows, c_idx, None, None);
+        }
+        let d_idx = rows.iter().rposition(|(_, mark)| mark.command_finished)?;
+        let exit_code = rows[d_idx].1.exit_code;
+        let c_idx = if rows[d_idx].1.finished_after_output {
+            Some(d_idx)
+        } else {
+            find_matching_output_start(&rows, d_idx)
+        };
+        compute_output_span(&rows, c_idx, Some(d_idx), exit_code)
+    }
+
+    /// Returns the retained normal-screen command output row span associated
+    /// with a specific `OSC 133;A` prompt row.
+    #[must_use]
+    pub fn command_output_span_for_prompt(&self, prompt_row_id: u64) -> Option<CommandOutputSpan> {
+        let rows: Vec<(u64, crate::SemanticPromptMark)> = self
+            .normal
+            .rows_chronological()
+            .map(|(id, row)| (id, row.semantic_prompt().unwrap_or_default()))
+            .collect();
+        let prompt_idx = rows
+            .iter()
+            .position(|(id, mark)| *id == prompt_row_id && mark.prompt_start)?;
+        let mut c_idx = None;
+        for (idx, (_, mark)) in rows.iter().enumerate().skip(prompt_idx) {
+            if idx > prompt_idx && mark.prompt_start {
+                break;
+            }
+            if mark.output_start {
+                c_idx = Some(idx);
+                break;
+            }
+        }
+        let c_idx = c_idx?;
+        let d_idx = if rows[c_idx].1.finished_after_output {
+            Some(c_idx)
+        } else {
+            let mut found = None;
+            for (idx, (_, mark)) in rows.iter().enumerate().skip(c_idx + 1) {
+                if mark.command_finished {
+                    found = Some(idx);
+                    break;
+                }
+                if mark.prompt_start || mark.output_start {
+                    break;
+                }
+            }
+            found
+        };
+        let exit_code = d_idx.and_then(|idx| rows[idx].1.exit_code);
+        compute_output_span(&rows, Some(c_idx), d_idx, exit_code)
     }
 
     /// Returns the current 256-color palette.
@@ -660,7 +841,7 @@ impl Terminal {
         let visible_rows = grid
             .snapshot_identified_view_rows()
             .into_iter()
-            .map(|(id, row)| RowSnapshot::visible(id, row, &self.composed))
+            .map(|(id, row)| RowSnapshot::visible(id, row, &self.composed, &self.hyperlinks))
             .collect();
         let (scrollback_rows, available, omitted, oldest, newest) =
             if self.active == ActiveScreen::Normal {
@@ -677,7 +858,7 @@ impl Terminal {
         };
         let scrollback_rows = scrollback_rows
             .into_iter()
-            .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed))
+            .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed, &self.hyperlinks))
             .collect();
         TerminalSnapshot::new(
             self.revision,
@@ -694,6 +875,10 @@ impl Terminal {
             self.scroll_region,
             grid.view_follows_offset(),
             &self.title,
+            self.cwd.as_ref(),
+            self.progress,
+            self.semantic_prompt,
+            &self.hyperlinks,
             &self.palette,
             &self.default_colors,
             self.images.content_metadata(self.active).collect(),
@@ -729,7 +914,7 @@ impl Terminal {
             terminal_revision: self.revision,
             rows: rows
                 .into_iter()
-                .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed))
+                .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed, &self.hyperlinks))
                 .collect(),
             has_older,
         }
@@ -2245,19 +2430,7 @@ impl Terminal {
                 .expect("visible row")
                 .insert_cells(column, write_width, background);
         }
-        let attributes = self.attributes;
-        let row = self.grid_mut().row_mut(row_number).expect("visible row");
-        row.clear_wide_intersections(column..column + write_width);
-        row[column].set_content(CellContent::Scalar(character));
-        row[column].set_attributes(attributes);
-        row[column].attributes_mut().set_clean(false);
-        for offset in 1..write_width {
-            row[column + offset].set_content(CellContent::Spacer(
-                u32::try_from(write_width - offset).expect("character width fits in u32"),
-            ));
-            row[column + offset].set_attributes(Attributes::default());
-        }
-        row.set_linebreak(true);
+        self.write_printed_cell(row_number, column, write_width, character);
 
         if column + write_width >= columns {
             cursor.set_position(Coordinate::new(
@@ -2272,6 +2445,55 @@ impl Terminal {
             ));
         }
         self.grid_mut().set_cursor(cursor);
+    }
+
+    fn write_printed_cell(
+        &mut self,
+        row_number: i32,
+        column: usize,
+        write_width: usize,
+        character: char,
+    ) {
+        let mut attributes = self.attributes;
+        let active_hyperlink = self.active_hyperlink;
+        attributes.set_url(active_hyperlink.is_some());
+        let mark_output_row = self.active == ActiveScreen::Normal
+            && self.semantic_prompt.zone == SemanticPromptZone::Output;
+        let mut overwritten_links = Vec::new();
+        {
+            let row = self.grid_mut().row_mut(row_number).expect("visible row");
+            for offset in 0..write_width {
+                if let Some(old_id) = row[column + offset].hyperlink() {
+                    overwritten_links.push(old_id);
+                }
+            }
+            row.clear_wide_intersections(column..column + write_width);
+            row[column].set_content(CellContent::Scalar(character));
+            row[column].set_attributes(attributes);
+            row[column].set_hyperlink(active_hyperlink);
+            row[column].attributes_mut().set_clean(false);
+            for offset in 1..write_width {
+                let mut spacer_attrs = Attributes::default();
+                spacer_attrs.set_url(active_hyperlink.is_some());
+                row[column + offset].set_content(CellContent::Spacer(
+                    u32::try_from(write_width - offset).expect("character width fits in u32"),
+                ));
+                row[column + offset].set_attributes(spacer_attrs);
+                row[column + offset].set_hyperlink(active_hyperlink);
+            }
+            row.set_linebreak(true);
+            if mark_output_row {
+                row.update_semantic_prompt(|mark| mark.output_row = true);
+            }
+        }
+        for old_id in overwritten_links {
+            self.hyperlinks.release_cell_ref(old_id);
+        }
+        if let Some(id) = active_hyperlink {
+            for _ in 0..write_width {
+                self.hyperlinks.add_cell_ref(id);
+            }
+        }
     }
 
     fn combine(&mut self, character: char) {
@@ -2734,7 +2956,12 @@ impl Terminal {
                         .erase_all(background);
                 }
             }
-            3 => self.grid_mut().clear_scrollback(),
+            3 => {
+                self.grid_mut().clear_scrollback();
+                if !self.hyperlinks.is_empty() {
+                    self.gc_hyperlinks();
+                }
+            }
             _ => {}
         }
     }
@@ -2927,9 +3154,12 @@ impl Terminal {
             if save_restore {
                 self.save_cursor();
             }
+            self.clear_active_hyperlink();
             let normal_cursor = self.normal.cursor().position();
             let background = self.attributes.background();
             self.alternate.reset_visible(background);
+            self.alternate.clear_all_hyperlinks();
+            self.gc_hyperlinks();
             self.keyboard
                 .enter_alternate(&mut self.modes.kitty_keyboard);
             self.images.clear_screen(ActiveScreen::Alternate);
@@ -2938,6 +3168,9 @@ impl Terminal {
             self.alternate.set_cursor(Cursor::new(alternate_position));
             self.active = ActiveScreen::Alternate;
         } else if !enabled && self.active == ActiveScreen::Alternate {
+            self.clear_active_hyperlink();
+            self.alternate.clear_all_hyperlinks();
+            self.gc_hyperlinks();
             self.keyboard
                 .leave_alternate(&mut self.modes.kitty_keyboard);
             let alternate_cursor = self.alternate.cursor().position();
@@ -3074,7 +3307,13 @@ impl Terminal {
                 self.push_event(TerminalEvent::TitleChanged(self.title.clone()));
             }
             "4" => self.osc_palette(data, terminator),
+            "7" => self.osc_cwd(data),
+            "8" => self.osc_hyperlink(data),
+            "9" => self.osc_nine(data),
             "52" => self.osc_clipboard(data, terminator),
+            "99" => self.osc_kitty_notification(data),
+            "133" => self.osc_semantic_prompt(data),
+            "777" => self.osc_urxvt_notification(data),
             "10" | "11" | "12" => {
                 let slot = command.parse::<usize>().unwrap() - 10;
                 if data == "?" {
@@ -3116,6 +3355,144 @@ impl Terminal {
             }
             _ => {}
         }
+    }
+
+    fn osc_cwd(&mut self, data: &str) {
+        let Some(cwd) = parse_osc7(data) else {
+            return;
+        };
+        self.cwd = Some(cwd.clone());
+        self.push_event(TerminalEvent::CwdChanged(cwd));
+    }
+
+    fn osc_hyperlink(&mut self, data: &str) {
+        match parse_osc8(data) {
+            Osc8Action::Close | Osc8Action::Invalid => {
+                self.clear_active_hyperlink();
+            }
+            Osc8Action::Open(link) => {
+                if let Some(existing) = self.hyperlinks.lookup_and_touch(&link) {
+                    if self.active_hyperlink != Some(existing) {
+                        self.clear_active_hyperlink();
+                        self.active_hyperlink = Some(existing);
+                    }
+                    return;
+                }
+                self.clear_active_hyperlink();
+                if self.hyperlinks.is_full() && self.hyperlink_inserts_since_gc >= OSC8_MAX_ENTRIES
+                {
+                    self.gc_hyperlinks();
+                }
+                let id = self.hyperlinks.intern(link, None);
+                if id.is_some() {
+                    self.hyperlink_inserts_since_gc =
+                        self.hyperlink_inserts_since_gc.saturating_add(1);
+                }
+                self.active_hyperlink = id;
+            }
+        }
+    }
+
+    fn clear_active_hyperlink(&mut self) {
+        if let Some(previous) = self.active_hyperlink.take() {
+            self.hyperlinks.drop_if_unreferenced(previous);
+        }
+    }
+
+    fn gc_hyperlinks(&mut self) {
+        self.hyperlink_inserts_since_gc = 0;
+        if self.hyperlinks.is_empty() {
+            return;
+        }
+        let counts = count_live_hyperlinks(&self.normal, &self.alternate);
+        self.hyperlinks
+            .reconcile_counts(&counts, self.active_hyperlink);
+        if let Some(active) = self.active_hyperlink
+            && !self.hyperlinks.contains(active)
+        {
+            self.active_hyperlink = None;
+        }
+    }
+
+    fn osc_nine(&mut self, data: &str) {
+        if data == "4" {
+            return;
+        }
+        if let Some(rest) = data.strip_prefix("4;") {
+            if let Some(report) = parse_osc9_progress(rest, self.progress.progress) {
+                self.progress = report;
+                self.push_event(TerminalEvent::ProgressChanged(report));
+            }
+            return;
+        }
+        if let Some(notification) = parse_osc9_notification(data) {
+            self.push_event(TerminalEvent::Notification(notification));
+        }
+    }
+
+    fn osc_kitty_notification(&mut self, data: &str) {
+        if let Some(notification) = self.pending_osc99.handle(data) {
+            self.push_event(TerminalEvent::Notification(notification));
+        }
+    }
+
+    fn osc_urxvt_notification(&mut self, data: &str) {
+        if let Some(notification) = parse_osc777_notification(data) {
+            self.push_event(TerminalEvent::Notification(notification));
+        }
+    }
+
+    fn osc_semantic_prompt(&mut self, data: &str) {
+        let Some(event) = parse_osc133(data) else {
+            return;
+        };
+        let cursor_row = self.grid().cursor().position().row;
+        let row_id = self.cursor_row_id();
+        {
+            let row = self
+                .grid_mut()
+                .row_mut(cursor_row)
+                .expect("active cursor row is allocated");
+            row.update_semantic_prompt(|mark| match event {
+                SemanticPromptEvent::PromptStart => {
+                    mark.prompt_start = true;
+                }
+                SemanticPromptEvent::CommandStart => {
+                    mark.command_start = true;
+                }
+                SemanticPromptEvent::OutputStart => {
+                    mark.output_start = true;
+                }
+                SemanticPromptEvent::CommandFinished { exit_code } => {
+                    mark.command_finished = true;
+                    if mark.output_start {
+                        mark.finished_after_output = true;
+                    }
+                    mark.exit_code = exit_code;
+                }
+            });
+        }
+        if self.active == ActiveScreen::Normal {
+            match event {
+                SemanticPromptEvent::PromptStart => {
+                    self.semantic_prompt.zone = SemanticPromptZone::Prompt;
+                }
+                SemanticPromptEvent::CommandStart => {
+                    self.semantic_prompt.zone = SemanticPromptZone::Input;
+                }
+                SemanticPromptEvent::OutputStart => {
+                    self.semantic_prompt.zone = SemanticPromptZone::Output;
+                }
+                SemanticPromptEvent::CommandFinished { exit_code } => {
+                    self.semantic_prompt.zone = SemanticPromptZone::None;
+                    self.semantic_prompt.last_exit_code = exit_code;
+                }
+            }
+        }
+        self.push_event(TerminalEvent::SemanticPrompt {
+            mark: event,
+            row_id,
+        });
     }
 
     fn osc_palette(&mut self, data: &str, terminator: StringTerminator) {
@@ -3318,13 +3695,106 @@ impl RowSearch {
     }
 }
 
+fn count_live_hyperlinks(normal: &Grid, alternate: &Grid) -> HashMap<HyperlinkId, u64> {
+    let mut counts = HashMap::new();
+    for grid in [normal, alternate] {
+        for row in grid.rows_iter() {
+            for cell in row.cells() {
+                if let Some(id) = cell.hyperlink() {
+                    let count = counts.entry(id).or_insert(0_u64);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+    counts
+}
+
+fn find_matching_output_start(
+    rows: &[(u64, crate::SemanticPromptMark)],
+    d_idx: usize,
+) -> Option<usize> {
+    for idx in (0..d_idx).rev() {
+        let mark = rows[idx].1;
+        if mark.output_start {
+            return Some(idx);
+        }
+        if mark.command_finished || mark.prompt_start {
+            return None;
+        }
+    }
+    None
+}
+
+fn compute_output_span(
+    rows: &[(u64, crate::SemanticPromptMark)],
+    c_idx: Option<usize>,
+    d_idx: Option<usize>,
+    exit_code: Option<i32>,
+) -> Option<CommandOutputSpan> {
+    let (start_idx, truncated) = if let Some(idx) = c_idx {
+        if rows[idx].1.output_row {
+            (idx, false)
+        } else {
+            (idx.checked_add(1)?, false)
+        }
+    } else {
+        // `133;C` scrolled out of history; include oldest retained rows only
+        // when output rows remain before `d_idx` (or end of history).
+        let limit = d_idx.unwrap_or(rows.len().saturating_sub(1));
+        let has_output = rows
+            .get(..=limit)
+            .is_some_and(|slice| slice.iter().any(|(_, mark)| mark.output_row));
+        if !has_output {
+            return None;
+        }
+        (0, true)
+    };
+
+    let end_idx = match d_idx {
+        Some(idx) => {
+            if Some(idx) == c_idx {
+                if rows[idx].1.output_row {
+                    idx
+                } else {
+                    return None;
+                }
+            } else if rows[idx].1.output_row {
+                idx
+            } else {
+                idx.checked_sub(1)?
+            }
+        }
+        None => rows
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .rev()
+            .find_map(|(idx, (_, mark))| mark.output_row.then_some(idx))?,
+    };
+
+    if start_idx > end_idx || end_idx >= rows.len() {
+        return None;
+    }
+    Some(CommandOutputSpan {
+        start_row_id: rows[start_idx].0,
+        end_row_id: rows[end_idx].0,
+        row_count: end_idx - start_idx + 1,
+        exit_code,
+        finished: d_idx.is_some(),
+        truncated,
+    })
+}
+
 fn rows_semantically_equal(left: &crate::Row, right: &crate::Row) -> bool {
     left.has_linebreak() == right.has_linebreak()
+        && left.semantic_prompt() == right.semantic_prompt()
         && left.len() == right.len()
         && left.cells().iter().zip(right.cells()).all(|(left, right)| {
             let left_attributes = left.attributes();
             let right_attributes = right.attributes();
             left.content() == right.content()
+                && left.hyperlink() == right.hyperlink()
                 && left_attributes.bold() == right_attributes.bold()
                 && left_attributes.dim() == right_attributes.dim()
                 && left_attributes.italic() == right_attributes.italic()

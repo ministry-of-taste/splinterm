@@ -6,12 +6,23 @@
 //! a hard linebreak, and contains clean empty cells. URI, underline, and shell-integration metadata
 //! remain deferred until the phases that consume them.
 
-use std::ops::{Index, IndexMut, Range};
+use std::{
+    fmt,
+    marker::PhantomData,
+    ops::{Index, IndexMut, Range},
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{
+    Deserialize, Deserializer, Serialize, Serializer,
+    de::{SeqAccess, Visitor},
+};
 
-use crate::{Attributes, Cell, CellContent, Color, cell::CHECKPOINT_CELL_BYTES};
+use crate::{
+    Attributes, Cell, CellContent, Color, SemanticPromptMark,
+    cell::CHECKPOINT_CELL_BYTES,
+    hyperlink::{HyperlinkRun, HyperlinkTable},
+};
 
 pub(crate) const MAX_CHECKPOINT_COLUMNS: usize = 1 << 16;
 
@@ -25,18 +36,24 @@ pub(crate) const MAX_CHECKPOINT_COLUMNS: usize = 1 << 16;
 /// never emits a checkpoint restore would refuse.
 pub(crate) const MAX_CHECKPOINT_CELLS: usize = 1 << 26;
 
+const PROMPT_START: u8 = 1 << 0;
+const COMMAND_START: u8 = 1 << 1;
+const OUTPUT_START: u8 = 1 << 2;
+const COMMAND_FINISHED: u8 = 1 << 3;
+const FINISHED_AFTER_OUTPUT: u8 = 1 << 4;
+const OUTPUT_ROW: u8 = 1 << 5;
+const HAS_EXIT_CODE: u8 = 1 << 6;
+
 /// A terminal row and the metadata needed to distinguish hard line endings
-/// from soft wrapping.
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(deny_unknown_fields)]
+/// from soft wrapping, plus compact OSC 133 semantic prompt marks packed into
+/// the row's existing alignment padding.
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Row {
-    #[serde(
-        serialize_with = "serialize_cells",
-        deserialize_with = "deserialize_cells"
-    )]
     cells: Vec<Cell>,
+    prompt_exit_code: i32,
     dirty: bool,
     linebreak: bool,
+    prompt_flags: u8,
 }
 
 impl Row {
@@ -45,8 +62,10 @@ impl Row {
     pub fn new(columns: usize) -> Self {
         let mut row = Self {
             cells: vec![Cell::default(); columns],
+            prompt_exit_code: 0,
             dirty: false,
             linebreak: true,
+            prompt_flags: 0,
         };
         row.mark_cells_clean();
         row
@@ -57,17 +76,28 @@ impl Row {
     pub fn new_dirty(columns: usize) -> Self {
         Self {
             cells: vec![Cell::default(); columns],
+            prompt_exit_code: 0,
             dirty: true,
             linebreak: true,
+            prompt_flags: 0,
         }
     }
 
-    pub(crate) fn from_cells(cells: Vec<Cell>, linebreak: bool, dirty: bool) -> Self {
-        Self {
+    pub(crate) fn from_cells(
+        cells: Vec<Cell>,
+        linebreak: bool,
+        dirty: bool,
+        semantic_prompt: Option<SemanticPromptMark>,
+    ) -> Self {
+        let mut row = Self {
             cells,
+            prompt_exit_code: 0,
             dirty,
             linebreak,
-        }
+            prompt_flags: 0,
+        };
+        row.set_semantic_prompt(semantic_prompt);
+        row
     }
 
     /// Returns the number of columns in this row.
@@ -121,6 +151,87 @@ impl Row {
         self.linebreak = linebreak;
     }
 
+    /// Returns optional OSC 133 semantic prompt metadata recorded on this row.
+    #[must_use]
+    pub const fn semantic_prompt(&self) -> Option<SemanticPromptMark> {
+        if self.prompt_flags == 0 {
+            return None;
+        }
+        Some(SemanticPromptMark {
+            prompt_start: self.prompt_flags & PROMPT_START != 0,
+            command_start: self.prompt_flags & COMMAND_START != 0,
+            output_start: self.prompt_flags & OUTPUT_START != 0,
+            command_finished: self.prompt_flags & COMMAND_FINISHED != 0,
+            finished_after_output: self.prompt_flags & FINISHED_AFTER_OUTPUT != 0,
+            output_row: self.prompt_flags & OUTPUT_ROW != 0,
+            exit_code: if self.prompt_flags & HAS_EXIT_CODE != 0 {
+                Some(self.prompt_exit_code)
+            } else {
+                None
+            },
+        })
+    }
+
+    pub(crate) fn set_semantic_prompt(&mut self, mark: Option<SemanticPromptMark>) {
+        let Some(mark) = mark.filter(|mark| !mark.is_empty()) else {
+            self.prompt_flags = 0;
+            self.prompt_exit_code = 0;
+            return;
+        };
+        let mut flags = 0_u8;
+        if mark.prompt_start {
+            flags |= PROMPT_START;
+        }
+        if mark.command_start {
+            flags |= COMMAND_START;
+        }
+        if mark.output_start {
+            flags |= OUTPUT_START;
+        }
+        if mark.command_finished {
+            flags |= COMMAND_FINISHED;
+        }
+        if mark.finished_after_output {
+            flags |= FINISHED_AFTER_OUTPUT;
+        }
+        if mark.output_row {
+            flags |= OUTPUT_ROW;
+        }
+        if let Some(code) = mark.exit_code {
+            flags |= HAS_EXIT_CODE;
+            self.prompt_exit_code = code;
+        } else {
+            self.prompt_exit_code = 0;
+        }
+        self.prompt_flags = flags;
+    }
+
+    pub(crate) fn update_semantic_prompt(&mut self, update: impl FnOnce(&mut SemanticPromptMark)) {
+        let mut mark = self.semantic_prompt().unwrap_or_default();
+        update(&mut mark);
+        self.set_semantic_prompt(Some(mark));
+    }
+
+    pub(crate) fn clear_hyperlinks(&mut self) {
+        for cell in &mut self.cells {
+            if cell.hyperlink().is_some() {
+                cell.set_hyperlink(None);
+                cell.attributes_mut().set_url(false);
+            }
+        }
+    }
+
+    pub(crate) fn strip_unknown_hyperlinks(&mut self, hyperlinks: &HyperlinkTable) {
+        for cell in &mut self.cells {
+            if let Some(id) = cell.hyperlink()
+                && !hyperlinks.contains(id)
+            {
+                cell.set_hyperlink(None);
+                cell.attributes_mut().set_url(false);
+            }
+        }
+    }
+
     /// Erases a half-open cell range while preserving only the active
     /// background, matching Foot's erase-cell behavior.
     ///
@@ -143,6 +254,8 @@ impl Row {
     pub fn erase_all(&mut self, background: Color) {
         self.erase(0..self.cells.len(), background);
         self.linebreak = true;
+        self.prompt_flags = 0;
+        self.prompt_exit_code = 0;
     }
 
     /// Fills a half-open range with one content/attribute pair.
@@ -156,6 +269,7 @@ impl Row {
         for cell in &mut self.cells[range] {
             cell.set_content(content);
             cell.set_attributes(attributes);
+            cell.set_hyperlink(None);
             cell.attributes_mut().set_clean(false);
         }
         self.dirty = true;
@@ -343,13 +457,22 @@ impl Row {
         self.mark_cells_clean();
         self.dirty = false;
         self.linebreak = true;
+        self.prompt_flags = 0;
+        self.prompt_exit_code = 0;
     }
 
-    pub(crate) fn checkpoint_is_valid(&self, composed_entries: usize) -> bool {
+    pub(crate) fn checkpoint_is_valid(
+        &self,
+        composed_entries: usize,
+        hyperlinks: &HyperlinkTable,
+    ) -> bool {
         if !self
-            .cells
-            .iter()
-            .all(|cell| cell.checkpoint_is_valid(composed_entries))
+            .semantic_prompt()
+            .is_none_or(SemanticPromptMark::checkpoint_is_valid)
+            || !self
+                .cells
+                .iter()
+                .all(|cell| cell.checkpoint_is_valid(composed_entries, hyperlinks))
         {
             return false;
         }
@@ -411,6 +534,154 @@ impl Row {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct RowCheckpoint {
+    #[serde(
+        serialize_with = "serialize_cells",
+        deserialize_with = "deserialize_cells"
+    )]
+    cells: Vec<Cell>,
+    dirty: bool,
+    linebreak: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    semantic_prompt: Option<SemanticPromptMark>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_hyperlink_runs"
+    )]
+    hyperlinks: Vec<HyperlinkRun>,
+}
+
+impl Serialize for Row {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut hyperlinks = Vec::new();
+        let mut index = 0;
+        while index < self.cells.len() {
+            let Some(id) = self.cells[index].hyperlink() else {
+                index += 1;
+                continue;
+            };
+            let start = index;
+            index += 1;
+            while index < self.cells.len() && self.cells[index].hyperlink() == Some(id) {
+                index += 1;
+            }
+            hyperlinks.push(HyperlinkRun {
+                start,
+                len: index - start,
+                id,
+            });
+        }
+        let checkpoint = RowCheckpoint {
+            cells: self.cells.clone(),
+            dirty: self.dirty,
+            linebreak: self.linebreak,
+            semantic_prompt: self.semantic_prompt(),
+            hyperlinks,
+        };
+        checkpoint.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Row {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let mut checkpoint = RowCheckpoint::deserialize(deserializer)?;
+        let columns = checkpoint.cells.len();
+        let mut previous_end = 0_usize;
+        for run in checkpoint.hyperlinks {
+            let Some(end) = run.start.checked_add(run.len) else {
+                return Err(serde::de::Error::custom(
+                    "row hyperlink run overflows row width",
+                ));
+            };
+            if run.len == 0 || run.start < previous_end || end > columns {
+                return Err(serde::de::Error::custom("row hyperlink run is invalid"));
+            }
+            for cell in &mut checkpoint.cells[run.start..end] {
+                cell.set_hyperlink(Some(run.id));
+            }
+            previous_end = end;
+        }
+        let mut row = Self {
+            cells: checkpoint.cells,
+            prompt_exit_code: 0,
+            dirty: checkpoint.dirty,
+            linebreak: checkpoint.linebreak,
+            prompt_flags: 0,
+        };
+        if let Some(mark) = checkpoint.semantic_prompt {
+            if !mark.checkpoint_is_valid() {
+                return Err(serde::de::Error::custom(
+                    "row semantic prompt mark is invalid",
+                ));
+            }
+            row.set_semantic_prompt(Some(mark));
+        }
+        Ok(row)
+    }
+}
+
+fn deserialize_hyperlink_runs<'de, D>(deserializer: D) -> Result<Vec<HyperlinkRun>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct RunsVisitor(PhantomData<HyperlinkRun>);
+
+    impl<'de> Visitor<'de> for RunsVisitor {
+        type Value = Vec<HyperlinkRun>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            write!(
+                formatter,
+                "at most {MAX_CHECKPOINT_COLUMNS} row hyperlink runs"
+            )
+        }
+
+        fn visit_seq<A>(self, mut sequence: A) -> Result<Self::Value, A::Error>
+        where
+            A: SeqAccess<'de>,
+        {
+            if sequence
+                .size_hint()
+                .is_some_and(|length| length > MAX_CHECKPOINT_COLUMNS)
+            {
+                return Err(serde::de::Error::custom(
+                    "row hyperlink runs exceed checkpoint bound",
+                ));
+            }
+            let mut runs = Vec::with_capacity(
+                sequence
+                    .size_hint()
+                    .unwrap_or(0)
+                    .min(MAX_CHECKPOINT_COLUMNS),
+            );
+            while let Some(run) = sequence.next_element()? {
+                if runs.len() == MAX_CHECKPOINT_COLUMNS {
+                    return Err(serde::de::Error::custom(
+                        "row hyperlink runs exceed checkpoint bound",
+                    ));
+                }
+                runs.push(run);
+            }
+            Ok(runs)
+        }
+    }
+
+    deserializer.deserialize_seq(RunsVisitor(PhantomData))
+}
+
+fn cells_pack_equal(left: Cell, right: Cell) -> bool {
+    left.content() == right.content() && left.attributes() == right.attributes()
+}
+
 /// Rows checkpoint as `[columns, base64]`: packed fixed-width cells. A trailing
 /// run of cells equal to the last one is stored once and repeated on restore,
 /// so blank, short and erased rows stay small.
@@ -421,7 +692,7 @@ where
     let used = cells.last().map_or(0, |last| {
         cells
             .iter()
-            .rposition(|cell| cell != last)
+            .rposition(|cell| !cells_pack_equal(*cell, *last))
             .map_or(1, |differs| differs + 2)
     });
     let mut packed = Vec::with_capacity(used * CHECKPOINT_CELL_BYTES);

@@ -28,7 +28,7 @@ fn phase_eight_underline_style_memory_layout_baseline() {
     assert_eq!(size_of::<Color>(), 8);
     assert_eq!(size_of::<Attributes>(), 20);
     assert_eq!(size_of::<CellContent>(), 8);
-    assert_eq!(size_of::<Cell>(), 24);
+    assert_eq!(size_of::<Cell>(), 28);
     assert_eq!(size_of::<Coordinate>(), 8);
     assert_eq!(size_of::<CoordinateRange>(), 16);
     assert_eq!(size_of::<Cursor>(), 12);

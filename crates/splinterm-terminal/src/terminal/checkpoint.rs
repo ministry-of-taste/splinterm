@@ -20,10 +20,13 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::{
-    ImageContentId, SharedImageBudget,
+    HyperlinkId, ImageContentId, ProgressReport, SemanticPromptEvent, SemanticPromptState,
+    SharedImageBudget, TerminalNotification, WorkingDirectory,
     grid::MAX_CHECKPOINT_GRID_ROWS,
+    hyperlink::HyperlinkTable,
     image::{ImageCheckpointV1, MAX_IMAGE_CHECKPOINT_CONTENTS},
     row::MAX_CHECKPOINT_CELLS,
+    semantic::Osc99Assembler,
 };
 
 use super::{
@@ -149,6 +152,18 @@ struct TerminalCheckpointV1 {
     sixel_maximum_width: u32,
     sixel_maximum_height: u32,
     title: String,
+    #[serde(default, skip_serializing_if = "SemanticPromptState::is_default")]
+    semantic_prompt: SemanticPromptState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cwd: Option<WorkingDirectory>,
+    #[serde(default, skip_serializing_if = "HyperlinkTable::is_empty")]
+    hyperlinks: HyperlinkTable,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    active_hyperlink: Option<HyperlinkId>,
+    #[serde(default, skip_serializing_if = "ProgressReport::is_hidden")]
+    progress: ProgressReport,
+    #[serde(default, skip_serializing_if = "Osc99Assembler::is_empty")]
+    pending_osc99: Osc99Assembler,
     #[serde(deserialize_with = "deserialize_palette")]
     palette: Vec<u32>,
     #[serde(deserialize_with = "deserialize_palette")]
@@ -314,7 +329,17 @@ enum CheckpointEvent {
     Bell,
     PtyWrite(#[serde(deserialize_with = "deserialize_event_bytes")] Vec<u8>),
     TitleChanged(String),
-    PaletteChanged { index: u16, color: u32 },
+    PaletteChanged {
+        index: u16,
+        color: u32,
+    },
+    SemanticPrompt {
+        mark: SemanticPromptEvent,
+        row_id: u64,
+    },
+    CwdChanged(WorkingDirectory),
+    ProgressChanged(ProgressReport),
+    Notification(TerminalNotification),
 }
 
 impl CheckpointEvent {
@@ -327,6 +352,15 @@ impl CheckpointEvent {
                 index: *index,
                 color: *color,
             }),
+            TerminalEvent::SemanticPrompt { mark, row_id } => Ok(Self::SemanticPrompt {
+                mark: *mark,
+                row_id: *row_id,
+            }),
+            TerminalEvent::CwdChanged(cwd) => Ok(Self::CwdChanged(cwd.clone())),
+            TerminalEvent::ProgressChanged(report) => Ok(Self::ProgressChanged(*report)),
+            TerminalEvent::Notification(notification) => {
+                Ok(Self::Notification(notification.clone()))
+            }
             TerminalEvent::UnsupportedSequence(_)
             | TerminalEvent::ImageRejected(_)
             | TerminalEvent::StringTruncated(_)
@@ -342,6 +376,10 @@ impl CheckpointEvent {
             Self::PtyWrite(bytes) => TerminalEvent::PtyWrite(bytes),
             Self::TitleChanged(title) => TerminalEvent::TitleChanged(title),
             Self::PaletteChanged { index, color } => TerminalEvent::PaletteChanged { index, color },
+            Self::SemanticPrompt { mark, row_id } => TerminalEvent::SemanticPrompt { mark, row_id },
+            Self::CwdChanged(cwd) => TerminalEvent::CwdChanged(cwd),
+            Self::ProgressChanged(report) => TerminalEvent::ProgressChanged(report),
+            Self::Notification(notification) => TerminalEvent::Notification(notification),
         }
     }
 
@@ -349,7 +387,31 @@ impl CheckpointEvent {
         match self {
             Self::PtyWrite(bytes) => bytes.len(),
             Self::TitleChanged(title) => title.len(),
-            Self::Bell | Self::PaletteChanged { .. } => 0,
+            Self::CwdChanged(cwd) => cwd
+                .path
+                .len()
+                .saturating_add(cwd.host.as_ref().map_or(0, String::len)),
+            Self::Notification(notification) => notification
+                .title
+                .len()
+                .saturating_add(notification.body.len()),
+            Self::Bell
+            | Self::PaletteChanged { .. }
+            | Self::SemanticPrompt { .. }
+            | Self::ProgressChanged(_) => 0,
+        }
+    }
+
+    fn is_valid(&self) -> bool {
+        match self {
+            Self::TitleChanged(title) => title.len() <= MAX_CHECKPOINT_TITLE_BYTES,
+            Self::CwdChanged(cwd) => cwd.is_valid(),
+            Self::ProgressChanged(report) => report.is_valid(),
+            Self::Notification(notification) => notification.is_valid(),
+            Self::Bell
+            | Self::PtyWrite(_)
+            | Self::PaletteChanged { .. }
+            | Self::SemanticPrompt { .. } => true,
         }
     }
 }
@@ -493,33 +555,43 @@ impl TerminalCheckpointV1 {
             .collect::<Result<Vec<_>, _>>()?;
         let mut composed = terminal.composed.clone();
         let parser = terminal.parser.checkpoint_copy();
+        let mut normal = terminal.normal.clone();
+        let mut alternate = terminal.alternate.clone();
+        normal.strip_unknown_hyperlinks(&terminal.hyperlinks);
+        alternate.strip_unknown_hyperlinks(&terminal.hyperlinks);
+        let active_hyperlink = terminal
+            .active_hyperlink
+            .filter(|id| terminal.hyperlinks.contains(*id));
+        let counts = super::count_live_hyperlinks(&normal, &alternate);
+        let mut hyperlinks = terminal
+            .hyperlinks
+            .checkpoint_pruned(&counts, active_hyperlink);
         let event_body_bytes = events.iter().try_fold(0_usize, |total, event| {
             total.checked_add(event.body_bytes())
         });
         if terminal.title.len() > MAX_CHECKPOINT_TITLE_BYTES
+            || terminal.cwd.as_ref().is_some_and(|cwd| !cwd.is_valid())
+            || !terminal.progress.is_valid()
+            || !terminal.pending_osc99.checkpoint_is_valid()
+            || !hyperlinks.validate_and_rebuild_checkpoint(active_hyperlink)
             || events.len() > terminal.config.event_limit
             || events.len() > MAX_CHECKPOINT_EVENTS
             || event_body_bytes.is_none_or(|bytes| bytes > MAX_CHECKPOINT_EVENT_BODY_BYTES)
-            || events.iter().any(
-                |event| matches!(event, CheckpointEvent::TitleChanged(title) if title.len() > MAX_CHECKPOINT_TITLE_BYTES),
-            )
+            || !events.iter().all(CheckpointEvent::is_valid)
             || !terminal.attributes.checkpoint_is_valid()
             || !terminal.saved_attributes.checkpoint_is_valid()
             || !composed.validate_and_rebuild_checkpoint(terminal.config.composed_limit)
             || !parser.checkpoint_is_valid(terminal.config.osc_limit, terminal.config.dcs_limit)
-            || !terminal
-                .normal
-                .checkpoint_is_valid(terminal.composed.checkpoint_entry_count())
-            || !terminal
-                .alternate
-                .checkpoint_is_valid(terminal.composed.checkpoint_entry_count())
+            || !normal.checkpoint_is_valid(terminal.composed.checkpoint_entry_count(), &hyperlinks)
+            || !alternate
+                .checkpoint_is_valid(terminal.composed.checkpoint_entry_count(), &hyperlinks)
         {
             return Err(CheckpointError::InvalidState);
         }
         Ok(Self {
             config: ConfigEvidence::from_config(&terminal.config),
-            normal: terminal.normal.clone(),
-            alternate: terminal.alternate.clone(),
+            normal,
+            alternate,
             active: terminal.active,
             parser,
             attributes: terminal.attributes,
@@ -538,6 +610,12 @@ impl TerminalCheckpointV1 {
             sixel_maximum_width: terminal.sixel_maximum_width,
             sixel_maximum_height: terminal.sixel_maximum_height,
             title: terminal.title.clone(),
+            semantic_prompt: terminal.semantic_prompt,
+            cwd: terminal.cwd.clone(),
+            hyperlinks,
+            active_hyperlink,
+            progress: terminal.progress,
+            pending_osc99: terminal.pending_osc99.clone(),
             palette: terminal.palette.to_vec(),
             initial_palette: terminal.initial_palette.to_vec(),
             default_colors: terminal.default_colors,
@@ -562,6 +640,9 @@ impl TerminalCheckpointV1 {
         if !self
             .composed
             .validate_and_rebuild_checkpoint(config.composed_limit)
+            || !self
+                .hyperlinks
+                .validate_and_rebuild_checkpoint(self.active_hyperlink)
         {
             return Err(CheckpointError::InvalidState);
         }
@@ -583,8 +664,12 @@ impl TerminalCheckpointV1 {
             total.checked_add(event.body_bytes())
         });
         if !self.keyboard.valid(self.active, self.modes.kitty_keyboard)
-            || !self.normal.checkpoint_is_valid(composed_entries)
-            || !self.alternate.checkpoint_is_valid(composed_entries)
+            || !self
+                .normal
+                .checkpoint_is_valid(composed_entries, &self.hyperlinks)
+            || !self
+                .alternate
+                .checkpoint_is_valid(composed_entries, &self.hyperlinks)
             || self.alternate.columns() != columns
             || self.alternate.screen_rows() != rows
             || expected_normal_capacity != Some(self.normal.row_capacity())
@@ -599,13 +684,13 @@ impl TerminalCheckpointV1 {
             || scroll_start >= scroll_end
             || usize::try_from(scroll_end).map_or(true, |end| end > rows)
             || self.title.len() > MAX_CHECKPOINT_TITLE_BYTES
+            || self.cwd.as_ref().is_some_and(|cwd| !cwd.is_valid())
+            || !self.progress.is_valid()
+            || !self.pending_osc99.checkpoint_is_valid()
             || self.events.len() > config.event_limit
             || self.events.len() > MAX_CHECKPOINT_EVENTS
             || event_body_bytes.is_none_or(|bytes| bytes > MAX_CHECKPOINT_EVENT_BODY_BYTES)
-            || self
-                .events
-                .iter()
-                .any(|event| matches!(event, CheckpointEvent::TitleChanged(title) if title.len() > MAX_CHECKPOINT_TITLE_BYTES))
+            || !self.events.iter().all(CheckpointEvent::is_valid)
             || self
                 .cell_pixels
                 .is_some_and(|(width, height)| width == 0 || height == 0)
@@ -690,6 +775,13 @@ impl TerminalCheckpointV1 {
             sixel_maximum_width: self.sixel_maximum_width,
             sixel_maximum_height: self.sixel_maximum_height,
             title: self.title,
+            semantic_prompt: self.semantic_prompt,
+            cwd: self.cwd,
+            hyperlinks: self.hyperlinks,
+            active_hyperlink: self.active_hyperlink,
+            hyperlink_inserts_since_gc: 0,
+            progress: self.progress,
+            pending_osc99: self.pending_osc99,
             palette,
             initial_palette,
             default_colors: self.default_colors,
@@ -1384,6 +1476,78 @@ mod tests {
             assert!(matches!(
                 Terminal::restore_checkpoint(&corrupted, config()),
                 Err(CheckpointError::InvalidState)
+            ));
+        }
+    }
+
+    #[test]
+    fn digest_consistent_but_invalid_osc_states_fail_closed() {
+        let mut term = Terminal::new(8, 2, config());
+        term.advance(
+            b"\x1b]7;file:///tmp\x07\x1b]8;;https://a.example\x07hi\x1b]8;;\x07\x1b]9;4;1;50\x07\x1b]133;D;0\x07",
+        );
+        term.drain_events().for_each(drop);
+        let base_bytes = term.encode_checkpoint().unwrap();
+
+        let mutate_osc = |mut mutate: Box<dyn FnMut(&mut Value)>| -> Vec<u8> {
+            let mut value: Value = serde_json::from_slice(&base_bytes).unwrap();
+            mutate(&mut value["body"]["terminal"]);
+            let mut envelope: CheckpointEnvelopeV2 = serde_json::from_value(value).unwrap();
+            envelope.body.image_sha256 =
+                Sha256::digest(encode_json(&envelope.body.images).unwrap()).into();
+            envelope.body_sha256 = Sha256::digest(encode_json(&envelope.body).unwrap()).into();
+            encode_json(&envelope).unwrap()
+        };
+
+        let corruptions = [
+            mutate_osc(Box::new(|body| {
+                body["cwd"]["path"] = json!("/tmp/\u{0000}evil");
+            })),
+            mutate_osc(Box::new(|body| {
+                body["progress"]["progress"] = json!(101);
+            })),
+            mutate_osc(Box::new(|body| {
+                body["hyperlinks"]["entries"] = json!([]);
+            })),
+            mutate_osc(Box::new(|body| {
+                body["active_hyperlink"] = json!(999);
+            })),
+        ];
+        for bytes in corruptions {
+            assert!(matches!(
+                Terminal::restore_checkpoint(&bytes, config()),
+                Err(CheckpointError::InvalidState)
+            ));
+        }
+
+        // Malformed row hyperlink run & inconsistent semantic_prompt fail at decode.
+        for mutate in [
+            Box::new(|body: &mut Value| {
+                let row = body["normal"]["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|row| !row.is_null() && row.get("hyperlinks").is_some())
+                    .unwrap();
+                row["hyperlinks"][0]["len"] = json!(99);
+            }) as Box<dyn FnMut(&mut Value)>,
+            Box::new(|body: &mut Value| {
+                let row = body["normal"]["rows"]
+                    .as_array_mut()
+                    .unwrap()
+                    .iter_mut()
+                    .find(|row| !row.is_null() && row.get("semantic_prompt").is_some())
+                    .unwrap();
+                row["semantic_prompt"] = json!({"exit_code": 1});
+            }),
+        ] {
+            let mut value: Value = serde_json::from_slice(&base_bytes).unwrap();
+            let mut mutate = mutate;
+            mutate(&mut value["body"]["terminal"]);
+            let encoded = serde_json::to_vec(&value).unwrap();
+            assert!(matches!(
+                Terminal::restore_checkpoint(&encoded, config()),
+                Err(CheckpointError::Encoding(_))
             ));
         }
     }

@@ -6,6 +6,8 @@
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 
+use crate::{ProgressReport, SemanticPromptEvent, TerminalNotification, WorkingDirectory};
+
 /// The most bytes one OSC 52 sequence may set, once decoded (Plan 0074 M2).
 pub const OSC52_MAX_BYTES: usize = 1024 * 1024;
 
@@ -99,4 +101,15 @@ pub enum TerminalEvent {
         target: u8,
         terminator: ReplyTerminator,
     },
+    /// OSC 133 semantic prompt lifecycle mark on a terminal row.
+    SemanticPrompt {
+        mark: SemanticPromptEvent,
+        row_id: u64,
+    },
+    /// OSC 7 reported an untrusted working-directory hint.
+    CwdChanged(WorkingDirectory),
+    /// OSC 9;4 updated or cleared the terminal progress indicator.
+    ProgressChanged(ProgressReport),
+    /// OSC 9, 99, or 777 emitted a bounded, sanitized, display-only notification.
+    Notification(TerminalNotification),
 }
