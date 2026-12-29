@@ -260,29 +260,36 @@ impl Grid {
 
             let row_prompt = row.semantic_prompt();
             let (leading_prompt, trailing_prompt) = match row_prompt {
-                Some(prompt)
-                    if prompt.finished_after_output
-                        || (prompt.output_start && !prompt.output_row) =>
-                {
-                    let mut lead = prompt;
-                    let mut trail = SemanticPromptMark::default();
-                    if prompt.finished_after_output {
-                        lead.command_finished = false;
-                        lead.finished_after_output = false;
-                        lead.exit_code = None;
-                        trail.command_finished = true;
-                        trail.exit_code = prompt.exit_code;
+                Some(prompt) => {
+                    let move_finish_to_end = prompt.finished_after_output
+                        || prompt.finished_without_output
+                        || (prompt.command_finished && prompt.output_row && !prompt.output_start);
+                    let move_output_start_to_end = prompt.output_start && !prompt.output_row;
+                    if move_finish_to_end || move_output_start_to_end {
+                        let mut lead = prompt;
+                        let mut trail = SemanticPromptMark::default();
+                        if move_finish_to_end {
+                            lead.command_finished = false;
+                            lead.finished_after_output = false;
+                            lead.finished_without_output = false;
+                            lead.exit_code = None;
+                            trail.command_finished = true;
+                            trail.finished_without_output = prompt.finished_without_output;
+                            trail.exit_code = prompt.exit_code;
+                        }
+                        if move_output_start_to_end {
+                            lead.output_start = false;
+                            trail.output_start = true;
+                        }
+                        (
+                            (!lead.is_empty()).then_some(lead),
+                            (!trail.is_empty()).then_some(trail),
+                        )
+                    } else {
+                        (Some(prompt), None)
                     }
-                    if prompt.output_start && !prompt.output_row {
-                        lead.output_start = false;
-                        trail.output_start = true;
-                    }
-                    (
-                        (!lead.is_empty()).then_some(lead),
-                        (!trail.is_empty()).then_some(trail),
-                    )
                 }
-                other => (other, None),
+                None => (None, None),
             };
 
             if count > 0 {

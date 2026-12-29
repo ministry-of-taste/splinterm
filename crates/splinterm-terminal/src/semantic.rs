@@ -78,6 +78,10 @@ pub struct SemanticPromptMark {
     /// `OSC 133;D` arrived on this row after `OSC 133;C` on the same row.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub finished_after_output: bool,
+    /// `OSC 133;D` arrived on this row after `133;A`/`133;B` without `133;C`
+    /// (e.g. an aborted/interrupted prompt line).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub finished_without_output: bool,
     /// At least one glyph was printed on this row during the `Output` zone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub output_row: bool,
@@ -95,6 +99,7 @@ impl SemanticPromptMark {
             && !self.output_start
             && !self.command_finished
             && !self.finished_after_output
+            && !self.finished_without_output
             && !self.output_row
             && self.exit_code.is_none()
     }
@@ -104,12 +109,22 @@ impl SemanticPromptMark {
     pub(crate) fn merge(&mut self, other: Self) {
         if self.output_start && other.command_finished {
             self.finished_after_output = true;
+            self.finished_without_output = false;
+        } else if (self.prompt_start || self.command_start)
+            && !self.output_start
+            && other.command_finished
+            && !other.output_start
+        {
+            self.finished_without_output = true;
         }
         self.prompt_start |= other.prompt_start;
         self.command_start |= other.command_start;
         self.output_start |= other.output_start;
         self.command_finished |= other.command_finished;
         self.finished_after_output |= other.finished_after_output;
+        if other.finished_without_output && !self.finished_after_output {
+            self.finished_without_output = true;
+        }
         self.output_row |= other.output_row;
         if other.exit_code.is_some() {
             self.exit_code = other.exit_code;
@@ -119,6 +134,8 @@ impl SemanticPromptMark {
     pub(crate) const fn checkpoint_is_valid(self) -> bool {
         !self.is_empty()
             && (!self.finished_after_output || (self.output_start && self.command_finished))
+            && (!self.finished_without_output
+                || (self.command_finished && !self.finished_after_output))
             && (self.exit_code.is_none() || self.command_finished)
     }
 }

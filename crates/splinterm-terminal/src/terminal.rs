@@ -644,17 +644,19 @@ impl Terminal {
             return None;
         }
         if self.semantic_prompt.zone == SemanticPromptZone::Output {
-            let c_idx = rows.iter().rposition(|(_, mark)| mark.output_start);
-            return compute_output_span(&rows, c_idx, None, None);
+            let search = find_in_progress_output_start(&rows);
+            return compute_output_span(&rows, search, None, None);
         }
         let d_idx = rows.iter().rposition(|(_, mark)| mark.command_finished)?;
         let exit_code = rows[d_idx].1.exit_code;
-        let c_idx = if rows[d_idx].1.finished_after_output {
-            Some(d_idx)
+        let search = if rows[d_idx].1.finished_after_output {
+            OutputStartSearch::Found(d_idx)
+        } else if rows[d_idx].1.finished_without_output {
+            OutputStartSearch::BoundaryWithoutOutputStart
         } else {
             find_matching_output_start(&rows, d_idx)
         };
-        compute_output_span(&rows, c_idx, Some(d_idx), exit_code)
+        compute_output_span(&rows, search, Some(d_idx), exit_code)
     }
 
     /// Returns the retained normal-screen command output row span associated
@@ -696,7 +698,7 @@ impl Terminal {
             found
         };
         let exit_code = d_idx.and_then(|idx| rows[idx].1.exit_code);
-        compute_output_span(&rows, Some(c_idx), d_idx, exit_code)
+        compute_output_span(&rows, OutputStartSearch::Found(c_idx), d_idx, exit_code)
     }
 
     /// Returns the current 256-color palette.
@@ -3467,6 +3469,9 @@ impl Terminal {
                     mark.command_finished = true;
                     if mark.output_start {
                         mark.finished_after_output = true;
+                        mark.finished_without_output = false;
+                    } else {
+                        mark.finished_without_output = mark.prompt_start || mark.command_start;
                     }
                     mark.exit_code = exit_code;
                 }
@@ -3710,45 +3715,70 @@ fn count_live_hyperlinks(normal: &Grid, alternate: &Grid) -> HashMap<HyperlinkId
     counts
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputStartSearch {
+    Found(usize),
+    BoundaryWithoutOutputStart,
+    ScrolledOff,
+}
+
 fn find_matching_output_start(
     rows: &[(u64, crate::SemanticPromptMark)],
     d_idx: usize,
-) -> Option<usize> {
+) -> OutputStartSearch {
     for idx in (0..d_idx).rev() {
         let mark = rows[idx].1;
         if mark.output_start {
-            return Some(idx);
+            return OutputStartSearch::Found(idx);
         }
         if mark.command_finished || mark.prompt_start {
-            return None;
+            return OutputStartSearch::BoundaryWithoutOutputStart;
         }
     }
-    None
+    OutputStartSearch::ScrolledOff
+}
+
+fn find_in_progress_output_start(rows: &[(u64, crate::SemanticPromptMark)]) -> OutputStartSearch {
+    for idx in (0..rows.len()).rev() {
+        let mark = rows[idx].1;
+        if mark.output_start {
+            return OutputStartSearch::Found(idx);
+        }
+        if mark.command_finished || mark.prompt_start {
+            return OutputStartSearch::BoundaryWithoutOutputStart;
+        }
+    }
+    OutputStartSearch::ScrolledOff
 }
 
 fn compute_output_span(
     rows: &[(u64, crate::SemanticPromptMark)],
-    c_idx: Option<usize>,
+    search: OutputStartSearch,
     d_idx: Option<usize>,
     exit_code: Option<i32>,
 ) -> Option<CommandOutputSpan> {
-    let (start_idx, truncated) = if let Some(idx) = c_idx {
-        if rows[idx].1.output_row {
-            (idx, false)
-        } else {
-            (idx.checked_add(1)?, false)
+    let (c_idx, start_idx, truncated) = match search {
+        OutputStartSearch::Found(idx) => {
+            let start = if rows[idx].1.output_row {
+                idx
+            } else {
+                idx.checked_add(1)?
+            };
+            (Some(idx), start, false)
         }
-    } else {
-        // `133;C` scrolled out of history; include oldest retained rows only
-        // when output rows remain before `d_idx` (or end of history).
-        let limit = d_idx.unwrap_or(rows.len().saturating_sub(1));
-        let has_output = rows
-            .get(..=limit)
-            .is_some_and(|slice| slice.iter().any(|(_, mark)| mark.output_row));
-        if !has_output {
-            return None;
+        OutputStartSearch::BoundaryWithoutOutputStart => return None,
+        OutputStartSearch::ScrolledOff => {
+            // `133;C` scrolled out of history; include oldest retained rows only
+            // when output rows remain before `d_idx` (or end of history).
+            let limit = d_idx.unwrap_or(rows.len().saturating_sub(1));
+            let has_output = rows
+                .get(..=limit)
+                .is_some_and(|slice| slice.iter().any(|(_, mark)| mark.output_row));
+            if !has_output {
+                return None;
+            }
+            (None, 0, true)
         }
-        (0, true)
     };
 
     let end_idx = match d_idx {

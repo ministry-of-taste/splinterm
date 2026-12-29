@@ -43,6 +43,7 @@ const COMMAND_FINISHED: u8 = 1 << 3;
 const FINISHED_AFTER_OUTPUT: u8 = 1 << 4;
 const OUTPUT_ROW: u8 = 1 << 5;
 const HAS_EXIT_CODE: u8 = 1 << 6;
+const FINISHED_WITHOUT_OUTPUT: u8 = 1 << 7;
 
 /// A terminal row and the metadata needed to distinguish hard line endings
 /// from soft wrapping, plus compact OSC 133 semantic prompt marks packed into
@@ -163,6 +164,7 @@ impl Row {
             output_start: self.prompt_flags & OUTPUT_START != 0,
             command_finished: self.prompt_flags & COMMAND_FINISHED != 0,
             finished_after_output: self.prompt_flags & FINISHED_AFTER_OUTPUT != 0,
+            finished_without_output: self.prompt_flags & FINISHED_WITHOUT_OUTPUT != 0,
             output_row: self.prompt_flags & OUTPUT_ROW != 0,
             exit_code: if self.prompt_flags & HAS_EXIT_CODE != 0 {
                 Some(self.prompt_exit_code)
@@ -193,6 +195,9 @@ impl Row {
         }
         if mark.finished_after_output {
             flags |= FINISHED_AFTER_OUTPUT;
+        }
+        if mark.finished_without_output {
+            flags |= FINISHED_WITHOUT_OUTPUT;
         }
         if mark.output_row {
             flags |= OUTPUT_ROW;

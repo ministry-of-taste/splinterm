@@ -520,6 +520,109 @@ fn every_byte_split_of_modern_osc_sequences_matches_whole_and_checkpoints_identi
 }
 
 #[test]
+fn osc133_reflow_preserves_output_span_when_d_lands_on_wrapped_output_row() {
+    let mut term = Terminal::new(
+        16,
+        4,
+        TerminalConfig {
+            scrollback_lines: 16,
+            ..TerminalConfig::default()
+        },
+    );
+    // `133;C` ends on prompt row 0, output has no trailing newline on row 1,
+    // and `133;D;0` lands on row 1 itself.
+    term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07printf\x1b]133;C\x07\r\n");
+    term.advance(b"abcdefghij\x1b]133;D;0\x07\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+
+    let initial_prompt = term.prompt_row_ids()[0];
+    let initial_span = term.last_command_output_span().unwrap();
+    assert_eq!(initial_span.row_count, 1);
+    assert_eq!(
+        term.command_output_span_for_prompt(initial_prompt),
+        Some(initial_span)
+    );
+
+    // Narrow to width 6: "abcdefghij" wraps into "abcdef" + "ghij".
+    // Both wrapped rows must remain in the command output span.
+    term.resize(6, 6);
+    let narrowed_prompt = term.prompt_row_ids()[0];
+    let narrowed_span = term.last_command_output_span().unwrap();
+    assert_eq!(narrowed_span.row_count, 2);
+    assert_eq!(narrowed_span.exit_code, Some(0));
+    assert!(narrowed_span.finished);
+    assert!(!narrowed_span.truncated);
+    assert_eq!(
+        term.command_output_span_for_prompt(narrowed_prompt),
+        Some(narrowed_span)
+    );
+    let rows = all_snapshot_rows(&term);
+    let start_pos = rows
+        .iter()
+        .position(|(id, _, _)| *id == narrowed_span.start_row_id)
+        .unwrap();
+    let end_pos = rows
+        .iter()
+        .position(|(id, _, _)| *id == narrowed_span.end_row_id)
+        .unwrap();
+    assert_eq!(rows[start_pos].1, "abcdef");
+    assert_eq!(rows[end_pos].1, "ghij");
+
+    // Widen back: wrapped rows rejoin into 1 output row.
+    term.resize(20, 6);
+    let widened_span = term.last_command_output_span().unwrap();
+    assert_eq!(widened_span.row_count, 1);
+    assert_eq!(widened_span.exit_code, Some(0));
+}
+
+#[test]
+fn osc133_aborted_prompt_without_c_does_not_misattribute_prior_command_output() {
+    let mut term = Terminal::new(
+        24,
+        6,
+        TerminalConfig {
+            scrollback_lines: 16,
+            ..TerminalConfig::default()
+        },
+    );
+    // Command 1 runs normally.
+    term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo hi\x1b]133;C\x07\r\nhi\r\n\x1b]133;D;0\x07");
+    let cmd1_prompt = term.prompt_row_ids()[0];
+    let cmd1_span = term.last_command_output_span().unwrap();
+    assert_eq!(cmd1_span.row_count, 1);
+    assert_eq!(cmd1_span.exit_code, Some(0));
+
+    // Command 2 aborts on a new line (`133;D;130` without `133;C`, e.g. Ctrl+C).
+    term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07^C\r\n\x1b]133;D;130\x07");
+    assert_eq!(term.last_command_output_span(), None);
+    // Prior command's own span remains intact when queried by prompt.
+    assert_eq!(
+        term.command_output_span_for_prompt(cmd1_prompt),
+        Some(cmd1_span)
+    );
+
+    // Command 3 aborts on the SAME prompt line without a newline (`133;A ... 133;B ... 133;D;130`).
+    term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07^C\x1b]133;D;130\x07");
+    assert_eq!(term.last_command_output_span(), None);
+
+    // Checkpoint roundtrip preserves the aborted-prompt distinction.
+    term.drain_events().for_each(drop);
+    let checkpoint = term.encode_checkpoint().unwrap();
+    let restored = Terminal::restore_checkpoint(
+        &checkpoint,
+        TerminalConfig {
+            scrollback_lines: 16,
+            ..TerminalConfig::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(restored.last_command_output_span(), None);
+    assert_eq!(
+        restored.command_output_span_for_prompt(cmd1_prompt),
+        Some(cmd1_span)
+    );
+}
+
+#[test]
 fn semantic_prompt_event_carries_exit_code_and_row_id() {
     let mut ev_term = terminal(8, 2);
     ev_term.advance(b"\x1b]133;D;9\x07");
