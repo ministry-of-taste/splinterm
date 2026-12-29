@@ -654,9 +654,10 @@ impl<'a> LogicalLine<'a> {
 
         let mut accepted: Vec<Candidate> = Vec::new();
         for candidate in candidates {
-            if accepted.iter().any(|existing| {
-                candidate.start_byte < existing.end_byte && existing.start_byte < candidate.end_byte
-            }) {
+            if accepted
+                .last()
+                .is_some_and(|existing| candidate.start_byte < existing.end_byte)
+            {
                 continue;
             }
             accepted.push(candidate);

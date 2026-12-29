@@ -17,7 +17,7 @@ use splinterm::{
     endpoint::{ConnectionFactory, LaunchSemantics},
     remote::RemoteCatalog,
 };
-use splinterm_core::SplitRatio;
+use splinterm_core::{FloatingRect, SplitRatio};
 use splinterm_protocol::{ControlMode, Request, Response};
 #[cfg(test)]
 use {
@@ -31,7 +31,9 @@ use {
     tokio::sync::mpsc,
 };
 
-use super::commands::{AccessCommand, AgentStatusCommand, Cli, Command, OutputMode, PresetCommand};
+use super::commands::{
+    AccessCommand, AgentStatusCommand, Cli, Command, FloatingCommand, OutputMode, PresetCommand,
+};
 #[cfg(test)]
 use super::commands::{NewSplintSide, SplitAxis};
 use super::window::run_live_multipane_window;
@@ -60,7 +62,7 @@ use super::{
         machine_exit_code, require_expected_incarnation, require_incarnation, run_machine_access,
         run_machine_agent_status, run_machine_command, run_machine_subscription,
     },
-    presets::{materialize_preset, run_preset_command},
+    presets::{export_preset, materialize_preset, run_preset_command},
     remote_chooser::run_remotes,
     remote_cli::run_remote_command,
     remote_status::{StatusEnd, connect_with_status},
@@ -68,6 +70,7 @@ use super::{
         automation_launch, create_request, launch_parameters, new_dojo_request_for, remember_dojo,
     },
     sessions::{launch, reopen_recent, run_dojos, run_dojos_from, select_dojo, xdg_launch},
+    shell_integration::render_prompt_integration,
     upgrade_dialog::{run_upgrade_dialog_client, tie_dialog_to_parent},
 };
 
@@ -97,7 +100,7 @@ pub(in crate::app) fn load_graphical_configuration() -> Result<ConfigLoad> {
 )]
 pub(crate) async fn run() -> Result<()> {
     let Cli {
-        output,
+        output: raw_output,
         schema_major,
         timeout_ms,
         remote,
@@ -111,6 +114,27 @@ pub(crate) async fn run() -> Result<()> {
         Some(command) => command,
         None if remote.is_some() => Command::Dojos,
         None => usage_error("a command is required unless --remote PROFILE is selected"),
+    };
+    let is_preset_export = matches!(
+        &command,
+        Command::Preset {
+            command: PresetCommand::Export { .. }
+        }
+    );
+    let (output, preset_export_output) = if is_preset_export {
+        if let Some(raw) = raw_output.as_deref()
+            && OutputMode::parse_cli(raw).is_ok()
+        {
+            usage_error(
+                "automation output is unavailable for preset export; pass a file path with --output PATH",
+            );
+        }
+        (None, raw_output.map(std::path::PathBuf::from))
+    } else {
+        let parsed = raw_output
+            .as_deref()
+            .map(|raw| OutputMode::parse_cli(raw).unwrap_or_else(|message| usage_error(&message)));
+        (parsed, None)
     };
     if matches!(
         &command,
@@ -130,6 +154,7 @@ pub(crate) async fn run() -> Result<()> {
             | Command::Config { .. }
             | Command::Keymap { .. }
             | Command::Preset { .. }
+            | Command::ShellInit { .. }
             | Command::Integration { .. }
             | Command::Policy { .. }
             | Command::Relay { .. }
@@ -216,6 +241,7 @@ pub(crate) async fn run() -> Result<()> {
                 | Command::Config { .. }
                 | Command::Keymap { .. }
                 | Command::Preset { .. }
+                | Command::ShellInit { .. }
                 | Command::Integration { .. }
                 | Command::Policy { .. }
                 | Command::Relay { .. }
@@ -257,14 +283,18 @@ pub(crate) async fn run() -> Result<()> {
     if let Command::Keymap { command } = command {
         return run_keymap_command(command);
     }
-    let materializes_preset = matches!(
+    let daemon_preset = matches!(
         &command,
         Command::Preset {
-            command: PresetCommand::Run { dry_run: false, .. }
+            command: PresetCommand::Run { dry_run: false, .. } | PresetCommand::Export { .. }
         }
     );
-    if !materializes_preset && let Command::Preset { command } = command {
+    if !daemon_preset && let Command::Preset { command } = command {
         return run_preset_command(command);
+    }
+    if let Command::ShellInit { shell } = command {
+        print!("{}", render_prompt_integration(shell));
+        return Ok(());
     }
     if let Command::Integration { command } = command {
         return super::integrations::run(command);
@@ -356,7 +386,14 @@ pub(crate) async fn run() -> Result<()> {
         }
         None => (ConnectionFactory::local(), None),
     };
-    Box::pin(run_configured_command(command, config, factory, surface)).await
+    Box::pin(run_configured_command(
+        command,
+        config,
+        factory,
+        surface,
+        preset_export_output,
+    ))
+    .await
 }
 
 /// Resolves the agent status target before connecting, so a missing target is
@@ -512,15 +549,20 @@ fn graphical_command(command: &Command) -> bool {
 
 /// Runs a command on `factory`. `surface` is the parked status Window of a
 /// graphical `--remote PROFILE` Dojos launch, which continues in it.
+#[allow(
+    clippy::too_many_lines,
+    reason = "top-level CLI subcommand dispatch table"
+)]
 async fn run_configured_command(
     command: Command,
     config: AppConfig,
     factory: ConnectionFactory,
     surface: Option<WindowSurface>,
+    preset_export_output: Option<std::path::PathBuf>,
 ) -> Result<()> {
     if surface.is_some() {
         return match command {
-            Command::Dojos => run_dojos_from(None, None, config, factory, surface).await,
+            Command::Dojos => Box::pin(run_dojos_from(None, None, config, factory, surface)).await,
             _ => bail!("only a remote Dojo picker continues in its status Window"),
         };
     }
@@ -546,7 +588,7 @@ async fn run_configured_command(
             let cwd =
                 cwd.unwrap_or(env::current_dir().context("failed to read current directory")?);
             if xdg_launch_opens_picker(picker, new, command.is_empty(), config.startup) {
-                run_dojos_from(Some(cwd), app_id, config, factory, None).await
+                Box::pin(run_dojos_from(Some(cwd), app_id, config, factory, None)).await
             } else {
                 xdg_launch(cwd, app_id, command, config, factory).await
             }
@@ -567,7 +609,7 @@ async fn run_configured_command(
                 (None, false) => None,
             };
             if picker {
-                run_dojos_from(cwd, None, config, factory, None).await
+                Box::pin(run_dojos_from(cwd, None, config, factory, None)).await
             } else {
                 launch(name, cwd, splint_id, new, command, config, factory).await
             }
@@ -612,7 +654,33 @@ async fn run_configured_command(
                     no_open,
                     dry_run: false,
                 },
-        } => materialize_preset(name, cwd, params, !no_open, &config, &factory).await,
+        } => {
+            Box::pin(materialize_preset(
+                name, cwd, params, !no_open, &config, &factory,
+            ))
+            .await
+        }
+        Command::Preset {
+            command:
+                PresetCommand::Export {
+                    lair,
+                    dojo,
+                    name,
+                    relative_to,
+                    force,
+                },
+        } => {
+            export_preset(
+                lair,
+                dojo,
+                name,
+                relative_to,
+                preset_export_output,
+                force,
+                &factory,
+            )
+            .await
+        }
         command => run_headless(command, &config, &factory).await,
     }
 }
@@ -1083,6 +1151,224 @@ async fn run_headless_on(
                     .request(Request::KillSplint {
                         splint_id,
                         incarnation,
+                    })
+                    .await?,
+            )
+        }
+        Command::ShellInit { .. } => {
+            unreachable!("shell-init returned before daemon connection")
+        }
+        Command::Swap {
+            first_splint_id,
+            second_splint_id,
+        } => {
+            let expected_topology_revision = connection.topology_revision().await?;
+            print_response(
+                connection
+                    .request(Request::SwapSplints {
+                        expected_topology_revision,
+                        first_splint_id,
+                        second_splint_id,
+                    })
+                    .await?,
+            )
+        }
+        Command::Rotate { dojo_id, direction } => {
+            let expected_topology_revision = connection.topology_revision().await?;
+            print_response(
+                connection
+                    .request(Request::RotateDojo {
+                        expected_topology_revision,
+                        dojo_id,
+                        direction: direction.into(),
+                    })
+                    .await?,
+            )
+        }
+        Command::Transpose {
+            target_splint_id,
+            expected_incarnation,
+        } => {
+            let expected_topology_revision = connection.topology_revision().await?;
+            print_response(
+                connection
+                    .request(Request::TransposeSplit {
+                        expected_incarnation,
+                        expected_topology_revision,
+                        target_splint_id,
+                    })
+                    .await?,
+            )
+        }
+        Command::Equalize { dojo_id } => {
+            let expected_topology_revision = connection.topology_revision().await?;
+            print_response(
+                connection
+                    .request(Request::EqualizeDojo {
+                        expected_topology_revision,
+                        dojo_id,
+                    })
+                    .await?,
+            )
+        }
+        Command::BreakPane {
+            splint_id,
+            name,
+            expected_incarnation,
+        } => {
+            let expected_topology_revision = connection.topology_revision().await?;
+            print_response(
+                connection
+                    .request(Request::BreakSplintToDojo {
+                        expected_incarnation,
+                        expected_topology_revision,
+                        splint_id,
+                        dojo_name: name,
+                    })
+                    .await?,
+            )
+        }
+        Command::JoinPane {
+            source_splint_id,
+            target_splint_id,
+            axis,
+            side,
+            ratio,
+            expected_incarnation,
+        } => {
+            let expected_topology_revision = connection.topology_revision().await?;
+            let ratio = SplitRatio::new(ratio)
+                .map_err(|_| anyhow::anyhow!("split ratio must be between 1 and 999"))?;
+            print_response(
+                connection
+                    .request(Request::JoinSplintIntoDojo {
+                        expected_incarnation,
+                        expected_topology_revision,
+                        source_splint_id,
+                        target_splint_id,
+                        axis: axis.into(),
+                        side: side.into(),
+                        ratio,
+                    })
+                    .await?,
+            )
+        }
+        Command::Floating { command } => match command {
+            FloatingCommand::Add {
+                dojo_id,
+                x,
+                y,
+                width,
+                height,
+                hidden,
+                title,
+                cwd,
+                command,
+            } => {
+                let rect = FloatingRect::new(x, y, width, height)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let expected_topology_revision = connection.topology_revision().await?;
+                let cwd = endpoint_launch_cwd(factory, cwd)?
+                    .unwrap_or_else(|| env::current_dir().unwrap_or_else(|_| "/".into()));
+                print_response(
+                    connection
+                        .request(Request::AddFloatingSplint {
+                            expected_topology_revision,
+                            dojo_id,
+                            visible: !hidden,
+                            rect,
+                            launch: launch_parameters(cwd, command, config),
+                            title,
+                        })
+                        .await?,
+                )
+            }
+            FloatingCommand::Toggle {
+                splint_id,
+                expected_incarnation,
+            } => {
+                let expected_topology_revision = connection.topology_revision().await?;
+                print_response(
+                    connection
+                        .request(Request::ToggleFloatingSplint {
+                            expected_incarnation,
+                            expected_topology_revision,
+                            splint_id,
+                        })
+                        .await?,
+                )
+            }
+            FloatingCommand::Rect {
+                splint_id,
+                x,
+                y,
+                width,
+                height,
+                expected_incarnation,
+            } => {
+                let rect = FloatingRect::new(x, y, width, height)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?;
+                let expected_topology_revision = connection.topology_revision().await?;
+                print_response(
+                    connection
+                        .request(Request::SetFloatingSplintRect {
+                            expected_incarnation,
+                            expected_topology_revision,
+                            splint_id,
+                            rect,
+                        })
+                        .await?,
+                )
+            }
+            FloatingCommand::Close {
+                splint_id,
+                expected_incarnation,
+                ..
+            } => {
+                let expected_topology_revision = connection.topology_revision().await?;
+                print_response(
+                    connection
+                        .request(Request::CloseFloatingSplint {
+                            expected_incarnation,
+                            expected_topology_revision,
+                            splint_id,
+                        })
+                        .await?,
+                )
+            }
+        },
+        Command::JumpPrompt {
+            splint_id,
+            direction,
+            from_row_id,
+            expected_incarnation,
+        } => {
+            let incarnation = connection.live_incarnation(splint_id).await?;
+            require_incarnation(incarnation, expected_incarnation)?;
+            print_response(
+                connection
+                    .request(Request::JumpPrompt {
+                        splint_id,
+                        incarnation: Some(incarnation),
+                        direction: direction.into(),
+                        from_row_id,
+                    })
+                    .await?,
+            )
+        }
+        Command::LastCommandOutput {
+            splint_id,
+            prompt_row_id,
+            expected_incarnation,
+        } => {
+            let incarnation = connection.live_incarnation(splint_id).await?;
+            require_incarnation(incarnation, expected_incarnation)?;
+            print_response(
+                connection
+                    .request(Request::LastCommandOutput {
+                        splint_id,
+                        incarnation: Some(incarnation),
+                        prompt_row_id,
                     })
                     .await?,
             )

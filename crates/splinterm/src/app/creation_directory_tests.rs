@@ -106,6 +106,7 @@ async fn split_requests(
             &config,
             dojo.id,
             &dojo.root,
+            &[],
             TopologyRevision::default(),
             WindowTopologyCommand::Split {
                 dojo_id: dojo.id,

@@ -10,6 +10,7 @@ use super::{
     text_edit::BoundedTextEditor,
     topology::LairExplorerActivationTarget,
 };
+use crate::endpoint::EndpointId;
 use crate::navigation_projection::{
     EndpointFreshness, NavigationAction, NavigationAgentStatus, NavigationAvailability,
     NavigationBlocker, NavigationExplorerDojo, NavigationExplorerLair, NavigationExplorerSplint,
@@ -178,6 +179,17 @@ pub(crate) enum LairExplorerDetail {
     /// The working directory, the home directory written `~`; it keeps its
     /// start and its last components when it does not fit.
     Directory(String),
+}
+
+/// Explorer rows explicitly grouped under one endpoint section (`Local` or
+/// `Remote: <profile>`).
+#[allow(dead_code, reason = "consumed by Wave 4 wayland-ui explorer rendering")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct LairExplorerSectionRows {
+    pub(crate) endpoint: EndpointId,
+    pub(crate) label: String,
+    pub(crate) freshness: EndpointFreshness,
+    pub(crate) rows: Vec<LairExplorerRow>,
 }
 
 /// One row of the expanded Explorer's agents section: a Splint that reports
@@ -1064,6 +1076,44 @@ impl LairExplorerUi {
         self.selected = Some(target);
         self.agents_selected = false;
         changed
+    }
+
+    /// Returns visible Explorer rows grouped under explicit endpoint sections
+    /// (`Local`, `Remote: <profile>`).
+    #[allow(dead_code, reason = "consumed by Wave 4 wayland-ui explorer rendering")]
+    pub(crate) fn sectioned_rows(&self) -> Vec<LairExplorerSectionRows> {
+        let Some(view) = &self.view else {
+            return Vec::new();
+        };
+        let all_rows = self.rows();
+        let sections = view.effective_sections();
+        sections
+            .into_iter()
+            .map(|section| {
+                let rows = all_rows
+                    .iter()
+                    .filter(|row| {
+                        let lair_id = lair_node(row.id);
+                        section.lair_ids.contains(&lair_id)
+                    })
+                    .cloned()
+                    .collect();
+                LairExplorerSectionRows {
+                    endpoint: section.endpoint,
+                    label: section.label,
+                    freshness: section.freshness,
+                    rows,
+                }
+            })
+            .collect()
+    }
+
+    /// Resolves the [`EndpointId`] owning `node` in the current view.
+    #[allow(dead_code, reason = "consumed by Wave 4 wayland-ui explorer routing")]
+    pub(crate) fn endpoint_for_node(&self, node: NavigationNodeId) -> EndpointId {
+        self.view
+            .as_ref()
+            .map_or(EndpointId::Local, |view| view.endpoint_for_node(node))
     }
 
     /// The rows in view: the tree, or, while collapsed to the rail, one row
@@ -2211,10 +2261,12 @@ pub(super) mod tests {
         let other_dojo = DojoId::new();
         let splint = SplintId::new();
         NavigationExplorerView {
+            endpoint: EndpointId::Local,
             endpoint_namespace: "local".into(),
             endpoint_generation: 1,
             topology_revision: TopologyRevision::new(7),
             freshness: EndpointFreshness::Current,
+            sections: Vec::new(),
             current: Some(NavigationNodeId::Splint {
                 lair_id: lair,
                 dojo_id: dojo,

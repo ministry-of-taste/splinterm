@@ -3,17 +3,17 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use splinterm_core::{Axis, DojoId, LairId, SplintId, SplitSide};
-use splinterm_protocol::{AgentState, validate_agent_status_detail};
+use splinterm_core::{Axis, DojoId, LairId, RotateDirection, SplintId, SplitSide};
+use splinterm_protocol::{AgentState, PromptJumpDirection, validate_agent_status_detail};
 
 use super::launcher_check::LauncherStage;
 
 #[derive(Debug, Parser)]
 #[command(version, about = "Splinterm terminal client")]
 pub(in crate::app) struct Cli {
-    /// Select human output or the supported JSON machine contract.
-    #[arg(long, global = true, value_enum)]
-    pub(in crate::app) output: Option<OutputMode>,
+    /// Select human/json/ndjson output mode, or the destination file path for `preset export`.
+    #[arg(long, global = true, value_name = "OUTPUT")]
+    pub(in crate::app) output: Option<String>,
     /// Select the public machine schema major.
     #[arg(long, global = true, value_parser = clap::value_parser!(u16).range(1..))]
     pub(in crate::app) schema_major: Option<u16>,
@@ -35,6 +35,19 @@ pub(in crate::app) enum OutputMode {
     Human,
     Json,
     Ndjson,
+}
+
+impl OutputMode {
+    pub(in crate::app) fn parse_cli(value: &str) -> Result<Self, String> {
+        match value {
+            "human" => Ok(Self::Human),
+            "json" => Ok(Self::Json),
+            "ndjson" => Ok(Self::Ndjson),
+            other => Err(format!(
+                "invalid value '{other}' for '--output <OUTPUT>' [possible values: human, json, ndjson]"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -65,6 +78,43 @@ impl From<NewSplintSide> for SplitSide {
             NewSplintSide::Second => Self::Second,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(in crate::app) enum RotateDirectionArg {
+    Forward,
+    Backward,
+}
+
+impl From<RotateDirectionArg> for RotateDirection {
+    fn from(value: RotateDirectionArg) -> Self {
+        match value {
+            RotateDirectionArg::Forward => Self::Forward,
+            RotateDirectionArg::Backward => Self::Backward,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(in crate::app) enum PromptJumpDirectionArg {
+    Previous,
+    Next,
+}
+
+impl From<PromptJumpDirectionArg> for PromptJumpDirection {
+    fn from(value: PromptJumpDirectionArg) -> Self {
+        match value {
+            PromptJumpDirectionArg::Previous => Self::Previous,
+            PromptJumpDirectionArg::Next => Self::Next,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(in crate::app) enum PromptIntegrationShell {
+    Bash,
+    Zsh,
+    Fish,
 }
 
 #[derive(Debug, Subcommand)]
@@ -349,10 +399,85 @@ pub(in crate::app) enum Command {
         query: String,
         #[arg(long)]
         case_sensitive: bool,
+        /// Treat QUERY as a bounded linear-time regular expression.
+        #[arg(long)]
+        regex: bool,
         #[arg(long)]
         cursor: Option<String>,
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=64))]
         max_results: u16,
+    },
+    /// Print opt-in OSC 133 semantic prompt and OSC 7 working-directory shell integration to stdout.
+    ///
+    /// Never edits user shell rc files; eval or source the output explicitly.
+    ShellInit {
+        #[arg(value_enum)]
+        shell: PromptIntegrationShell,
+    },
+    /// Swap two tiled Splint leaves within the same Dojo.
+    Swap {
+        first_splint_id: SplintId,
+        second_splint_id: SplintId,
+    },
+    /// Rotate tiled Splint leaves within a Dojo.
+    Rotate {
+        dojo_id: DojoId,
+        #[arg(value_enum, default_value_t = RotateDirectionArg::Forward)]
+        direction: RotateDirectionArg,
+    },
+    /// Flip the split axis of a tiled Splint's immediate parent branch.
+    Transpose {
+        target_splint_id: SplintId,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
+    },
+    /// Rebalance split ratios proportionally across a Dojo's tiled tree.
+    Equalize {
+        dojo_id: DojoId,
+    },
+    /// Move a tiled Splint out of its Dojo into a new Dojo in the same Lair.
+    BreakPane {
+        splint_id: SplintId,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
+    },
+    /// Move a tiled Splint into another Dojo in the same Lair by splitting the target leaf.
+    JoinPane {
+        source_splint_id: SplintId,
+        target_splint_id: SplintId,
+        #[arg(long, value_enum, default_value_t = SplitAxis::Horizontal)]
+        axis: SplitAxis,
+        #[arg(long, value_enum, default_value_t = NewSplintSide::Second)]
+        side: NewSplintSide,
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u16).range(1..=999))]
+        ratio: u16,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
+    },
+    /// Manage floating scratchpad Splints attached to a Dojo.
+    Floating {
+        #[command(subcommand)]
+        command: FloatingCommand,
+    },
+    /// Jump to the previous or next OSC 133 semantic prompt row in a live Splint.
+    JumpPrompt {
+        splint_id: SplintId,
+        #[arg(value_enum)]
+        direction: PromptJumpDirectionArg,
+        #[arg(long)]
+        from_row_id: Option<u64>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
+    },
+    /// Retrieve the OSC 133 command output row span for a live Splint.
+    LastCommandOutput {
+        splint_id: SplintId,
+        #[arg(long)]
+        prompt_row_id: Option<u64>,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
     },
     /// Send literal UTF-8 text to one live shell (development mode only).
     Send {
@@ -619,6 +744,87 @@ pub(in crate::app) enum PresetCommand {
         /// Validate and preview without connecting to the daemon.
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Export a live Dojo or Lair topology to a static presets.toml definition.
+    ///
+    /// Pass `--output <PATH>` to write a mode 0600 file (refuses to overwrite
+    /// existing files unless `--force` is also passed).
+    Export {
+        /// Export every Dojo in this Lair.
+        #[arg(long, conflicts_with = "dojo")]
+        lair: Option<LairId>,
+        /// Export this single Dojo.
+        #[arg(long, conflicts_with = "lair")]
+        dojo: Option<DojoId>,
+        /// Explicit preset identifier (or prefix for a multi-Dojo Lair).
+        #[arg(long)]
+        name: Option<String>,
+        /// Rewrite pane working directories beneath this directory as `{cwd}`.
+        #[arg(long, value_name = "PATH")]
+        relative_to: Option<PathBuf>,
+        /// Allow overwriting an existing `--output` file.
+        #[arg(long, requires = "output")]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub(in crate::app) enum FloatingCommand {
+    /// Launch a floating scratchpad Splint attached to a Dojo.
+    Add {
+        dojo_id: DojoId,
+        /// Left coordinate in thousandths (0..=999).
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(0..=999))]
+        x: u16,
+        /// Top coordinate in thousandths (0..=999).
+        #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u16).range(0..=999))]
+        y: u16,
+        /// Width in thousandths (1..=1000).
+        #[arg(long, default_value_t = 800, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        width: u16,
+        /// Height in thousandths (1..=1000).
+        #[arg(long, default_value_t = 800, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        height: u16,
+        /// Start the floating Splint hidden.
+        #[arg(long)]
+        hidden: bool,
+        /// Optional initial title for the floating Splint.
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        /// Executable and arguments passed directly, never through a shell.
+        #[arg(last = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Toggle visibility of a floating Splint without stopping its process.
+    Toggle {
+        splint_id: SplintId,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
+    },
+    /// Update a floating Splint's normalized bounding rectangle (thousandths).
+    Rect {
+        splint_id: SplintId,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=999))]
+        x: u16,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(0..=999))]
+        y: u16,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        width: u16,
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..=1000))]
+        height: u16,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
+    },
+    /// Close an exited floating Splint.
+    Close {
+        splint_id: SplintId,
+        /// Confirm destructive topology mutation for machine output.
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_incarnation: Option<u64>,
     },
 }
 
@@ -963,5 +1169,135 @@ mod tests {
             assert!(help.contains(expected), "missing {expected:?} in {help}");
         }
         assert!(!help.contains("not enabled"), "{help}");
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "comprehensive parser matrix for all 0.4.0 CLI subcommands and flags"
+    )]
+    fn v040_cli_subcommands_and_flags_parse_cleanly() {
+        let id1 = "018f4d8c-2a18-4b31-8c2f-9e7c5de77103";
+        let id2 = "018f4d8c-2a18-4b31-8c2f-9e7c5de77104";
+
+        // preset export flags
+        let export = Cli::try_parse_from([
+            "splinterm",
+            "preset",
+            "export",
+            "--dojo",
+            id1,
+            "--relative-to",
+            "/tmp",
+            "--output",
+            "/tmp/out.toml",
+            "--force",
+        ])
+        .unwrap();
+        assert_eq!(export.output.as_deref(), Some("/tmp/out.toml"));
+        assert!(matches!(
+            export.command,
+            Some(Command::Preset {
+                command: PresetCommand::Export {
+                    lair: None,
+                    dojo: Some(_),
+                    force: true,
+                    ..
+                }
+            })
+        ));
+        // --lair and --dojo conflict; --force requires --output.
+        assert!(
+            Cli::try_parse_from([
+                "splinterm",
+                "preset",
+                "export",
+                "--lair",
+                id1,
+                "--dojo",
+                id2
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["splinterm", "preset", "export", "--force"]).is_err());
+
+        // shell-init bash|zsh|fish
+        for (shell, expected) in [
+            ("bash", PromptIntegrationShell::Bash),
+            ("zsh", PromptIntegrationShell::Zsh),
+            ("fish", PromptIntegrationShell::Fish),
+        ] {
+            let parsed = Cli::try_parse_from(["splinterm", "shell-init", shell]).unwrap();
+            assert!(matches!(
+                parsed.command,
+                Some(Command::ShellInit { shell: got }) if got == expected
+            ));
+        }
+
+        // search --regex --case-sensitive
+        let search = Cli::try_parse_from([
+            "splinterm",
+            "search",
+            id1,
+            "err.*timeout",
+            "--regex",
+            "--case-sensitive",
+        ])
+        .unwrap();
+        assert!(matches!(
+            search.command,
+            Some(Command::Search {
+                regex: true,
+                case_sensitive: true,
+                ..
+            })
+        ));
+
+        // layout surgery + floating + OSC 133 commands
+        for args in [
+            vec!["splinterm", "swap", id1, id2],
+            vec!["splinterm", "rotate", id1, "backward"],
+            vec!["splinterm", "transpose", id1],
+            vec!["splinterm", "equalize", id1],
+            vec!["splinterm", "break-pane", id1, "--name", "logs"],
+            vec!["splinterm", "join-pane", id1, id2, "--axis", "vertical"],
+            vec![
+                "splinterm",
+                "floating",
+                "add",
+                id1,
+                "--x",
+                "100",
+                "--y",
+                "100",
+                "--width",
+                "800",
+                "--height",
+                "800",
+            ],
+            vec!["splinterm", "floating", "toggle", id1],
+            vec![
+                "splinterm",
+                "floating",
+                "rect",
+                id1,
+                "--x",
+                "50",
+                "--y",
+                "50",
+                "--width",
+                "900",
+                "--height",
+                "900",
+            ],
+            vec!["splinterm", "floating", "close", id1, "--yes"],
+            vec!["splinterm", "jump-prompt", id1, "previous"],
+            vec!["splinterm", "last-command-output", id1],
+        ] {
+            assert!(
+                Cli::try_parse_from(&args).is_ok(),
+                "failed to parse {args:?}"
+            );
+        }
     }
 }

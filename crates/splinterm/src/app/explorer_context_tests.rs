@@ -130,8 +130,10 @@ fn unrelated_state() -> (TopologyManagerState, DojoId) {
             ManagedDojo {
                 identity,
                 root: dojo.root.clone(),
+                floating: Vec::new(),
                 pending_focus: None,
                 pane_tasks: HashMap::new(),
+                floating_pane_tasks: HashMap::new(),
             },
         )),
         transient_owners: HashMap::new(),

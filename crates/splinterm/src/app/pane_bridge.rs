@@ -27,13 +27,22 @@ use splinterm::{
 };
 use splinterm_core::{LayoutNode, SplintId};
 use splinterm_protocol::{
-    AccessGrant, AccessScope, CONTROL_RECLAIMED_BY_WINDOW, ControlLossReason, ControlMode,
-    ControlTransferOutcome, ErrorCode, FORCED_TAKEOVER_AGENT_PROMPT_OPEN,
+    AccessGrant, AccessScope, CONTROL_RECLAIMED_BY_WINDOW, CommandOutputSpan, ControlLossReason,
+    ControlMode, ControlTransferOutcome, ErrorCode, FORCED_TAKEOVER_AGENT_PROMPT_OPEN,
     FORCED_TAKEOVER_ALREADY_CONFIRMING, HandoffStatusPhase, LairAccessGrant, Request, Response,
-    ServerFrame, ServerLimits, SubscriptionEvent, TerminalSnapshot, TerminalUpdate,
+    SearchMode, SemanticPromptEvent, ServerFrame, ServerLimits, SubscriptionEvent,
+    TerminalNotification, TerminalSnapshot, TerminalUpdate,
     perf_trace::{PerfTraceEvent, emit_perf_trace, perf_trace_enabled},
+    sanitize_terminal_notification,
 };
 use tokio::sync::mpsc;
+
+use super::{
+    notifications::DesktopNotificationHub,
+    scrollback_editor::{
+        MAX_CAPTURE_BYTES, MAX_CAPTURE_LINES, row_plain_text, sanitize_scrollback_text,
+    },
+};
 
 pub(in crate::app) const WINDOW_UPDATE_QUEUE: usize = 4;
 pub(in crate::app) const WINDOW_COMMAND_QUEUE: usize = 64;
@@ -63,6 +72,14 @@ pub(in crate::app) enum EventAction {
         sequence: u64,
         update: TerminalUpdate,
     },
+    SemanticPrompt {
+        sequence: u64,
+        event: SemanticPromptEvent,
+    },
+    TerminalNotification {
+        sequence: u64,
+        notification: TerminalNotification,
+    },
     Resynchronize,
     Exited,
     Shutdown,
@@ -84,6 +101,16 @@ pub(in crate::app) fn classify_subscription_event(
         _ if last_sequence.checked_add(1) != Some(sequence) => EventAction::Resynchronize,
         SubscriptionEvent::Snapshot { snapshot } => EventAction::Snapshot { sequence, snapshot },
         SubscriptionEvent::Update { update } => EventAction::Update { sequence, update },
+        SubscriptionEvent::SemanticPrompt { mark, .. } => EventAction::SemanticPrompt {
+            sequence,
+            event: mark,
+        },
+        SubscriptionEvent::TerminalNotification { notification, .. } => {
+            EventAction::TerminalNotification {
+                sequence,
+                notification,
+            }
+        }
         SubscriptionEvent::ResyncRequired { .. } => EventAction::Resynchronize,
         SubscriptionEvent::HandoffStatus { .. } => EventAction::Skip { sequence },
         SubscriptionEvent::TopologyChanged { .. }
@@ -95,9 +122,7 @@ pub(in crate::app) fn classify_subscription_event(
         | SubscriptionEvent::ConsentOffered { .. }
         | SubscriptionEvent::ConsentOfferWithdrawn { .. }
         | SubscriptionEvent::ClipboardSet { .. }
-        | SubscriptionEvent::ClipboardQuery { .. }
-        | SubscriptionEvent::SemanticPrompt { .. }
-        | SubscriptionEvent::TerminalNotification { .. } => EventAction::Ignore,
+        | SubscriptionEvent::ClipboardQuery { .. } => EventAction::Ignore,
     }
 }
 
@@ -642,6 +667,9 @@ pub(in crate::app) const fn paused_during_handoff(command: &WindowCommand) -> bo
         | WindowCommand::RevokeAccess(_)
         | WindowCommand::CancelPendingAccess
         | WindowCommand::Search { .. }
+        | WindowCommand::SearchWithMode { .. }
+        | WindowCommand::JumpPrompt { .. }
+        | WindowCommand::LastCommandOutput { .. }
         | WindowCommand::CancelReclaim
         | WindowCommand::ReleaseControl => false,
     }
@@ -1667,35 +1695,109 @@ pub(in crate::app) async fn drive_controller(
                     case_sensitive,
                     cursor,
                 } => {
+                    execute_pane_search(
+                        &mut control,
+                        &outputs,
+                        splint_id,
+                        incarnation,
+                        terminal_revision,
+                        history_generation,
+                        query,
+                        case_sensitive,
+                        SearchMode::Literal,
+                        cursor,
+                    )
+                    .await?;
+                    continue;
+                }
+                WindowCommand::SearchWithMode {
+                    terminal_revision,
+                    history_generation,
+                    query,
+                    case_sensitive,
+                    mode,
+                    cursor,
+                } => {
+                    execute_pane_search(
+                        &mut control,
+                        &outputs,
+                        splint_id,
+                        incarnation,
+                        terminal_revision,
+                        history_generation,
+                        query,
+                        case_sensitive,
+                        mode,
+                        cursor,
+                    )
+                    .await?;
+                    continue;
+                }
+                WindowCommand::JumpPrompt {
+                    direction,
+                    from_row_id,
+                } => {
                     match control
-                        .request(Request::SearchScrollback {
+                        .request(Request::JumpPrompt {
                             splint_id,
-                            incarnation,
-                            terminal_revision,
-                            history_generation,
-                            query,
-                            case_sensitive,
-                            mode: splinterm_protocol::SearchMode::Literal,
-                            cursor,
-                            max_results: splinterm_protocol::MAX_SEARCH_RESULTS,
+                            incarnation: Some(incarnation),
+                            from_row_id,
+                            direction,
                         })
-                        .await?
+                        .await
                     {
-                        Response::SearchResults { page, .. } => {
+                        Ok(Response::PromptJump { row_id, .. }) => {
                             let _ = outputs
                                 .updates
-                                .send(WindowUpdate::SearchResults(page))
+                                .send(WindowUpdate::PromptJumped { row_id })
                                 .await;
                         }
-                        Response::SearchResyncRequired { .. } => {
+                        Err(error) if protocol_error(&error).is_some() => {
                             let _ = outputs
                                 .updates
-                                .send(WindowUpdate::SearchResyncRequired)
+                                .send(WindowUpdate::PromptJumped { row_id: None })
                                 .await;
-                            // As for Resynchronize: one already waiting covers it.
-                            let _ = outputs.resyncs.try_send(());
                         }
-                        _ => bail!("splinterd did not return search results"),
+                        Err(error) => return Err(error),
+                        Ok(_) => bail!("splinterd returned an unexpected JumpPrompt response"),
+                    }
+                    continue;
+                }
+                WindowCommand::LastCommandOutput { prompt_row_id } => {
+                    match control
+                        .request(Request::LastCommandOutput {
+                            splint_id,
+                            incarnation: Some(incarnation),
+                            prompt_row_id,
+                        })
+                        .await
+                    {
+                        Ok(Response::CommandOutput { span, .. }) => {
+                            let text = if let Some(span) = span {
+                                fetch_command_output_text(&mut control, splint_id, incarnation, span)
+                                    .await
+                                    .unwrap_or_default()
+                            } else {
+                                String::new()
+                            };
+                            let _ = outputs
+                                .updates
+                                .send(WindowUpdate::LastCommandOutput { span, text })
+                                .await;
+                        }
+                        Err(error) if protocol_error(&error).is_some() => {
+                            let _ = outputs
+                                .updates
+                                .send(WindowUpdate::LastCommandOutput {
+                                    span: None,
+                                    text: String::new(),
+                                })
+                                .await;
+                        }
+                        Err(error) => return Err(error),
+                        Ok(_) => {
+                            bail!("splinterd returned an unexpected LastCommandOutput response")
+                        }
                     }
                     continue;
                 }
@@ -1763,6 +1865,158 @@ pub(in crate::app) async fn drive_controller(
         outputs.handoff.connection_lost();
     }
     result
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "search request parameters mirror the protocol SearchScrollback wire frame"
+)]
+async fn execute_pane_search(
+    control: &mut Connection,
+    outputs: &ControllerOutputs,
+    splint_id: SplintId,
+    incarnation: u64,
+    terminal_revision: u64,
+    history_generation: u64,
+    query: String,
+    case_sensitive: bool,
+    mode: SearchMode,
+    cursor: Option<String>,
+) -> Result<()> {
+    match control
+        .request(Request::SearchScrollback {
+            splint_id,
+            incarnation,
+            terminal_revision,
+            history_generation,
+            query,
+            case_sensitive,
+            mode,
+            cursor,
+            max_results: splinterm_protocol::MAX_SEARCH_RESULTS,
+        })
+        .await?
+    {
+        Response::SearchResults { page, .. } => {
+            let _ = outputs
+                .updates
+                .send(WindowUpdate::SearchResults(page))
+                .await;
+        }
+        Response::SearchResyncRequired { .. } => {
+            let _ = outputs
+                .updates
+                .send(WindowUpdate::SearchResyncRequired)
+                .await;
+            let _ = outputs.resyncs.try_send(());
+        }
+        _ => bail!("splinterd did not return search results"),
+    }
+    Ok(())
+}
+
+async fn fetch_command_output_text(
+    control: &mut Connection,
+    splint_id: SplintId,
+    incarnation: u64,
+    span: CommandOutputSpan,
+) -> Result<String> {
+    let Response::Attached {
+        subscription_id,
+        snapshot,
+        ..
+    } = control
+        .request(Request::Attach {
+            splint_id,
+            incarnation: Some(incarnation),
+            scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
+        })
+        .await?
+    else {
+        bail!("splinterd did not return snapshot for command output");
+    };
+    let _ = control.request(Request::Detach { subscription_id }).await;
+    snapshot
+        .validate()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    let collect_matching = |source: &[splinterm_protocol::TerminalRow],
+                            out: &mut Vec<(u64, String)>| {
+        for row in source {
+            if let Some(row_id) = row.row_id
+                && row_id >= span.start_row_id
+                && row_id <= span.end_row_id
+            {
+                out.push((row_id, row_plain_text(row)));
+            }
+        }
+    };
+    collect_matching(&snapshot.scrollback_rows, &mut rows);
+    collect_matching(&snapshot.visible_rows, &mut rows);
+
+    let mut earliest_seen = snapshot
+        .scrollback_rows
+        .first()
+        .or_else(|| snapshot.visible_rows.first())
+        .and_then(|row| row.row_id);
+    let mut revision = snapshot.revision;
+    let history_generation = snapshot.history_generation;
+    while let Some(before) = earliest_seen {
+        if before <= span.start_row_id || rows.len() >= MAX_CAPTURE_LINES {
+            break;
+        }
+        let max_rows = splinterm_protocol::MAX_SCROLLBACK_PAGE_ROWS
+            .min(MAX_CAPTURE_LINES.saturating_sub(rows.len()).max(1));
+        match control
+            .request(Request::ScrollbackPage {
+                splint_id,
+                incarnation,
+                terminal_revision: revision,
+                history_generation,
+                before_row_id: before,
+                max_rows,
+            })
+            .await?
+        {
+            Response::ScrollbackPage { page, .. } => {
+                if page.rows.is_empty() {
+                    break;
+                }
+                earliest_seen = page.rows.first().and_then(|row| row.row_id);
+                let has_older = page.has_older;
+                collect_matching(&page.rows, &mut rows);
+                if !has_older {
+                    break;
+                }
+            }
+            Response::ScrollbackResyncRequired {
+                current_revision,
+                history_generation: current_gen,
+                ..
+            } if current_gen == history_generation && current_revision > revision => {
+                revision = current_revision;
+            }
+            _ => break,
+        }
+    }
+    rows.sort_by_key(|(row_id, _)| *row_id);
+    rows.dedup_by_key(|(row_id, _)| *row_id);
+    let joined = rows
+        .into_iter()
+        .take(MAX_CAPTURE_LINES)
+        .map(|(_, line)| line)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut sanitized = sanitize_scrollback_text(&joined);
+    if sanitized.len() > MAX_CAPTURE_BYTES {
+        let mut end = MAX_CAPTURE_BYTES;
+        while end > 0 && !sanitized.is_char_boundary(end) {
+            end -= 1;
+        }
+        sanitized.truncate(end);
+    }
+    Ok(sanitized)
 }
 
 fn forced_control_request(
@@ -1942,6 +2196,113 @@ pub(in crate::app) const fn terminal_grid_limits(
     }
 }
 
+/// Prepares a live pane whose observation subscription is pooled over one shared
+/// endpoint [`super::observation_pool::EndpointObservationPool`] connection while
+/// its controller lease stays strictly isolated on its own per-Splint connection.
+///
+/// Falls back cleanly to a dedicated observation connection if the shared pool
+/// reaches its negotiated subscription limit or rejects the attach.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "pooled pane setup takes the endpoint pool, config, image cache, and control policy"
+)]
+pub(in crate::app) async fn prepare_live_pane_pooled(
+    factory: &ConnectionFactory,
+    pool: &super::observation_pool::EndpointObservationPool,
+    config: &AppConfig,
+    splint_id: SplintId,
+    expected_incarnation: Option<u64>,
+    image_cache: SharedImageContentCache,
+    claim_control: bool,
+) -> Result<PreparedPane> {
+    let (updates, receiver) = mpsc::channel(WINDOW_UPDATE_QUEUE);
+    let Ok(attached) = pool
+        .attach_pane(splint_id, expected_incarnation, updates.clone())
+        .await
+    else {
+        return Box::pin(prepare_live_pane_at_incarnation(
+            factory,
+            config,
+            splint_id,
+            expected_incarnation,
+            image_cache,
+            claim_control,
+        ))
+        .await;
+    };
+    let incarnation = attached.snapshot.incarnation;
+    let subscription_id = attached.subscription_id;
+    let mut control = match factory.connect().await {
+        Ok(control) => control,
+        Err(error) => {
+            pool.detach_pane(subscription_id).await;
+            return Err(error);
+        }
+    };
+    if control.live_incarnation(splint_id).await? != incarnation {
+        pool.detach_pane(subscription_id).await;
+        bail!("control connection observed a different process incarnation");
+    }
+    let controller_id =
+        initial_pane_controller(factory, &mut control, splint_id, incarnation, claim_control)
+            .await?;
+    let (command_sender, commands) = mpsc::channel(WINDOW_COMMAND_QUEUE);
+    let (resync_sender, mut resyncs) = mpsc::channel(1);
+    let cancellation = tokio_util::sync::CancellationToken::new();
+    let pane_control = PaneControl {
+        updates: updates.clone(),
+        resyncs: resync_sender,
+        handoff: factory.handoff_status().clone(),
+        forces: factory.forces_in_flight().clone(),
+        osc52: factory.osc52().clone(),
+        splint_id,
+        incarnation,
+        daemon: DaemonIdentity::of(&control),
+        forced_control_transfer: factory.capabilities().forced_control_transfer,
+        resize_delay_ms: config.resize_delay_ms,
+        cancellation: cancellation.clone(),
+    };
+    let mut controller =
+        spawn_pane_controller(factory, control, commands, controller_id, pane_control);
+    let detach_on_cancel = Arc::new(AtomicBool::new(false));
+    let task_cancel = cancellation.clone();
+    let pool_clone = pool.clone();
+    let task = tokio::spawn(async move {
+        let mut controller_done = false;
+        loop {
+            tokio::select! {
+                () = task_cancel.cancelled() => {
+                    pool_clone.detach_pane(subscription_id).await;
+                    if !controller_done {
+                        let _ = (&mut controller).await;
+                    }
+                    return Ok(());
+                }
+                result = &mut controller, if !controller_done => {
+                    controller_done = true;
+                    report_pane_controller_result(splint_id, !task_cancel.is_cancelled(), result);
+                    let _ = updates.try_send(WindowUpdate::Control(false));
+                }
+                Some(()) = resyncs.recv() => {
+                    pool_clone.request_resync(subscription_id, splint_id, incarnation);
+                }
+            }
+        }
+    });
+    Ok(PreparedPane {
+        options: WindowPaneOptions {
+            snapshot: attached.snapshot,
+            terminal_grid_limits: attached.terminal_grid_limits,
+            updates: receiver,
+            commands: command_sender,
+            authority: attached.authority,
+            controlled: controller_id.is_some(),
+            image_sources: attached.image_sources,
+        },
+        task: PaneTask::new(cancellation, task, detach_on_cancel),
+    })
+}
+
 pub(in crate::app) async fn prepare_live_pane_at_incarnation(
     factory: &ConnectionFactory,
     config: &AppConfig,
@@ -1973,8 +2334,9 @@ pub(in crate::app) async fn prepare_live_pane_at_incarnation(
     let authority = load_authority_status(&mut connection, splint_id, incarnation).await?;
     let attachment = attach(&mut connection, splint_id, incarnation).await?;
     let snapshot = attachment.snapshot.clone();
-    resolve_image_contents(
+    resolve_image_contents_for_endpoint(
         factory.capabilities().image_transport,
+        Some(factory),
         &mut connection,
         &snapshot,
         &image_cache,
@@ -2024,6 +2386,8 @@ pub(in crate::app) async fn prepare_live_pane_at_incarnation(
             splint_id,
             incarnation,
             image_transport: factory.capabilities().image_transport,
+            factory: Some(factory.clone()),
+            notifications: None,
             image_cache: image_cache.clone(),
             cancellation: cancellation.clone(),
             detach_on_cancel: Arc::clone(&detach_on_cancel),
@@ -2090,8 +2454,9 @@ fn spawn_pane_subscription(
             let image_cache = image_cache.clone();
             async move {
                 let connected = factory.connect().await;
-                reattach_pane_stream(
+                reattach_pane_stream_with_factory(
                     connected,
+                    Some(&factory),
                     daemon,
                     splint_id,
                     incarnation,
@@ -2132,8 +2497,9 @@ fn ensure_image_transport(transport: ImageTransport, metadata_present: bool) -> 
     Ok(())
 }
 
-pub(in crate::app) async fn resolve_image_contents(
+pub(in crate::app) async fn resolve_image_contents_for_endpoint(
     transport: ImageTransport,
+    factory: Option<&ConnectionFactory>,
     connection: &mut Connection,
     snapshot: &TerminalSnapshot,
     cache: &SharedImageContentCache,
@@ -2145,22 +2511,25 @@ pub(in crate::app) async fn resolve_image_contents(
     let cancellation = tokio_util::sync::CancellationToken::new();
     for metadata in &images.contents {
         if !cache.contains(metadata)? {
-            let source = connection
-                .image_content_source(
-                    snapshot.splint_id,
-                    snapshot.incarnation,
-                    metadata,
-                    &cancellation,
-                )
-                .await?;
+            let source = fetch_image_source(
+                transport,
+                factory,
+                connection,
+                snapshot.splint_id,
+                snapshot.incarnation,
+                metadata,
+                &cancellation,
+            )
+            .await?;
             cache.insert_source(metadata, source)?;
         }
     }
     Ok(())
 }
 
-pub(in crate::app) async fn resolve_update_images(
+pub(in crate::app) async fn resolve_update_images_for_endpoint(
     transport: ImageTransport,
+    factory: Option<&ConnectionFactory>,
     connection: &mut Connection,
     update: &TerminalUpdate,
     splint_id: SplintId,
@@ -2174,13 +2543,55 @@ pub(in crate::app) async fn resolve_update_images(
     let cancellation = tokio_util::sync::CancellationToken::new();
     for metadata in &images.contents {
         if !cache.contains(metadata)? {
-            let source = connection
-                .image_content_source(splint_id, incarnation, metadata, &cancellation)
-                .await?;
+            let source = fetch_image_source(
+                transport,
+                factory,
+                connection,
+                splint_id,
+                incarnation,
+                metadata,
+                &cancellation,
+            )
+            .await?;
             cache.insert_source(metadata, source)?;
         }
     }
     Ok(())
+}
+
+async fn fetch_image_source(
+    transport: ImageTransport,
+    factory: Option<&ConnectionFactory>,
+    connection: &mut Connection,
+    splint_id: SplintId,
+    incarnation: u64,
+    metadata: &splinterm_protocol::ImageContentMetadata,
+    cancellation: &tokio_util::sync::CancellationToken,
+) -> Result<splinterm::automation::ImageContentSource> {
+    match transport {
+        ImageTransport::RemoteBinaryChunks => {
+            let factory = factory.ok_or_else(|| {
+                anyhow::anyhow!("remote binary-chunk image transport requires an endpoint factory")
+            })?;
+            connection
+                .image_content_source_over_stream(
+                    splint_id,
+                    incarnation,
+                    metadata,
+                    cancellation,
+                    |_transfer| async move { factory.open_remote_image_channel().await },
+                )
+                .await
+        }
+        ImageTransport::LocalTrusted => {
+            connection
+                .image_content_source(splint_id, incarnation, metadata, cancellation)
+                .await
+        }
+        ImageTransport::Unavailable => {
+            bail!("terminal image transport is unavailable for this endpoint")
+        }
+    }
 }
 
 /// Says why one of a pane's controllers failed, when it fails. stderr gets
@@ -2359,6 +2770,8 @@ pub(in crate::app) struct PaneSubscription {
     pub(in crate::app) splint_id: SplintId,
     pub(in crate::app) incarnation: u64,
     pub(in crate::app) image_transport: ImageTransport,
+    pub(in crate::app) factory: Option<ConnectionFactory>,
+    pub(in crate::app) notifications: Option<DesktopNotificationHub>,
     pub(in crate::app) image_cache: SharedImageContentCache,
     pub(in crate::app) cancellation: tokio_util::sync::CancellationToken,
     pub(in crate::app) detach_on_cancel: Arc<AtomicBool>,
@@ -2444,8 +2857,9 @@ impl PaneSubscription {
             self.incarnation,
         )
         .await?;
-        resolve_image_contents(
+        resolve_image_contents_for_endpoint(
             self.image_transport,
+            self.factory.as_ref(),
             &mut stream.connection,
             &stream.attachment.snapshot,
             &self.image_cache,
@@ -2546,12 +2960,50 @@ impl PaneSubscription {
                         }
                         EventAction::Ignore => {}
                         EventAction::Skip { sequence } => last_sequence = sequence,
+                        EventAction::SemanticPrompt { sequence, event } => {
+                            if !self
+                                .deliver_or_lag(WindowUpdate::SemanticPrompt { event })
+                                .await
+                            {
+                                return Ok(());
+                            }
+                            last_sequence = sequence;
+                        }
+                        EventAction::TerminalNotification {
+                            sequence,
+                            notification,
+                        } => {
+                            if let Some(sanitized) = sanitize_terminal_notification(
+                                &notification.title,
+                                &notification.body,
+                            ) {
+                                if let Some(hub) = &self.notifications {
+                                    let endpoint = self
+                                        .factory
+                                        .as_ref()
+                                        .map_or(splinterm::endpoint::EndpointId::Local, ConnectionFactory::endpoint_id);
+                                    hub.notify(&endpoint, self.splint_id, &sanitized);
+                                }
+                                if !self
+                                    .deliver_or_lag(WindowUpdate::TerminalNotification(sanitized))
+                                    .await
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            last_sequence = sequence;
+                        }
                         EventAction::Snapshot { sequence, snapshot } => {
                             validate_attached_snapshot(&snapshot, self.splint_id, self.incarnation)?;
                             last_revision = snapshot.revision;
-                            resolve_image_contents(
-                                self.image_transport, &mut stream.connection, &snapshot, &self.image_cache,
-                            ).await?;
+                            resolve_image_contents_for_endpoint(
+                                self.image_transport,
+                                self.factory.as_ref(),
+                                &mut stream.connection,
+                                &snapshot,
+                                &self.image_cache,
+                            )
+                            .await?;
                             let image_sources = lease_snapshot_images(&self.image_cache, &snapshot)?;
                             if !self.deliver_or_lag(WindowUpdate::Snapshot {
                                 snapshot,
@@ -2585,8 +3037,9 @@ impl PaneSubscription {
                                 );
                             }
                             last_revision = update.revision;
-                            resolve_update_images(
+                            resolve_update_images_for_endpoint(
                                 self.image_transport,
+                                self.factory.as_ref(),
                                 &mut stream.connection,
                                 &update,
                                 splint_id,
@@ -2845,8 +3298,30 @@ where
 /// Splint that is gone, a restarted daemon, and refused access or trust stop
 /// the reconnection, and an upgraded daemon leaves the pane to its handoff;
 /// any other failure is retried.
+#[cfg(test)]
 pub(in crate::app) async fn reattach_pane_stream(
     connected: Result<Connection>,
+    before: DaemonIdentity,
+    splint_id: SplintId,
+    incarnation: u64,
+    image_transport: ImageTransport,
+    image_cache: &SharedImageContentCache,
+) -> Result<StreamReconnect> {
+    reattach_pane_stream_with_factory(
+        connected,
+        None,
+        before,
+        splint_id,
+        incarnation,
+        image_transport,
+        image_cache,
+    )
+    .await
+}
+
+pub(in crate::app) async fn reattach_pane_stream_with_factory(
+    connected: Result<Connection>,
+    factory: Option<&ConnectionFactory>,
     before: DaemonIdentity,
     splint_id: SplintId,
     incarnation: u64,
@@ -2906,8 +3381,9 @@ pub(in crate::app) async fn reattach_pane_stream(
     else {
         return Ok(ended);
     };
-    resolve_image_contents(
+    resolve_image_contents_for_endpoint(
         image_transport,
+        factory,
         &mut connection,
         &attachment.snapshot,
         image_cache,

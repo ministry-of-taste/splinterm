@@ -83,6 +83,24 @@ pub enum ActionId {
     ClipboardCopy,
     ClipboardPaste,
     ClipboardSaveImage,
+    SwapPanePrev,
+    SwapPaneNext,
+    RotateDojoForward,
+    RotateDojoBackward,
+    TransposeSplit,
+    EqualizeDojo,
+    BreakPaneToDojo,
+    JoinPaneIntoDojo,
+    ToggleScratchpad,
+    NewFloatingPane,
+    CloseFloatingPane,
+    ToggleSyncInput,
+    PreviousPrompt,
+    NextPrompt,
+    CopyLastCommandOutput,
+    QuickSelectHints,
+    EditScrollback,
+    OpenRemoteTab,
 }
 
 impl ActionId {
@@ -154,6 +172,24 @@ impl ActionId {
         Self::ClipboardCopy,
         Self::ClipboardPaste,
         Self::ClipboardSaveImage,
+        Self::SwapPanePrev,
+        Self::SwapPaneNext,
+        Self::RotateDojoForward,
+        Self::RotateDojoBackward,
+        Self::TransposeSplit,
+        Self::EqualizeDojo,
+        Self::BreakPaneToDojo,
+        Self::JoinPaneIntoDojo,
+        Self::ToggleScratchpad,
+        Self::NewFloatingPane,
+        Self::CloseFloatingPane,
+        Self::ToggleSyncInput,
+        Self::PreviousPrompt,
+        Self::NextPrompt,
+        Self::CopyLastCommandOutput,
+        Self::QuickSelectHints,
+        Self::EditScrollback,
+        Self::OpenRemoteTab,
     ];
 
     #[must_use]
@@ -226,6 +262,24 @@ impl ActionId {
             Self::ClipboardCopy => "clipboard.copy",
             Self::ClipboardPaste => "clipboard.paste",
             Self::ClipboardSaveImage => "clipboard.save-image",
+            Self::SwapPanePrev => "pane.swap-prev",
+            Self::SwapPaneNext => "pane.swap-next",
+            Self::RotateDojoForward => "dojo.rotate-forward",
+            Self::RotateDojoBackward => "dojo.rotate-backward",
+            Self::TransposeSplit => "pane.transpose",
+            Self::EqualizeDojo => "dojo.equalize",
+            Self::BreakPaneToDojo => "pane.break-to-dojo",
+            Self::JoinPaneIntoDojo => "pane.join-into-dojo",
+            Self::ToggleScratchpad => "pane.scratchpad-toggle",
+            Self::NewFloatingPane => "pane.floating-new",
+            Self::CloseFloatingPane => "pane.floating-close",
+            Self::ToggleSyncInput => "pane.sync-input-toggle",
+            Self::PreviousPrompt => "history.prev-prompt",
+            Self::NextPrompt => "history.next-prompt",
+            Self::CopyLastCommandOutput => "history.copy-last-output",
+            Self::QuickSelectHints => "history.quick-select",
+            Self::EditScrollback => "history.edit-scrollback",
+            Self::OpenRemoteTab => "dojo.open-remote-tab",
         }
     }
 
@@ -703,6 +757,12 @@ const CTRL_SHIFT_NO_ALT_LOGO: ModifierPattern = ModifierPattern {
     alt: FORBIDDEN,
     logo: FORBIDDEN,
 };
+const CTRL_ALT_NO_SHIFT_LOGO: ModifierPattern = ModifierPattern {
+    ctrl: REQUIRED,
+    shift: FORBIDDEN,
+    alt: REQUIRED,
+    logo: FORBIDDEN,
+};
 const CTRL_SHIFT_ANY_ALT_LOGO: ModifierPattern = ModifierPattern {
     ctrl: REQUIRED,
     shift: REQUIRED,
@@ -1122,6 +1182,188 @@ pub fn built_in_keymap(profile: KeymapProfile) -> ResolvedKeymap {
                     ActionId::DenyControlTransfer,
                     "Ctrl+Shift+N",
                 ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('j')),
+                    KeyIdentity::Character('j'),
+                    ActionId::SwapPanePrev,
+                    "Ctrl+Shift+J",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('k')),
+                    KeyIdentity::Character('k'),
+                    ActionId::SwapPaneNext,
+                    "Ctrl+Shift+K",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('o')),
+                    KeyIdentity::Character('o'),
+                    ActionId::RotateDojoForward,
+                    "Ctrl+Shift+O",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::BracketLeft,
+                    ),
+                    KeyIdentity::BracketLeft,
+                    ActionId::RotateDojoBackward,
+                    "Ctrl+Alt+[",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('m')),
+                    KeyIdentity::Character('m'),
+                    ActionId::TransposeSplit,
+                    "Ctrl+Shift+M",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::Equal,
+                    ),
+                    KeyIdentity::Equal,
+                    ActionId::EqualizeDojo,
+                    "Ctrl+Alt+=",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::Character('b'),
+                    ),
+                    KeyIdentity::Character('b'),
+                    ActionId::BreakPaneToDojo,
+                    "Ctrl+Alt+B",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::Character('j'),
+                    ),
+                    KeyIdentity::Character('j'),
+                    ActionId::JoinPaneIntoDojo,
+                    "Ctrl+Alt+J",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('g')),
+                    KeyIdentity::Character('g'),
+                    ActionId::ToggleScratchpad,
+                    "Ctrl+Shift+G",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::Character('n'),
+                    ),
+                    KeyIdentity::Character('n'),
+                    ActionId::NewFloatingPane,
+                    "Ctrl+Alt+N",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::Character('w'),
+                    ),
+                    KeyIdentity::Character('w'),
+                    ActionId::CloseFloatingPane,
+                    "Ctrl+Alt+W",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('i')),
+                    KeyIdentity::Character('i'),
+                    ActionId::ToggleSyncInput,
+                    "Ctrl+Shift+I",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::PageUp,
+                    ),
+                    KeyIdentity::PageUp,
+                    ActionId::PreviousPrompt,
+                    "Ctrl+Alt+PageUp",
+                ),
+                built_in_binding(
+                    CTRL_ALT_NO_SHIFT_LOGO,
+                    normalized_with(
+                        ActiveModifiers {
+                            ctrl: true,
+                            alt: true,
+                            ..ActiveModifiers::default()
+                        },
+                        KeyIdentity::PageDown,
+                    ),
+                    KeyIdentity::PageDown,
+                    ActionId::NextPrompt,
+                    "Ctrl+Alt+PageDown",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('x')),
+                    KeyIdentity::Character('x'),
+                    ActionId::CopyLastCommandOutput,
+                    "Ctrl+Shift+X",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Space),
+                    KeyIdentity::Space,
+                    ActionId::QuickSelectHints,
+                    "Ctrl+Shift+Space",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('e')),
+                    KeyIdentity::Character('e'),
+                    ActionId::EditScrollback,
+                    "Ctrl+Shift+E",
+                ),
+                built_in_binding(
+                    CTRL_SHIFT_NO_ALT_LOGO,
+                    normalized(true, true, KeyIdentity::Character('h')),
+                    KeyIdentity::Character('h'),
+                    ActionId::OpenRemoteTab,
+                    "Ctrl+Shift+H",
+                ),
             ],
         },
         KeymapProfile::OmarchyTmux => {
@@ -1423,6 +1665,96 @@ pub fn built_in_keymap(profile: KeymapProfile) -> ResolvedKeymap {
                         direct(true, true, true, KeyIdentity::Down),
                         ActionId::ResizePaneDownFive,
                         "Ctrl+Alt+Shift+Down",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('j')),
+                        ActionId::SwapPanePrev,
+                        "Prefix Shift+J",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('l')),
+                        ActionId::SwapPaneNext,
+                        "Prefix Shift+L",
+                    ),
+                    omarchy_binding(
+                        prefixed(true, false, KeyIdentity::Character('o')),
+                        ActionId::RotateDojoForward,
+                        "Prefix Ctrl+O",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('e')),
+                        ActionId::RotateDojoBackward,
+                        "Prefix Shift+E",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Character('t')),
+                        ActionId::TransposeSplit,
+                        "Prefix T",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Equal),
+                        ActionId::EqualizeDojo,
+                        "Prefix =",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('b')),
+                        ActionId::BreakPaneToDojo,
+                        "Prefix Shift+B",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Character('j')),
+                        ActionId::JoinPaneIntoDojo,
+                        "Prefix J",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Character('g')),
+                        ActionId::ToggleScratchpad,
+                        "Prefix G",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('g')),
+                        ActionId::NewFloatingPane,
+                        "Prefix Shift+G",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('w')),
+                        ActionId::CloseFloatingPane,
+                        "Prefix Shift+W",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Character('y')),
+                        ActionId::ToggleSyncInput,
+                        "Prefix Y",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Up),
+                        ActionId::PreviousPrompt,
+                        "Prefix Up",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Down),
+                        ActionId::NextPrompt,
+                        "Prefix Down",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('y')),
+                        ActionId::CopyLastCommandOutput,
+                        "Prefix Shift+Y",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Space),
+                        ActionId::QuickSelectHints,
+                        "Prefix Space",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, false, KeyIdentity::Character('e')),
+                        ActionId::EditScrollback,
+                        "Prefix E",
+                    ),
+                    omarchy_binding(
+                        prefixed(false, true, KeyIdentity::Character('h')),
+                        ActionId::OpenRemoteTab,
+                        "Prefix Shift+H",
                     ),
                 ],
             );

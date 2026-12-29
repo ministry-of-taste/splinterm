@@ -15,8 +15,9 @@ use splinterm::{
     config::{AppConfig, load_default},
     endpoint::ConnectionFactory,
     preset::{
-        DojoLaunchSpec, PresetCatalog, PresetCompileContext, PresetLayoutLaunch, PresetOrientation,
-        PresetWorkflow,
+        DojoLaunchSpec, PresetCatalog, PresetCompileContext, PresetExportOptions,
+        PresetLayoutLaunch, PresetOrientation, PresetWorkflow, export_dojo_preset,
+        export_lair_preset,
     },
 };
 
@@ -130,7 +131,126 @@ pub(in crate::app) fn run_preset_command(command: PresetCommand) -> Result<()> {
             }
             Ok(())
         }
+        PresetCommand::Export { .. } => {
+            bail!("preset export must be routed through the daemon");
+        }
     }
+}
+
+/// Exports a live Dojo or Lair from the daemon topology to stdout or a `0o600`
+/// no-clobber file (`--force` to overwrite).
+pub(in crate::app) async fn export_preset(
+    lair: Option<LairId>,
+    dojo: Option<DojoId>,
+    name: Option<String>,
+    relative_to: Option<PathBuf>,
+    output: Option<PathBuf>,
+    force: bool,
+    factory: &ConnectionFactory,
+) -> Result<()> {
+    let resolved_relative_to = match relative_to {
+        Some(path) if path.is_absolute() => Some(path),
+        Some(path) => Some(
+            env::current_dir()
+                .context("read current directory for --relative-to")?
+                .join(path),
+        ),
+        None => None,
+    };
+    let mut connection = factory.connect().await?;
+    let Response::Topology { snapshot } = connection.request(Request::InspectTopology).await?
+    else {
+        bail!("splinterd did not return topology for preset export");
+    };
+    snapshot
+        .validate()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+
+    let options = PresetExportOptions {
+        preset_name: name.as_deref(),
+        display_name: None,
+        relative_to: resolved_relative_to.as_deref(),
+    };
+    let rendered = if let Some(lair_id) = lair {
+        let target_lair = snapshot
+            .topology
+            .find_lair(lair_id)
+            .with_context(|| format!("Lair {lair_id} was not found"))?;
+        export_lair_preset(target_lair, &options)?
+    } else {
+        let dojo_id = match dojo {
+            Some(dojo_id) => dojo_id,
+            None => {
+                if let Some((_, dojo_id, _)) = environment_topology_hints()? {
+                    dojo_id
+                } else {
+                    let Response::GraphicalFocus {
+                        focused_splint_id: Some(splint_id),
+                        ..
+                    } = connection.request(Request::ReadGraphicalFocus).await?
+                    else {
+                        bail!(
+                            "specify --dojo <DOJO_ID> or --lair <LAIR_ID>, or run inside a managed Splint"
+                        );
+                    };
+                    let (_, dojo_id, _) = locate_splint(&snapshot, splint_id)
+                        .context("focused Splint is absent from current topology")?;
+                    dojo_id
+                }
+            }
+        };
+        let target_dojo = snapshot
+            .topology
+            .lairs()
+            .flat_map(|lair| &lair.dojos)
+            .find(|candidate| candidate.id == dojo_id)
+            .with_context(|| format!("Dojo {dojo_id} was not found"))?;
+        export_dojo_preset(target_dojo, &options)?
+    };
+
+    if let Some(path) = output {
+        write_exported_preset_file(&path, &rendered, force)?;
+        println!("Exported preset to {}", path.display());
+    } else {
+        print!("{rendered}");
+    }
+    Ok(())
+}
+
+fn write_exported_preset_file(path: &Path, content: &str, force: bool) -> Result<()> {
+    use std::{
+        fs::OpenOptions,
+        io::Write as _,
+        os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    };
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("create preset output directory {}", parent.display()))?;
+    }
+    let mut opts = OpenOptions::new();
+    opts.write(true).mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    if force {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    let mut file = opts.open(path).with_context(|| {
+        if force {
+            format!("open preset export destination {}", path.display())
+        } else {
+            format!(
+                "refuse to overwrite existing preset file {} (pass --force to replace)",
+                path.display()
+            )
+        }
+    })?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .with_context(|| format!("set 0600 permissions on {}", path.display()))?;
+    file.write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("write exported preset {}", path.display()))
 }
 
 fn wire_layout(layout: PresetLayoutLaunch) -> WirePresetLayoutLaunch {

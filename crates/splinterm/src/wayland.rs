@@ -2536,7 +2536,13 @@ impl PaneView {
             } else {
                 BackgroundUpdateImpact::NONE
             }),
-            WindowUpdate::Theme(_) | WindowUpdate::Font(_) => Ok(BackgroundUpdateImpact::NONE),
+            WindowUpdate::Theme(_)
+            | WindowUpdate::Font(_)
+            // Wave 4 wayland-ui will handle semantic prompts, command output, and notifications.
+            | WindowUpdate::PromptJumped { .. }
+            | WindowUpdate::LastCommandOutput { .. }
+            | WindowUpdate::SemanticPrompt { .. }
+            | WindowUpdate::TerminalNotification(_) => Ok(BackgroundUpdateImpact::NONE),
             WindowUpdate::InputDropped => {
                 eprintln!("splinterm: {INPUT_DROPPED_NOTICE}");
                 Ok(BackgroundUpdateImpact::NONE)
@@ -11857,7 +11863,13 @@ impl App {
                     self.presentation.full_redraw = true;
                     changed = true;
                 }
-                WindowTopologyUpdate::LairExplorerInvalidated => {}
+                WindowTopologyUpdate::LairExplorerInvalidated
+                // Wave 4 wayland-ui will handle mixed-endpoint, floating, remote status, and editor updates.
+                | WindowTopologyUpdate::Endpoint { .. }
+                | WindowTopologyUpdate::FloatingUpdated { .. }
+                | WindowTopologyUpdate::RemoteStatus { .. }
+                | WindowTopologyUpdate::RemoteTabPending { .. }
+                | WindowTopologyUpdate::ScrollbackEditorFailed(_) => {}
                 WindowTopologyUpdate::AgentStatus(status) => {
                     if self.apply_window_agent_status(status) {
                         self.presentation.full_redraw = true;
@@ -12782,6 +12794,11 @@ impl App {
                         return Ok(());
                     }
                 }
+                // Wave 4 wayland-ui will handle semantic prompts, command output, and notifications.
+                WindowUpdate::PromptJumped { .. }
+                | WindowUpdate::LastCommandOutput { .. }
+                | WindowUpdate::SemanticPrompt { .. }
+                | WindowUpdate::TerminalNotification(_) => {}
             }
         }
         if focused_stream_lost {

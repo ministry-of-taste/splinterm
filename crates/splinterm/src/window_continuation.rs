@@ -91,13 +91,14 @@ use rustix::{
     net::RecvFlags,
 };
 use splinterm_protocol::{
-    ClientFrame, ClientRole, ErrorCode, PROTOCOL_VERSION, ProtocolError, Request, Response,
-    ServerFrame, encode_frame,
+    ClientFrame, ClientRole, ErrorCode, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    ProtocolError, Request, Response, ServerFrame, encode_frame,
     handoff_outcome::{HandoffOutcome, HandoffOutcomeKind},
     handoff_prepare::{
         HandoffDescriptorError, HandoffPrepareDescriptors, ReceivedBytes, accept_handoff_prepare,
         recv_with_descriptors,
     },
+    protocol_version_supported,
     window_resume::{
         WindowResumeRecord, WindowResumeTab, seal_window_resume_record, valid_app_id,
         window_resume_arguments,
@@ -275,7 +276,7 @@ impl AnchorConnection {
         };
         anchor
             .write(&ClientFrame::Hello {
-                minimum_version: PROTOCOL_VERSION,
+                minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                 maximum_version: PROTOCOL_VERSION,
                 role: ClientRole::TrustedUi,
                 handoff_window: true,
@@ -292,7 +293,7 @@ impl AnchorConnection {
                 version,
                 daemon_generation,
                 ..
-            } if version == PROTOCOL_VERSION && daemon_generation != 0 => {
+            } if protocol_version_supported(version) && daemon_generation != 0 => {
                 anchor.daemon_generation = daemon_generation;
                 Ok(anchor)
             }

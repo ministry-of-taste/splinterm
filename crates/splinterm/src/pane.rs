@@ -5,9 +5,223 @@
 //! daemon topology or another client's focus.
 
 use anyhow::{Result, bail};
-use splinterm_core::{Axis, LayoutNode, SplintId, SplitRatio};
+use splinterm_core::{Axis, FloatingRect, FloatingSplint, LayoutNode, SplintId, SplitRatio};
 
 use crate::geometry::Rect;
+
+/// Balanced split ratio (500/1000) used when equalizing a branch divider.
+pub const EQUALIZE_SPLIT_RATIO: u16 = 500;
+
+/// Z-ordered pixel geometry for one visible floating scratchpad pane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FloatingPaneGeometry {
+    pub splint_id: SplintId,
+    /// Terminal content rectangle; input, selection, IME, and PTY sizing use this.
+    pub rect: Rect,
+    /// Complete floating frame allocation (including border/chrome inset).
+    pub allocation: Rect,
+    /// Normalized floating rectangle in thousandths of the Dojo area.
+    pub normalized: FloatingRect,
+    /// Zero-based z-order (higher values render and hit-test above lower ones).
+    pub z_order: usize,
+}
+
+/// Result of hit-testing a pointer position across floating and tiled panes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PaneHit {
+    Floating(SplintId),
+    Tiled(SplintId),
+}
+
+/// Computed z-ordered pixel layout for all visible floating panes in one Dojo.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FloatingPaneLayout {
+    /// Visible floating panes ordered bottom-to-top by z-order.
+    pub panes: Vec<FloatingPaneGeometry>,
+    /// The complete Dojo viewport area the floating rectangles were resolved against.
+    pub area: Rect,
+}
+
+impl FloatingPaneLayout {
+    /// Resolves visible floating Splints from normalized thousandths into clamped
+    /// pixel rectangles ordered bottom-to-top by slice order (`z_order`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `area` is empty, minimum dimensions are zero, or
+    /// arithmetic overflows.
+    pub fn compute(
+        floating: &[FloatingSplint],
+        area: Rect,
+        frame_vertical: u32,
+        frame_horizontal: u32,
+        minimum_width: u32,
+        minimum_height: u32,
+    ) -> Result<Self> {
+        if area.width == 0 || area.height == 0 {
+            bail!("floating pane area must be nonempty");
+        }
+        if minimum_width == 0 || minimum_height == 0 {
+            bail!("minimum floating pane dimensions must be nonzero");
+        }
+        let chrome_w = frame_vertical
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("floating frame width overflow"))?;
+        let chrome_h = frame_horizontal
+            .checked_mul(2)
+            .ok_or_else(|| anyhow::anyhow!("floating frame height overflow"))?;
+        let min_alloc_w = minimum_width
+            .checked_add(chrome_w)
+            .ok_or_else(|| anyhow::anyhow!("floating minimum width overflow"))?;
+        let min_alloc_h = minimum_height
+            .checked_add(chrome_h)
+            .ok_or_else(|| anyhow::anyhow!("floating minimum height overflow"))?;
+
+        let mut panes = Vec::new();
+        for item in floating.iter().filter(|item| item.visible) {
+            if min_alloc_w > area.width || min_alloc_h > area.height {
+                bail!("surface cannot fit floating pane at its minimum dimensions");
+            }
+            let raw_w = u32::try_from(u64::from(area.width) * u64::from(item.rect.width()) / 1000)?;
+            let raw_h =
+                u32::try_from(u64::from(area.height) * u64::from(item.rect.height()) / 1000)?;
+            let alloc_w = raw_w.clamp(min_alloc_w, area.width);
+            let alloc_h = raw_h.clamp(min_alloc_h, area.height);
+
+            let max_offset_x = area.width - alloc_w;
+            let max_offset_y = area.height - alloc_h;
+            let raw_offset_x =
+                u32::try_from(u64::from(area.width) * u64::from(item.rect.x()) / 1000)?;
+            let raw_offset_y =
+                u32::try_from(u64::from(area.height) * u64::from(item.rect.y()) / 1000)?;
+            let offset_x = raw_offset_x.min(max_offset_x);
+            let offset_y = raw_offset_y.min(max_offset_y);
+
+            let allocation = Rect {
+                x: area
+                    .x
+                    .checked_add(offset_x)
+                    .ok_or_else(|| anyhow::anyhow!("floating pane x overflow"))?,
+                y: area
+                    .y
+                    .checked_add(offset_y)
+                    .ok_or_else(|| anyhow::anyhow!("floating pane y overflow"))?,
+                width: alloc_w,
+                height: alloc_h,
+            };
+            let rect = if frame_vertical > 0 && frame_horizontal > 0 {
+                inset_frame(allocation, frame_vertical, frame_horizontal)?
+            } else {
+                Rect {
+                    x: allocation
+                        .x
+                        .checked_add(frame_vertical)
+                        .ok_or_else(|| anyhow::anyhow!("floating pane content x overflow"))?,
+                    y: allocation
+                        .y
+                        .checked_add(frame_horizontal)
+                        .ok_or_else(|| anyhow::anyhow!("floating pane content y overflow"))?,
+                    width: allocation.width - chrome_w,
+                    height: allocation.height - chrome_h,
+                }
+            };
+            let z_order = panes.len();
+            panes.push(FloatingPaneGeometry {
+                splint_id: item.splint.id,
+                rect,
+                allocation,
+                normalized: item.rect,
+                z_order,
+            });
+        }
+
+        Ok(Self { panes, area })
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.panes.is_empty()
+    }
+
+    #[must_use]
+    pub fn rect(&self, splint_id: SplintId) -> Option<Rect> {
+        self.panes
+            .iter()
+            .find(|pane| pane.splint_id == splint_id)
+            .map(|pane| pane.rect)
+    }
+
+    #[must_use]
+    pub fn geometry(&self, splint_id: SplintId) -> Option<FloatingPaneGeometry> {
+        self.panes
+            .iter()
+            .find(|pane| pane.splint_id == splint_id)
+            .copied()
+    }
+
+    /// Returns the topmost visible floating pane whose allocation contains `position`.
+    #[must_use]
+    pub fn hit_test_geometry(&self, position: (f64, f64)) -> Option<FloatingPaneGeometry> {
+        if !position.0.is_finite() || !position.1.is_finite() {
+            return None;
+        }
+        self.panes
+            .iter()
+            .rev()
+            .find(|pane| rect_contains_point(pane.allocation, position))
+            .copied()
+    }
+
+    /// Returns the topmost visible floating Splint ID under `position`.
+    #[must_use]
+    pub fn hit_test(&self, position: (f64, f64)) -> Option<SplintId> {
+        self.hit_test_geometry(position).map(|pane| pane.splint_id)
+    }
+
+    /// Hit-tests floating panes first (topmost z-order wins), falling back to tiled panes.
+    #[must_use]
+    pub fn pane_at(&self, tiled: &PaneLayout, position: (f64, f64)) -> Option<PaneHit> {
+        if let Some(floating) = self.hit_test(position) {
+            return Some(PaneHit::Floating(floating));
+        }
+        tiled.pane_at(position).map(PaneHit::Tiled)
+    }
+}
+
+/// Converts a pixel allocation rectangle inside `area` back into a normalized
+/// [`FloatingRect`] in thousandths (`0..=1000`), clamping within bounds.
+#[must_use]
+pub fn floating_rect_from_pixels(allocation: Rect, area: Rect) -> Option<FloatingRect> {
+    if area.width == 0 || area.height == 0 || allocation.width == 0 || allocation.height == 0 {
+        return None;
+    }
+    let rel_x = allocation.x.saturating_sub(area.x).min(area.width - 1);
+    let rel_y = allocation.y.saturating_sub(area.y).min(area.height - 1);
+    let clamped_w = allocation.width.min(area.width - rel_x);
+    let clamped_h = allocation.height.min(area.height - rel_y);
+    let x = u16::try_from((u64::from(rel_x) * 1000 / u64::from(area.width)).min(999)).ok()?;
+    let y = u16::try_from((u64::from(rel_y) * 1000 / u64::from(area.height)).min(999)).ok()?;
+    let max_w = FloatingRect::SCALE - x;
+    let max_h = FloatingRect::SCALE - y;
+    let width = u16::try_from(
+        (u64::from(clamped_w) * 1000 / u64::from(area.width)).clamp(1, u64::from(max_w)),
+    )
+    .ok()?;
+    let height = u16::try_from(
+        (u64::from(clamped_h) * 1000 / u64::from(area.height)).clamp(1, u64::from(max_h)),
+    )
+    .ok()?;
+    FloatingRect::new(x, y, width, height).ok()
+}
+
+fn rect_contains_point(rect: Rect, position: (f64, f64)) -> bool {
+    let x = f64::from(rect.x);
+    let y = f64::from(rect.y);
+    position.0 >= x
+        && position.1 >= y
+        && position.0 < x + f64::from(rect.width)
+        && position.1 < y + f64::from(rect.height)
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PaneGeometry {
@@ -516,6 +730,38 @@ impl PaneLayout {
             .map(|(_, _, id)| id)
     }
 
+    /// Returns the tiled Splint ID whose allocation contains `position`.
+    #[must_use]
+    pub fn pane_at(&self, position: (f64, f64)) -> Option<SplintId> {
+        if !position.0.is_finite() || !position.1.is_finite() {
+            return None;
+        }
+        self.panes
+            .iter()
+            .find(|pane| rect_contains_point(pane.allocation, position))
+            .map(|pane| pane.splint_id)
+    }
+
+    /// Resolves a double-click on a draggable divider into the split and its
+    /// equalized 500/1000 ratio, returning `None` if no divider was hit or if
+    /// equalizing would violate the minimum pane dimensions.
+    #[must_use]
+    pub fn divider_double_click_equalize(
+        &self,
+        position: (f64, f64),
+        hit_slop: u32,
+        minimum_width: u32,
+        minimum_height: u32,
+    ) -> Option<(PaneSplit, SplitRatio)> {
+        let split = self.split_at(position, hit_slop)?;
+        let minimum_extent = match split.axis {
+            Axis::Horizontal => minimum_width,
+            Axis::Vertical => minimum_height,
+        };
+        let ratio = equalize_split_ratio(split, minimum_extent)?;
+        Some((split, ratio))
+    }
+
     /// Finds the closest branch boundary under a pointer-sized hit lane.
     #[must_use]
     pub fn split_at(&self, position: (f64, f64), hit_slop: u32) -> Option<PaneSplit> {
@@ -563,6 +809,24 @@ impl PaneLayout {
             })
             .map(|(_, _, split)| split)
     }
+}
+
+/// Computes the equalized 500/1000 split ratio for `split` when both sides
+/// still fit `minimum_extent`.
+#[must_use]
+pub fn equalize_split_ratio(split: PaneSplit, minimum_extent: u32) -> Option<SplitRatio> {
+    let extent = match split.axis {
+        Axis::Horizontal => split.area.width,
+        Axis::Vertical => split.area.height,
+    };
+    let available = extent.checked_sub(split.separator)?;
+    let first =
+        u32::try_from(u64::from(available) * u64::from(EQUALIZE_SPLIT_RATIO) / 1000).ok()?;
+    let second = available.checked_sub(first)?;
+    if first < minimum_extent || second < minimum_extent {
+        return None;
+    }
+    SplitRatio::new(EQUALIZE_SPLIT_RATIO).ok()
 }
 
 #[must_use]
@@ -2655,6 +2919,133 @@ mod tests {
                 width: 921,
                 height: 990,
             })
+        );
+    }
+
+    #[test]
+    fn floating_layout_resolves_z_order_clamps_bounds_and_hits_above_tiled() {
+        let area = Rect {
+            x: 10,
+            y: 20,
+            width: 1000,
+            height: 800,
+        };
+        let (left_node, left_id) = leaf();
+        let (right_node, right_id) = leaf();
+        let tree = LayoutNode::Branch {
+            axis: Axis::Horizontal,
+            ratio: SplitRatio::new(300).unwrap(),
+            first: Box::new(left_node),
+            second: Box::new(right_node),
+        };
+        let tiled = PaneLayout::compute(&tree, area, 2, 40, 40).unwrap();
+
+        let bottom_splint = Splint::shell(PathBuf::from("/tmp"));
+        let hidden_splint = Splint::shell(PathBuf::from("/tmp"));
+        let top_splint = Splint::shell(PathBuf::from("/tmp"));
+        let bottom_id = bottom_splint.id;
+        let top_id = top_splint.id;
+
+        let floating = vec![
+            FloatingSplint::new(
+                bottom_splint,
+                true,
+                FloatingRect::new(100, 100, 500, 500).unwrap(),
+            ),
+            FloatingSplint::new(
+                hidden_splint,
+                false,
+                FloatingRect::new(0, 0, 1000, 1000).unwrap(),
+            ),
+            FloatingSplint::new(
+                top_splint,
+                true,
+                FloatingRect::new(300, 200, 400, 400).unwrap(),
+            ),
+        ];
+
+        let layout = FloatingPaneLayout::compute(&floating, area, 4, 4, 40, 40).unwrap();
+        assert_eq!(layout.panes.len(), 2);
+        assert_eq!(layout.panes[0].splint_id, bottom_id);
+        assert_eq!(layout.panes[0].z_order, 0);
+        assert_eq!(
+            layout.panes[0].allocation,
+            Rect {
+                x: 110,
+                y: 100,
+                width: 500,
+                height: 400,
+            }
+        );
+        assert_eq!(
+            layout.panes[0].rect,
+            Rect {
+                x: 114,
+                y: 104,
+                width: 492,
+                height: 392,
+            }
+        );
+        assert_eq!(layout.panes[1].splint_id, top_id);
+        assert_eq!(layout.panes[1].z_order, 1);
+
+        // Overlap region hits the topmost floating pane, not the lower floating pane or tiled pane.
+        assert_eq!(
+            layout.pane_at(&tiled, (400.0, 300.0)),
+            Some(PaneHit::Floating(top_id))
+        );
+        // Bottom floating pane exposed region hits bottom floating pane above tiled.
+        assert_eq!(
+            layout.pane_at(&tiled, (150.0, 150.0)),
+            Some(PaneHit::Floating(bottom_id))
+        );
+        // Outside all floating panes falls back to tiled panes.
+        assert_eq!(
+            layout.pane_at(&tiled, (20.0, 30.0)),
+            Some(PaneHit::Tiled(left_id))
+        );
+        assert_eq!(
+            layout.pane_at(&tiled, (950.0, 750.0)),
+            Some(PaneHit::Tiled(right_id))
+        );
+        // Round-trip pixel-to-normalized conversion stays bounded.
+        let round_trip = floating_rect_from_pixels(layout.panes[0].allocation, area).unwrap();
+        assert_eq!(round_trip, FloatingRect::new(100, 100, 500, 500).unwrap());
+    }
+
+    #[test]
+    fn divider_double_click_equalizes_hit_split_to_500() {
+        let area = Rect {
+            x: 0,
+            y: 0,
+            width: 1002,
+            height: 600,
+        };
+        let (left_node, left_id) = leaf();
+        let (right_node, _) = leaf();
+        let tree = LayoutNode::Branch {
+            axis: Axis::Horizontal,
+            ratio: SplitRatio::new(250).unwrap(),
+            first: Box::new(left_node),
+            second: Box::new(right_node),
+        };
+        let layout = PaneLayout::compute(&tree, area, 2, 100, 100).unwrap();
+        let (split, ratio) = layout
+            .divider_double_click_equalize((251.0, 300.0), 6, 100, 100)
+            .expect("divider hit");
+        assert_eq!(split.target, left_id);
+        assert_eq!(ratio.get(), EQUALIZE_SPLIT_RATIO);
+        // Away from divider returns None.
+        assert!(
+            layout
+                .divider_double_click_equalize((50.0, 300.0), 6, 100, 100)
+                .is_none()
+        );
+        // Minimum exceeding half refuses equalize.
+        assert!(
+            layout
+                .divider_double_click_equalize((251.0, 300.0), 6, 600, 100)
+                .is_none()
         );
     }
 }
