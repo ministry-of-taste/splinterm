@@ -830,6 +830,7 @@ impl WaylandSession {
         let event_loop: EventLoop<App> = EventLoop::try_new().context("create event loop")?;
         WaylandSource::new(connection.clone(), event_queue)
             .insert(event_loop.handle())
+            .map_err(|error| error.error)
             .context("register Wayland source")?;
         let (update_ping, update_ping_source) = make_ping().context("create update wake source")?;
         event_loop

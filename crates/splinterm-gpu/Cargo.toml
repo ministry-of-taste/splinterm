@@ -11,7 +11,7 @@ repository.workspace = true
 bytemuck.workspace = true
 raw-window-handle.workspace = true
 thiserror.workspace = true
-wayland-client.workspace = true
+wayland-client = { workspace = true, features = ["system"] }
 wgpu.workspace = true
 
 [lints.rust]
