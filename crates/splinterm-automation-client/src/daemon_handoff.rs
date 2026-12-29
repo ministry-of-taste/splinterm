@@ -152,7 +152,7 @@ impl Connection {
         D: FnOnce(HandoffDecisionPrompt) -> F,
         F: Future<Output = HandoffDecision>,
     {
-        if !self.trusted_ui {
+        if self.role != splinterm_protocol::ClientRole::TrustedUi {
             bail!("a daemon handoff requires the trusted local client connection");
         }
         let request_id = self.reserve_request_id()?;
