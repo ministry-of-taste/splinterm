@@ -8,9 +8,10 @@ mod checkpoint;
 mod keyboard;
 
 pub use checkpoint::{
-    CheckpointError, MAX_IMAGE_STATE_CHECKPOINT_BYTES, MAX_TERMINAL_CHECKPOINT_BYTES,
+    CHECKPOINT_SCHEMA_MAX, CHECKPOINT_SCHEMA_MIN, CheckpointError,
+    MAX_IMAGE_STATE_CHECKPOINT_BYTES, MAX_TERMINAL_CHECKPOINT_BYTES,
     MAX_TERMINAL_STATE_CHECKPOINT_BYTES, TERMINAL_CHECKPOINT_SCHEMA_V1,
-    TERMINAL_CHECKPOINT_SCHEMA_V2,
+    TERMINAL_CHECKPOINT_SCHEMA_V2, TERMINAL_CHECKPOINT_SCHEMA_V3,
 };
 
 use std::{
@@ -25,12 +26,14 @@ use crate::{
     CommandOutputSpan, ComposedTable, Coordinate, Cursor, CursorSnapshot, Dimensions, Grid,
     Hyperlink, HyperlinkId, ImageAlphaMode, ImageContent, ImageContentId, ImageErasePolicy,
     ImageError, ImageMetrics, ImagePlacement, ImagePlacementId, ImagePlane, ImageRetention,
-    ImageSourceFormat, MouseTracking, NewImageContent, NewImagePlacement, NewImagePlacementOptions,
-    OSC8_MAX_ENTRIES, OSC52_MAX_BYTES, PixelRect, PixelSize, ProgressReport, ReplyTerminator,
-    ResnapshotRequired, RowSnapshot, ScrollDirection, ScrollRegion, ScrollbackSnapshot,
-    SearchMatch, SearchPage, SemanticPromptEvent, SemanticPromptState, SemanticPromptZone,
-    SharedKittyUploadBudget, SnapshotRequest, TerminalConfig, TerminalDamage, TerminalEvent,
-    TerminalModes, TerminalRevision, TerminalSnapshot, TerminalUpdate, UnderlineStyle, UpdateBatch,
+    ImageSourceFormat, MAX_SEARCH_PREVIEW_BYTES, MAX_SEARCH_QUERY_BYTES,
+    MAX_SEARCH_REGEX_SIZE_BYTES, MAX_SEARCH_RESULTS, MouseTracking, NewImageContent,
+    NewImagePlacement, NewImagePlacementOptions, OSC8_MAX_ENTRIES, OSC52_MAX_BYTES, PixelRect,
+    PixelSize, ProgressReport, ReplyTerminator, ResnapshotRequired, RowSnapshot, ScrollDirection,
+    ScrollRegion, ScrollbackSnapshot, SearchError, SearchMatch, SearchMode, SearchPage,
+    SemanticPromptEvent, SemanticPromptState, SemanticPromptZone, SharedKittyUploadBudget,
+    SnapshotRequest, TerminalConfig, TerminalDamage, TerminalEvent, TerminalModes,
+    TerminalRevision, TerminalSnapshot, TerminalUpdate, UnderlineStyle, UpdateBatch,
     WorkingDirectory,
     hyperlink::{HyperlinkTable, Osc8Action, parse_osc8},
     image::{
@@ -932,22 +935,100 @@ impl Terminal {
         maximum_results: usize,
         deadline: Duration,
     ) -> SearchPage {
-        let from = from.into();
-        let (skip_rows, before_row_id) = match from {
-            crate::SearchFrom::Offset(skip_rows) => (skip_rows, None),
-            crate::SearchFrom::BeforeRow(row_id) => (0, Some(row_id)),
-        };
         let needle = if case_sensitive {
             query.to_owned()
         } else {
             query.to_lowercase()
         };
+        let row_search = RowSearch::literal(needle, case_sensitive);
+        self.search_normal_inner(row_search, from.into(), maximum_results, deadline)
+    }
+
+    /// Searches retained normal-screen rows newest-first using literal or bounded
+    /// regular expression matching (`regex-lite`, linear time, 256 KiB size cap).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::EmptyQuery`], [`SearchError::QueryTooLong`], or
+    /// [`SearchError::InvalidRegex`] when the query fails validation or exceeds
+    /// [`MAX_SEARCH_REGEX_SIZE_BYTES`].
+    pub fn search_normal_with_mode(
+        &self,
+        query: &str,
+        mode: SearchMode,
+        case_sensitive: bool,
+        from: impl Into<crate::SearchFrom>,
+        maximum_results: usize,
+        deadline: Duration,
+    ) -> Result<SearchPage, SearchError> {
+        if query.is_empty() {
+            return Err(SearchError::EmptyQuery);
+        }
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(SearchError::QueryTooLong);
+        }
+        let row_search = match mode {
+            SearchMode::Literal => {
+                let needle = if case_sensitive {
+                    query.to_owned()
+                } else {
+                    query.to_lowercase()
+                };
+                RowSearch::literal(needle, case_sensitive)
+            }
+            SearchMode::Regex => {
+                let regex = regex_lite::RegexBuilder::new(query)
+                    .case_insensitive(!case_sensitive)
+                    .size_limit(MAX_SEARCH_REGEX_SIZE_BYTES)
+                    .nest_limit(64)
+                    .build()
+                    .map_err(|error| SearchError::InvalidRegex(error.to_string()))?;
+                RowSearch::regex(regex)
+            }
+        };
+        Ok(self.search_normal_inner(
+            row_search,
+            from.into(),
+            maximum_results.min(MAX_SEARCH_RESULTS),
+            deadline,
+        ))
+    }
+
+    fn search_normal_inner(
+        &self,
+        mut row_search: RowSearch,
+        from: crate::SearchFrom,
+        maximum_results: usize,
+        deadline: Duration,
+    ) -> SearchPage {
+        let (skip_rows, before_row_id) = match from {
+            crate::SearchFrom::Offset(skip_rows) => (skip_rows, None),
+            crate::SearchFrom::BeforeRow(row_id) => (0, Some(row_id)),
+        };
+        if maximum_results == 0 {
+            let has_older =
+                self.normal
+                    .rows_reverse_placed()
+                    .skip(skip_rows)
+                    .any(|(row_id, _, in_history)| {
+                        !before_row_id.is_some_and(|before| !in_history || row_id >= before)
+                    });
+            return SearchPage {
+                history_generation: self.normal.history_generation(),
+                terminal_revision: self.revision,
+                matches: Vec::new(),
+                has_older,
+                next_offset: has_older.then_some(skip_rows),
+                next_before_row_id: before_row_id.filter(|_| has_older),
+                revision_bound: skip_rows > 0 || (has_older && before_row_id.is_none()),
+                timed_out: false,
+            };
+        }
         let started = Instant::now();
-        let mut matches = Vec::with_capacity(maximum_results.min(64));
+        let mut matches = Vec::with_capacity(maximum_results.min(MAX_SEARCH_RESULTS));
         let mut scanned_rows = 0_usize;
         let mut timed_out = false;
         let mut has_older = false;
-        let mut row_search = RowSearch::new(needle, case_sensitive);
         let mut next_before_row_id = None;
         let mut revision_bound = skip_rows > 0;
         let mut rows = self
@@ -3611,13 +3692,20 @@ impl Terminal {
     }
 }
 
+enum SearchMatcher {
+    Literal {
+        needle: String,
+        case_sensitive: bool,
+    },
+    Regex(regex_lite::Regex),
+}
+
 /// One search query matched against rows, with buffers reused across them.
 struct RowSearch {
-    needle: String,
-    case_sensitive: bool,
-    /// A match can reach past a row's last written cell only through blanks
-    /// the query itself ends with, so a row is read that far past it. Search
-    /// time then follows the row's content, not its width.
+    matcher: SearchMatcher,
+    /// A literal match can reach past a row's last written cell only through
+    /// blanks the query itself ends with, so a row is read that far past it.
+    /// Search time then follows the row's content, not its width.
     trailing_blanks: usize,
     original: String,
     searchable: String,
@@ -3625,12 +3713,24 @@ struct RowSearch {
 }
 
 impl RowSearch {
-    fn new(needle: String, case_sensitive: bool) -> Self {
+    fn literal(needle: String, case_sensitive: bool) -> Self {
         let trailing_blanks = needle.chars().rev().take_while(|&c| c == ' ').count();
         Self {
-            needle,
-            case_sensitive,
+            matcher: SearchMatcher::Literal {
+                needle,
+                case_sensitive,
+            },
             trailing_blanks,
+            original: String::new(),
+            searchable: String::new(),
+            byte_columns: Vec::new(),
+        }
+    }
+
+    fn regex(regex: regex_lite::Regex) -> Self {
+        Self {
+            matcher: SearchMatcher::Regex(regex),
+            trailing_blanks: 0,
             original: String::new(),
             searchable: String::new(),
             byte_columns: Vec::new(),
@@ -3654,6 +3754,13 @@ impl RowSearch {
         self.original.clear();
         self.searchable.clear();
         self.byte_columns.clear();
+        let lowercase_searchable = matches!(
+            self.matcher,
+            SearchMatcher::Literal {
+                case_sensitive: false,
+                ..
+            }
+        );
         for (column, cell) in cells.iter().enumerate() {
             let end_column = cells
                 .get(column + 1)
@@ -3665,17 +3772,17 @@ impl RowSearch {
                 })
                 .unwrap_or(column + 1);
             let mut push = |character: char| {
+                let before_original = self.original.len();
                 self.original.push(character);
-                let before = self.searchable.len();
-                if self.case_sensitive {
-                    self.searchable.push(character);
-                } else {
+                let byte_count = if lowercase_searchable {
+                    let before = self.searchable.len();
                     self.searchable.extend(character.to_lowercase());
-                }
-                self.byte_columns.extend(std::iter::repeat_n(
-                    (column, end_column),
-                    self.searchable.len() - before,
-                ));
+                    self.searchable.len() - before
+                } else {
+                    self.original.len() - before_original
+                };
+                self.byte_columns
+                    .extend(std::iter::repeat_n((column, end_column), byte_count));
             };
             match cell.content() {
                 CellContent::Empty => push(' '),
@@ -3688,12 +3795,28 @@ impl RowSearch {
                 CellContent::Spacer(_) => {}
             }
         }
-        let start = self.searchable.find(&self.needle)?;
-        let end = start + self.needle.len();
+        let (start, end) = match &self.matcher {
+            SearchMatcher::Literal {
+                needle,
+                case_sensitive,
+            } => {
+                let haystack = if *case_sensitive {
+                    &self.original
+                } else {
+                    &self.searchable
+                };
+                let start = haystack.find(needle)?;
+                (start, start + needle.len())
+            }
+            SearchMatcher::Regex(regex) => {
+                let found = regex.find_iter(&self.original).find(|m| !m.is_empty())?;
+                (found.start(), found.end())
+            }
+        };
         let (start_column, _) = self.byte_columns.get(start).copied()?;
         let (_, end_column) = self.byte_columns.get(end.saturating_sub(1)).copied()?;
         let mut preview = self.original.trim_end().to_owned();
-        while preview.len() > 256 {
+        while preview.len() > MAX_SEARCH_PREVIEW_BYTES {
             preview.pop();
         }
         Some((start_column, end_column, preview))
@@ -5044,6 +5167,243 @@ mod tests {
         // Every row, the blank one included, holds a single blank.
         assert_eq!(search(" ").matches.len(), 4);
         assert!(search("tail   x").matches.is_empty());
+    }
+
+    #[test]
+    fn search_normal_with_mode_supports_regex_and_case_sensitivity() {
+        let mut terminal = Terminal::new(
+            32,
+            2,
+            TerminalConfig {
+                scrollback_lines: 16,
+                ..TerminalConfig::default()
+            },
+        );
+        terminal.advance(
+            "ERR-404: alpha\r\nerr-500: 界beta\r\nwarn-100: ok\r\nERR-200: done".as_bytes(),
+        );
+
+        let sensitive = terminal
+            .search_normal_with_mode(
+                r"^ERR-[0-9]{3}:",
+                crate::SearchMode::Regex,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("valid case-sensitive regex");
+        assert_eq!(sensitive.matches.len(), 2);
+        assert_eq!(sensitive.matches[0].preview, "ERR-200: done");
+        assert_eq!(
+            (
+                sensitive.matches[0].start_column,
+                sensitive.matches[0].end_column
+            ),
+            (0, 8)
+        );
+        assert_eq!(sensitive.matches[1].preview, "ERR-404: alpha");
+
+        let insensitive = terminal
+            .search_normal_with_mode(
+                r"err-(404|500): \S+$",
+                crate::SearchMode::Regex,
+                false,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("valid case-insensitive regex");
+        assert_eq!(insensitive.matches.len(), 2);
+        assert_eq!(insensitive.matches[0].preview, "err-500: 界beta");
+        assert_eq!(
+            (
+                insensitive.matches[0].start_column,
+                insensitive.matches[0].end_column
+            ),
+            (0, 15)
+        );
+        assert_eq!(insensitive.matches[1].preview, "ERR-404: alpha");
+    }
+
+    #[test]
+    fn search_normal_with_mode_handles_zero_length_regex_and_literal_mode() {
+        let mut terminal = Terminal::new(
+            32,
+            2,
+            TerminalConfig {
+                scrollback_lines: 16,
+                ..TerminalConfig::default()
+            },
+        );
+        terminal.advance(
+            "ERR-404: alpha\r\nerr-500: 界beta\r\nwarn-100: ok\r\nERR-200: done".as_bytes(),
+        );
+
+        // Zero-length-capable regexes skip empty matches and highlight the first non-empty match.
+        let optional = terminal
+            .search_normal_with_mode(
+                "0*",
+                crate::SearchMode::Regex,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("zero-length-capable regex");
+        assert_eq!(optional.matches.len(), 4);
+        assert_eq!(optional.matches[0].preview, "ERR-200: done");
+        assert_eq!(
+            (
+                optional.matches[0].start_column,
+                optional.matches[0].end_column
+            ),
+            (5, 7)
+        );
+
+        let anchor_only = terminal
+            .search_normal_with_mode(
+                "^$",
+                crate::SearchMode::Regex,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("anchor-only regex");
+        assert!(anchor_only.matches.is_empty());
+
+        // Literal mode via search_normal_with_mode does not treat regex metacharacters specially.
+        let literal_meta = terminal
+            .search_normal_with_mode(
+                "ERR-[0-9]{3}",
+                crate::SearchMode::Literal,
+                false,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("literal query with regex syntax");
+        assert!(literal_meta.matches.is_empty());
+
+        let literal_case = terminal
+            .search_normal_with_mode(
+                "err-500",
+                crate::SearchMode::Literal,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("case-sensitive literal query");
+        assert_eq!(literal_case.matches.len(), 1);
+        assert_eq!(literal_case.matches[0].preview, "err-500: 界beta");
+    }
+
+    #[test]
+    fn search_normal_with_mode_enforces_query_regex_and_result_bounds() {
+        let mut terminal = Terminal::new(
+            16,
+            2,
+            TerminalConfig {
+                scrollback_lines: 128,
+                ..TerminalConfig::default()
+            },
+        );
+        for index in 0..80 {
+            terminal.advance(format!("row-{index:03}\r\n").as_bytes());
+        }
+        let run = |query: &str, mode, max_results| {
+            terminal.search_normal_with_mode(
+                query,
+                mode,
+                true,
+                0,
+                max_results,
+                Duration::from_secs(1),
+            )
+        };
+
+        assert_eq!(
+            run("", crate::SearchMode::Literal, 8),
+            Err(crate::SearchError::EmptyQuery)
+        );
+        assert_eq!(
+            run("", crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::EmptyQuery)
+        );
+
+        let too_long = "a".repeat(crate::MAX_SEARCH_QUERY_BYTES + 1);
+        assert_eq!(
+            run(&too_long, crate::SearchMode::Literal, 8),
+            Err(crate::SearchError::QueryTooLong)
+        );
+        assert_eq!(
+            run(&too_long, crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::QueryTooLong)
+        );
+
+        assert!(matches!(
+            run("[unclosed", crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::InvalidRegex(_))
+        ));
+
+        // Compiled regex exceeding MAX_SEARCH_REGEX_SIZE_BYTES (256 KiB) must be rejected.
+        assert!(matches!(
+            run("a{100000}", crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::InvalidRegex(_))
+        ));
+
+        // Result count is strictly capped at MAX_SEARCH_RESULTS.
+        let capped = run(
+            r"^row-\d{3}$",
+            crate::SearchMode::Regex,
+            crate::MAX_SEARCH_RESULTS + 32,
+        )
+        .expect("capped regex search");
+        assert_eq!(capped.matches.len(), crate::MAX_SEARCH_RESULTS);
+        assert!(capped.has_older);
+
+        // Zero requested results returns an empty page while reporting older rows.
+        let zero = run(r"^row-\d{3}$", crate::SearchMode::Regex, 0).expect("zero-result search");
+        assert!(zero.matches.is_empty());
+        assert!(zero.has_older);
+        assert_eq!(zero.next_offset, Some(0));
+    }
+
+    #[test]
+    fn search_normal_with_mode_regex_respects_deadlines_and_row_cursors() {
+        let mut terminal = Terminal::new(
+            20,
+            2,
+            TerminalConfig {
+                scrollback_lines: 16,
+                ..TerminalConfig::default()
+            },
+        );
+        terminal.advance(b"item-1\r\nitem-2\r\nitem-3\r\nitem-4\r\n\r\n");
+
+        let mut found = Vec::new();
+        let mut from = crate::SearchFrom::Offset(0);
+        for _ in 0..32 {
+            let page = terminal
+                .search_normal_with_mode(
+                    r"^item-[1-4]$",
+                    crate::SearchMode::Regex,
+                    true,
+                    from,
+                    8,
+                    Duration::ZERO,
+                )
+                .expect("paginated regex search");
+            found.extend(page.matches.into_iter().map(|item| item.preview));
+            from = match (page.next_before_row_id, page.next_offset) {
+                (Some(before), _) => crate::SearchFrom::BeforeRow(before),
+                (None, Some(offset)) => crate::SearchFrom::Offset(offset),
+                (None, None) => break,
+            };
+        }
+        assert_eq!(found, ["item-4", "item-3", "item-2", "item-1"]);
     }
 
     #[test]

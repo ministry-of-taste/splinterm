@@ -217,6 +217,15 @@ impl Row {
         self.set_semantic_prompt(Some(mark));
     }
 
+    pub(crate) fn clear_semantic_prompt(&mut self) {
+        self.prompt_flags = 0;
+        self.prompt_exit_code = 0;
+    }
+
+    pub(crate) fn has_v3_extensions(&self) -> bool {
+        self.prompt_flags != 0 || self.cells.iter().any(|cell| cell.hyperlink().is_some())
+    }
+
     pub(crate) fn clear_hyperlinks(&mut self) {
         for cell in &mut self.cells {
             if cell.hyperlink().is_some() {
