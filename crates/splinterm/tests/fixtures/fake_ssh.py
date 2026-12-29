@@ -24,6 +24,17 @@ with open(count, 'w', encoding='utf-8') as handle:
 with open(os.path.join(base, 'pid-' + str(instance)), 'w', encoding='utf-8') as handle:
     handle.write(str(os.getpid()))
 
+if mode == 'require-interactive-auth' or (
+    mode == 'require-interactive-auth-on-reconnect' and instance > 1
+):
+    batch_mode = 'BatchMode=yes' in sys.argv[1:]
+    askpass = os.environ.get('SSH_ASKPASS')
+    askpass_forced = os.environ.get('SSH_ASKPASS_REQUIRE') == 'force'
+    if batch_mode or not (askpass and askpass_forced):
+        sys.stderr.write('fixture@example.invalid: Permission denied (publickey,password).\n')
+        sys.stderr.flush()
+        sys.exit(255)
+
 stdin = sys.stdin.buffer
 stdout = sys.stdout.buffer
 MAGIC = b'SPGR'
@@ -38,20 +49,30 @@ def exact(count):
         value += chunk
     return value
 
-def outer_read():
+def read_raw_frame():
     header = exact(16)
     if header is None:
         return None
     magic, version, kind, flags, channel, length = struct.unpack('>4sHBBII', header)
-    if magic != MAGIC or version != VERSION or flags != 0:
+    if magic != MAGIC or flags != 0:
         raise SystemExit(3)
     payload = exact(length)
     if payload is None:
         raise SystemExit(4)
+    return version, kind, channel, payload
+
+def outer_read():
+    raw = read_raw_frame()
+    if raw is None:
+        return None
+    version, kind, channel, payload = raw
+    if version != VERSION:
+        raise SystemExit(3)
     return kind, channel, payload
 
-def outer_write(kind, channel=0, payload=b''):
-    stdout.write(struct.pack('>4sHBBII', MAGIC, VERSION, kind, 0, channel, len(payload)))
+def outer_write(kind, channel=0, payload=b'', version=None):
+    ver = VERSION if version is None else version
+    stdout.write(struct.pack('>4sHBBII', MAGIC, ver, kind, 0, channel, len(payload)))
     stdout.write(payload)
     stdout.flush()
 
@@ -133,12 +154,34 @@ def capped_snapshot(splint_id, incarnation):
         'exited_signal': None
     }
 
-hello = outer_read()
-if hello != (1, 0, b''):
+hello = read_raw_frame()
+if hello is None:
+    raise SystemExit(5)
+hello_ver, hello_kind, hello_channel, hello_payload = hello
+if hello_kind != 1 or hello_channel != 0:
+    raise SystemExit(5)
+if mode == 'v1-legacy-strict':
+    if hello_ver != 1 or hello_payload != b'':
+        outer_write(9, 0, b'graphical relay version is incompatible', version=1)
+        raise SystemExit(0)
+    VERSION = 1
+elif hello_ver == 1 and hello_payload == b'':
+    VERSION = 1
+elif hello_ver >= 2 and len(hello_payload) == 4:
+    c_min, c_max = struct.unpack('>HH', hello_payload)
+    server_max = 1 if mode == 'v1-only' else 2
+    low = max(1, c_min)
+    high = min(server_max, c_max)
+    if c_min < 1 or c_min > c_max or low > high:
+        outer_write(9, 0, b'graphical relay version is incompatible', version=1)
+        raise SystemExit(0)
+    VERSION = high
+else:
     raise SystemExit(5)
 outer_write(2)
 buffers = {}
 handshaken = set()
+image_channels = set()
 access_grants = {}
 closed_once = False
 while True:
@@ -150,6 +193,23 @@ while True:
         buffers[channel] = b''
         if mode != 'stall-channel-open':
             outer_write(4, channel)
+    elif kind == 10 and VERSION >= 2:
+        with open(events, 'a', encoding='utf-8') as handle:
+            handle.write('image-open:' + str(channel) + '\n')
+        if mode == 'reject-image-channel':
+            outer_write(5, channel, b'image channel rejected by fixture')
+        else:
+            image_channels.add(channel)
+            outer_write(4, channel)
+    elif kind == 11 and VERSION >= 2 and channel == 0 and len(payload) == 8:
+        with open(events, 'a', encoding='utf-8') as handle:
+            handle.write('keepalive-ping\n')
+        if mode != 'stall-keepalive':
+            outer_write(12, 0, payload)
+    elif kind == 12 and VERSION >= 2 and channel == 0 and len(payload) == 8:
+        pass
+    elif kind == 6 and channel in image_channels:
+        outer_write(6, channel, b'IMG:' + payload)
     elif kind == 6:
         buffers[channel] = buffers.get(channel, b'') + payload
         while len(buffers[channel]) >= 4:
@@ -396,6 +456,7 @@ while True:
             handle.write('close:' + str(channel) + '\n')
         buffers.pop(channel, None)
         handshaken.discard(channel)
+        image_channels.discard(channel)
         outer_write(8, channel)
     else:
         raise SystemExit(8)

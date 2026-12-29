@@ -8,11 +8,53 @@
     reason = "tab mutations and iterator access are intentionally consumed contextually"
 )]
 
+use anyhow::Result;
 use splinterm_core::{DojoId, LairId};
 use unicode_width::UnicodeWidthChar;
 
+use crate::endpoint::EndpointId;
+
 /// Maximum number of Dojo references retained by one graphical Window.
 pub const MAX_WINDOW_TABS: usize = 32;
+
+/// Unique key for a Dojo tab inside a mixed local+remote Window.
+///
+/// Pairing the [`EndpointId`] with [`DojoId`] prevents cross-host UUID
+/// collisions without altering `splinterm-core` or `splinterd`.
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct WindowTabKey {
+    pub endpoint: EndpointId,
+    pub dojo_id: DojoId,
+}
+
+impl WindowTabKey {
+    /// Creates a tab key for any endpoint and Dojo.
+    #[must_use]
+    pub const fn new(endpoint: EndpointId, dojo_id: DojoId) -> Self {
+        Self { endpoint, dojo_id }
+    }
+
+    /// Creates a tab key on the local endpoint.
+    #[must_use]
+    pub const fn local(dojo_id: DojoId) -> Self {
+        Self {
+            endpoint: EndpointId::Local,
+            dojo_id,
+        }
+    }
+
+    /// Creates a validated tab key on a remote SSH profile endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `profile` is not a valid remote profile name.
+    pub fn remote(profile: &str, dojo_id: DojoId) -> Result<Self> {
+        Ok(Self {
+            endpoint: EndpointId::remote(profile)?,
+            dojo_id,
+        })
+    }
+}
 
 pub fn sanitized_tab_label(value: &str, maximum_scalars: usize, maximum_cells: usize) -> String {
     let mut label = String::new();
@@ -46,6 +88,7 @@ pub fn sanitized_tab_label(value: &str, maximum_scalars: usize, maximum_cells: u
 
 #[derive(Debug)]
 pub struct DojoTab<T> {
+    pub endpoint: EndpointId,
     pub lair_id: LairId,
     pub dojo_id: DojoId,
     pub value: T,
@@ -53,10 +96,27 @@ pub struct DojoTab<T> {
 
 impl<T> DojoTab<T> {
     pub const fn new(lair_id: LairId, dojo_id: DojoId, value: T) -> Self {
+        Self::for_endpoint(EndpointId::Local, lair_id, dojo_id, value)
+    }
+
+    pub const fn for_endpoint(
+        endpoint: EndpointId,
+        lair_id: LairId,
+        dojo_id: DojoId,
+        value: T,
+    ) -> Self {
         Self {
+            endpoint,
             lair_id,
             dojo_id,
             value,
+        }
+    }
+
+    pub fn key(&self) -> WindowTabKey {
+        WindowTabKey {
+            endpoint: self.endpoint.clone(),
+            dojo_id: self.dojo_id,
         }
     }
 }
@@ -85,16 +145,16 @@ impl std::error::Error for TabLimitReached {}
 pub struct WindowTabSet<T> {
     tabs: Vec<DojoTab<T>>,
     active: usize,
-    activation_history: Vec<DojoId>,
+    activation_history: Vec<WindowTabKey>,
 }
 
 impl<T> WindowTabSet<T> {
     pub fn new(initial: DojoTab<T>) -> Self {
-        let dojo_id = initial.dojo_id;
+        let key = initial.key();
         Self {
             tabs: vec![initial],
             active: 0,
-            activation_history: vec![dojo_id],
+            activation_history: vec![key],
         }
     }
 
@@ -122,6 +182,18 @@ impl<T> WindowTabSet<T> {
         self.tabs.iter_mut().find(|tab| tab.dojo_id == dojo_id)
     }
 
+    pub fn get_by_key(&self, key: &WindowTabKey) -> Option<&DojoTab<T>> {
+        self.tabs
+            .iter()
+            .find(|tab| tab.dojo_id == key.dojo_id && tab.endpoint == key.endpoint)
+    }
+
+    pub fn get_by_key_mut(&mut self, key: &WindowTabKey) -> Option<&mut DojoTab<T>> {
+        self.tabs
+            .iter_mut()
+            .find(|tab| tab.dojo_id == key.dojo_id && tab.endpoint == key.endpoint)
+    }
+
     pub fn at(&self, index: usize) -> Option<&DojoTab<T>> {
         self.tabs.get(index)
     }
@@ -130,8 +202,28 @@ impl<T> WindowTabSet<T> {
         self.activation_history
             .iter()
             .rev()
-            .copied()
-            .find(|dojo_id| self.get(*dojo_id).is_some_and(|tab| tab.lair_id == lair_id))
+            .find(|key| {
+                self.get_by_key(key)
+                    .is_some_and(|tab| tab.lair_id == lair_id)
+            })
+            .map(|key| key.dojo_id)
+    }
+
+    pub fn recent_in_lair_for_endpoint(
+        &self,
+        endpoint: &EndpointId,
+        lair_id: LairId,
+    ) -> Option<WindowTabKey> {
+        self.activation_history
+            .iter()
+            .rev()
+            .find(|key| {
+                &key.endpoint == endpoint
+                    && self
+                        .get_by_key(key)
+                        .is_some_and(|tab| tab.lair_id == lair_id)
+            })
+            .cloned()
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &DojoTab<T>> {
@@ -143,32 +235,32 @@ impl<T> WindowTabSet<T> {
     }
 
     pub fn open_or_activate(&mut self, tab: DojoTab<T>) -> Result<OpenTabOutcome, TabLimitReached> {
-        if let Some(index) = self.index_of(tab.dojo_id) {
+        let key = tab.key();
+        if let Some(index) = self.index_of_key(&key) {
             self.active = index;
-            self.record_activation(tab.dojo_id);
+            self.record_activation(key);
             return Ok(OpenTabOutcome::ActivatedExisting);
         }
         if self.tabs.len() == MAX_WINDOW_TABS {
             return Err(TabLimitReached);
         }
-        let dojo_id = tab.dojo_id;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
-        self.record_activation(dojo_id);
+        self.record_activation(key);
         Ok(OpenTabOutcome::Opened)
     }
 
     /// Appends a tab without activating it (Plan 0067 M3): the active tab,
     /// its activation history, and so keyboard focus stay as they were.
-    /// Returns `false` when the Dojo already has a tab, which is left where
-    /// it is.
+    /// Returns `false` when the Dojo already has a tab on the same endpoint,
+    /// which is left where it is.
     ///
     /// # Errors
     ///
     /// Returns [`TabLimitReached`] when the Window already has
     /// [`MAX_WINDOW_TABS`] tabs.
     pub fn open_background(&mut self, tab: DojoTab<T>) -> Result<bool, TabLimitReached> {
-        if self.index_of(tab.dojo_id).is_some() {
+        if self.index_of_key(&tab.key()).is_some() {
             return Ok(false);
         }
         if self.tabs.len() == MAX_WINDOW_TABS {
@@ -183,12 +275,26 @@ impl<T> WindowTabSet<T> {
             return false;
         };
         self.active = index;
-        self.record_activation(dojo_id);
+        let key = self.tabs[index].key();
+        self.record_activation(key);
+        true
+    }
+
+    pub fn activate_key(&mut self, key: &WindowTabKey) -> bool {
+        let Some(index) = self.index_of_key(key) else {
+            return false;
+        };
+        self.active = index;
+        self.record_activation(key.clone());
         true
     }
 
     pub fn next(&self) -> Option<DojoId> {
         (!self.tabs.is_empty()).then(|| self.tabs[(self.active + 1) % self.tabs.len()].dojo_id)
+    }
+
+    pub fn next_key(&self) -> Option<WindowTabKey> {
+        (!self.tabs.is_empty()).then(|| self.tabs[(self.active + 1) % self.tabs.len()].key())
     }
 
     pub fn previous(&self) -> Option<DojoId> {
@@ -198,28 +304,56 @@ impl<T> WindowTabSet<T> {
         })
     }
 
+    pub fn previous_key(&self) -> Option<WindowTabKey> {
+        (!self.tabs.is_empty()).then(|| {
+            let index = self.active.checked_sub(1).unwrap_or(self.tabs.len() - 1);
+            self.tabs[index].key()
+        })
+    }
+
     pub fn activate_next(&mut self) -> Option<DojoId> {
-        let dojo_id = self.next()?;
-        self.activate(dojo_id);
-        Some(dojo_id)
+        let key = self.next_key()?;
+        self.activate_key(&key);
+        Some(key.dojo_id)
+    }
+
+    pub fn activate_next_key(&mut self) -> Option<WindowTabKey> {
+        let key = self.next_key()?;
+        self.activate_key(&key);
+        Some(key)
     }
 
     pub fn activate_previous(&mut self) -> Option<DojoId> {
-        if self.tabs.is_empty() {
-            return None;
-        }
-        let dojo_id = self.previous()?;
-        self.activate(dojo_id);
-        Some(dojo_id)
+        let key = self.previous_key()?;
+        self.activate_key(&key);
+        Some(key.dojo_id)
+    }
+
+    pub fn activate_previous_key(&mut self) -> Option<WindowTabKey> {
+        let key = self.previous_key()?;
+        self.activate_key(&key);
+        Some(key)
     }
 
     /// Removes a client-local reference and selects its nearest surviving neighbor.
     pub fn selection_after_close(&self, dojo_id: DojoId) -> Option<DojoId> {
         let index = self.index_of(dojo_id)?;
+        self.selection_index_after_close(index)
+            .map(|selected| self.tabs[selected].dojo_id)
+    }
+
+    /// Selects the nearest surviving neighbor key after closing `key`.
+    pub fn selection_after_close_key(&self, key: &WindowTabKey) -> Option<WindowTabKey> {
+        let index = self.index_of_key(key)?;
+        self.selection_index_after_close(index)
+            .map(|selected| self.tabs[selected].key())
+    }
+
+    fn selection_index_after_close(&self, index: usize) -> Option<usize> {
         if self.tabs.len() == 1 {
             return None;
         }
-        let selected = if index == self.active {
+        Some(if index == self.active {
             if index + 1 < self.tabs.len() {
                 index + 1
             } else {
@@ -227,15 +361,24 @@ impl<T> WindowTabSet<T> {
             }
         } else {
             self.active
-        };
-        Some(self.tabs[selected].dojo_id)
+        })
     }
 
     pub fn close(&mut self, dojo_id: DojoId) -> Option<DojoTab<T>> {
         let index = self.index_of(dojo_id)?;
+        Some(self.remove_at(index))
+    }
+
+    pub fn close_key(&mut self, key: &WindowTabKey) -> Option<DojoTab<T>> {
+        let index = self.index_of_key(key)?;
+        Some(self.remove_at(index))
+    }
+
+    fn remove_at(&mut self, index: usize) -> DojoTab<T> {
         let removed = self.tabs.remove(index);
+        let removed_key = removed.key();
         self.activation_history
-            .retain(|candidate| *candidate != dojo_id);
+            .retain(|candidate| candidate != &removed_key);
         if self.tabs.is_empty() {
             self.active = 0;
         } else if index < self.active {
@@ -243,7 +386,7 @@ impl<T> WindowTabSet<T> {
         } else if index == self.active {
             self.active = index.min(self.tabs.len() - 1);
         }
-        Some(removed)
+        removed
     }
 
     pub fn move_active(&mut self, delta: isize) -> bool {
@@ -257,36 +400,53 @@ impl<T> WindowTabSet<T> {
                 .saturating_add(delta.unsigned_abs())
                 .min(self.tabs.len() - 1)
         };
-        let dojo_id = self.tabs[self.active].dojo_id;
-        target != self.active && self.move_tab(dojo_id, target)
+        let key = self.tabs[self.active].key();
+        target != self.active && self.move_tab_key(&key, target)
     }
 
     pub fn move_tab(&mut self, dojo_id: DojoId, target: usize) -> bool {
         let Some(source) = self.index_of(dojo_id) else {
             return false;
         };
+        self.move_index(source, target)
+    }
+
+    pub fn move_tab_key(&mut self, key: &WindowTabKey, target: usize) -> bool {
+        let Some(source) = self.index_of_key(key) else {
+            return false;
+        };
+        self.move_index(source, target)
+    }
+
+    fn move_index(&mut self, source: usize, target: usize) -> bool {
         if target >= self.tabs.len() || source == target {
             return target < self.tabs.len();
         }
-        let active_dojo = self.active().map(|tab| tab.dojo_id);
+        let active_key = self.active().map(DojoTab::key);
         let tab = self.tabs.remove(source);
         self.tabs.insert(target, tab);
-        if let Some(active_dojo) = active_dojo {
+        if let Some(active_key) = active_key {
             self.active = self
-                .index_of(active_dojo)
+                .index_of_key(&active_key)
                 .expect("active tab remains present after reordering");
         }
         true
     }
 
-    fn record_activation(&mut self, dojo_id: DojoId) {
+    fn record_activation(&mut self, key: WindowTabKey) {
         self.activation_history
-            .retain(|candidate| *candidate != dojo_id);
-        self.activation_history.push(dojo_id);
+            .retain(|candidate| candidate != &key);
+        self.activation_history.push(key);
     }
 
     fn index_of(&self, dojo_id: DojoId) -> Option<usize> {
         self.tabs.iter().position(|tab| tab.dojo_id == dojo_id)
+    }
+
+    fn index_of_key(&self, key: &WindowTabKey) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.dojo_id == key.dojo_id && tab.endpoint == key.endpoint)
     }
 }
 
@@ -453,6 +613,79 @@ mod tests {
         assert_eq!(
             tabs.iter().map(|tab| tab.dojo_id).collect::<Vec<_>>(),
             vec![second_id, first_id]
+        );
+    }
+
+    #[test]
+    fn mixed_endpoint_tabs_with_identical_dojo_ids_do_not_collide() {
+        let shared_lair = LairId::new();
+        let shared_dojo = DojoId::new();
+        let local_key = WindowTabKey::local(shared_dojo);
+        let remote_a = WindowTabKey::remote("wintermute", shared_dojo).unwrap();
+        let remote_b = WindowTabKey::remote("freeside", shared_dojo).unwrap();
+
+        let mut tabs = WindowTabSet::new(DojoTab::for_endpoint(
+            EndpointId::Local,
+            shared_lair,
+            shared_dojo,
+            "local",
+        ));
+        assert_eq!(
+            tabs.open_or_activate(DojoTab::for_endpoint(
+                remote_a.endpoint.clone(),
+                shared_lair,
+                shared_dojo,
+                "wintermute",
+            )),
+            Ok(OpenTabOutcome::Opened)
+        );
+        assert_eq!(
+            tabs.open_background(DojoTab::for_endpoint(
+                remote_b.endpoint.clone(),
+                shared_lair,
+                shared_dojo,
+                "freeside",
+            )),
+            Ok(true)
+        );
+        assert_eq!(tabs.len(), 3);
+        assert_eq!(
+            tabs.get_by_key(&local_key).map(|tab| tab.value),
+            Some("local")
+        );
+        assert_eq!(
+            tabs.get_by_key(&remote_a).map(|tab| tab.value),
+            Some("wintermute")
+        );
+        assert_eq!(
+            tabs.get_by_key(&remote_b).map(|tab| tab.value),
+            Some("freeside")
+        );
+        assert_eq!(tabs.active().map(DojoTab::key), Some(remote_a.clone()));
+        assert_eq!(
+            tabs.recent_in_lair_for_endpoint(&EndpointId::Local, shared_lair),
+            Some(local_key.clone())
+        );
+        assert_eq!(
+            tabs.recent_in_lair_for_endpoint(&remote_a.endpoint, shared_lair),
+            Some(remote_a.clone())
+        );
+        assert!(tabs.activate_key(&local_key));
+        assert_eq!(tabs.active().map(|tab| tab.value), Some("local"));
+        assert_eq!(tabs.activate_next_key(), Some(remote_a.clone()));
+        assert_eq!(
+            tabs.selection_after_close_key(&remote_a),
+            Some(remote_b.clone())
+        );
+        assert_eq!(
+            tabs.close_key(&remote_a).map(|tab| tab.value),
+            Some("wintermute")
+        );
+        assert_eq!(tabs.len(), 2);
+        assert_eq!(tabs.active().map(DojoTab::key), Some(remote_b));
+        assert_eq!(
+            tabs.get_by_key(&local_key).map(|tab| tab.value),
+            Some("local")
         );
     }
 }
