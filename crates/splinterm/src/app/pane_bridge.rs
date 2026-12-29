@@ -95,7 +95,9 @@ pub(in crate::app) fn classify_subscription_event(
         | SubscriptionEvent::ConsentOffered { .. }
         | SubscriptionEvent::ConsentOfferWithdrawn { .. }
         | SubscriptionEvent::ClipboardSet { .. }
-        | SubscriptionEvent::ClipboardQuery { .. } => EventAction::Ignore,
+        | SubscriptionEvent::ClipboardQuery { .. }
+        | SubscriptionEvent::SemanticPrompt { .. }
+        | SubscriptionEvent::TerminalNotification { .. } => EventAction::Ignore,
     }
 }
 
@@ -1673,6 +1675,7 @@ pub(in crate::app) async fn drive_controller(
                             history_generation,
                             query,
                             case_sensitive,
+                            mode: splinterm_protocol::SearchMode::Literal,
                             cursor,
                             max_results: splinterm_protocol::MAX_SEARCH_RESULTS,
                         })

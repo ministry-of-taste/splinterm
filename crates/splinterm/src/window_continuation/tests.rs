@@ -417,6 +417,7 @@ fn layout() -> WindowLayout {
                 lair_id: LairId::new(),
                 dojo_id: DojoId::new(),
                 focus: (index != 1).then(SplintId::new),
+                endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
             })
             .collect(),
         active: 2,

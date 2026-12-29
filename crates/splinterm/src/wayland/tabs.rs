@@ -707,6 +707,7 @@ impl TabsState {
                     lair_id: tab.lair_id,
                     dojo_id: tab.dojo_id,
                     focus,
+                    endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
                 }
             })
             .collect();

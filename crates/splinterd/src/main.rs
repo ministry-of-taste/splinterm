@@ -7413,6 +7413,7 @@ async fn scrollback_response(
             newest_available_row_id: page.newest_available_row_id,
             rows: page.rows.into_iter().map(wire_row).collect(),
             has_older: page.has_older,
+            hyperlinks: Vec::new(),
         },
     })
 }
@@ -8761,7 +8762,70 @@ async fn request_policy_resources(
                 resources.push(splint(*splint_id, None)?);
                 resources
             }
+            splinterm_protocol::MutationPreflight::SwapSplints {
+                first_splint_id,
+                second_splint_id,
+            } => vec![
+                splint(*first_splint_id, None)?,
+                splint(*second_splint_id, None)?,
+            ],
+            splinterm_protocol::MutationPreflight::RotateDojo { dojo_id }
+            | splinterm_protocol::MutationPreflight::EqualizeDojo { dojo_id }
+            | splinterm_protocol::MutationPreflight::AddFloatingSplint { dojo_id } => {
+                dojo(*dojo_id, false)?
+            }
+            splinterm_protocol::MutationPreflight::TransposeSplit { splint_id }
+            | splinterm_protocol::MutationPreflight::BreakSplintToDojo { splint_id }
+            | splinterm_protocol::MutationPreflight::ToggleFloatingSplint { splint_id }
+            | splinterm_protocol::MutationPreflight::SetFloatingSplintRect { splint_id }
+            | splinterm_protocol::MutationPreflight::CloseFloatingSplint { splint_id } => {
+                vec![splint(*splint_id, None)?]
+            }
+            splinterm_protocol::MutationPreflight::JoinSplintIntoDojo {
+                source_splint_id,
+                target_splint_id,
+            } => vec![
+                splint(*source_splint_id, None)?,
+                splint(*target_splint_id, None)?,
+            ],
         },
+        Request::SwapSplints {
+            first_splint_id,
+            second_splint_id,
+            ..
+        } => vec![
+            splint(*first_splint_id, None)?,
+            splint(*second_splint_id, None)?,
+        ],
+        Request::RotateDojo { dojo_id, .. }
+        | Request::EqualizeDojo { dojo_id, .. }
+        | Request::AddFloatingSplint { dojo_id, .. } => dojo(*dojo_id, false)?,
+        Request::TransposeSplit {
+            target_splint_id: splint_id,
+            ..
+        }
+        | Request::BreakSplintToDojo { splint_id, .. }
+        | Request::ToggleFloatingSplint { splint_id, .. }
+        | Request::SetFloatingSplintRect { splint_id, .. }
+        | Request::CloseFloatingSplint { splint_id, .. } => vec![splint(*splint_id, None)?],
+        Request::JoinSplintIntoDojo {
+            source_splint_id,
+            target_splint_id,
+            ..
+        } => vec![
+            splint(*source_splint_id, None)?,
+            splint(*target_splint_id, None)?,
+        ],
+        Request::JumpPrompt {
+            splint_id,
+            incarnation,
+            ..
+        }
+        | Request::LastCommandOutput {
+            splint_id,
+            incarnation,
+            ..
+        } => vec![splint(*splint_id, *incarnation)?],
     })
 }
 
@@ -9707,6 +9771,21 @@ fn prepare_mutation(
             preparation.splint_id = Some(splint_id);
             preparation.incarnation = Some(target.incarnation);
         }
+        Preflight::SwapSplints { .. }
+        | Preflight::RotateDojo { .. }
+        | Preflight::TransposeSplit { .. }
+        | Preflight::EqualizeDojo { .. }
+        | Preflight::BreakSplintToDojo { .. }
+        | Preflight::JoinSplintIntoDojo { .. }
+        | Preflight::AddFloatingSplint { .. }
+        | Preflight::ToggleFloatingSplint { .. }
+        | Preflight::SetFloatingSplintRect { .. }
+        | Preflight::CloseFloatingSplint { .. } => {
+            return Err(ProtocolError::new(
+                ErrorCode::UnsupportedOperation,
+                "protocol v52 layout surgery and floating preflight pending Wave 3 daemon wiring",
+            ));
+        }
     }
     Ok(preparation)
 }
@@ -10216,6 +10295,7 @@ async fn handle_authorized_request(
                 title,
                 topology_revision: snapshot.revision,
                 runtime,
+                floating: None,
             }
         }
         Request::ResolveLaunchDirectory {
@@ -11732,6 +11812,7 @@ async fn handle_authorized_request(
             incarnation,
             query,
             case_sensitive,
+            mode: _,
             max_results,
         } => {
             let incarnation = incarnation.ok_or_else(internal)?;
@@ -11774,6 +11855,7 @@ async fn handle_authorized_request(
             history_generation,
             query,
             case_sensitive,
+            mode: _,
             cursor,
             max_results,
         } => {
@@ -12511,6 +12593,23 @@ async fn handle_authorized_request(
                 subscription: None,
                 audit_reason: Some(route.audit_reason()),
             });
+        }
+        Request::SwapSplints { .. }
+        | Request::RotateDojo { .. }
+        | Request::TransposeSplit { .. }
+        | Request::EqualizeDojo { .. }
+        | Request::BreakSplintToDojo { .. }
+        | Request::JoinSplintIntoDojo { .. }
+        | Request::AddFloatingSplint { .. }
+        | Request::ToggleFloatingSplint { .. }
+        | Request::SetFloatingSplintRect { .. }
+        | Request::CloseFloatingSplint { .. }
+        | Request::JumpPrompt { .. }
+        | Request::LastCommandOutput { .. } => {
+            return Err(ProtocolError::new(
+                ErrorCode::UnsupportedOperation,
+                "protocol v52 request handler pending Wave 3 daemon wiring",
+            ));
         }
     };
     Ok(Handled {
@@ -13410,6 +13509,8 @@ const fn handoff_fenced(request: &Request) -> bool {
         | Request::ScrollbackPage { .. }
         | Request::StartSearchScrollback { .. }
         | Request::SearchScrollback { .. }
+        | Request::JumpPrompt { .. }
+        | Request::LastCommandOutput { .. }
         | Request::AuditInspect { .. }
         | Request::PublishGraphicalFocus { .. }
         | Request::ClaimDojoPresentation { .. }
@@ -13464,7 +13565,17 @@ const fn handoff_fenced(request: &Request) -> bool {
         | Request::SubscribeControl { .. }
         | Request::Attach { .. }
         | Request::SubscribeConsentOffers { .. }
-        | Request::AnswerConsentOffer { .. } => true,
+        | Request::AnswerConsentOffer { .. }
+        | Request::SwapSplints { .. }
+        | Request::RotateDojo { .. }
+        | Request::TransposeSplit { .. }
+        | Request::EqualizeDojo { .. }
+        | Request::BreakSplintToDojo { .. }
+        | Request::JoinSplintIntoDojo { .. }
+        | Request::AddFloatingSplint { .. }
+        | Request::ToggleFloatingSplint { .. }
+        | Request::SetFloatingSplintRect { .. }
+        | Request::CloseFloatingSplint { .. } => true,
     }
 }
 
@@ -17635,6 +17746,10 @@ fn wire_update(
         row_count: dimensions.then_some(snapshot.dimensions.rows),
         scrollback: wire_scrollback,
         images: (include_images && images).then(|| Box::new(wire_image_plane(snapshot))),
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: None,
     })
 }
 
@@ -17667,6 +17782,10 @@ fn wire_snapshot(snapshot: LiveSnapshot, include_images: bool) -> TerminalSnapsh
         images,
         exited_code,
         exited_signal,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -17811,6 +17930,8 @@ fn wire_row(row: splinterd::LiveRow) -> TerminalRow {
                 },
             })
             .collect(),
+        prompt_mark: None,
+        hyperlinks: Vec::new(),
     }
 }
 fn wire_color_source(source: TerminalColorSource) -> ColorSource {
@@ -18454,6 +18575,8 @@ mod tests {
                 spacer_remaining: None,
                 attributes: CellAttributes::default(),
             }],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
 
         let actual = wire_row(row);
@@ -18518,6 +18641,10 @@ mod tests {
             row_count: None,
             scrollback: Some(update),
             images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
         };
         wire.validate_against(10, 7, 80, 24).unwrap();
     }
@@ -22383,6 +22510,7 @@ mod tests {
                 incarnation: None,
                 query: "x".into(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 max_results: 1,
             },
             Request::SearchScrollback {
@@ -22392,6 +22520,7 @@ mod tests {
                 history_generation: 1,
                 query: "x".into(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 cursor: None,
                 max_results: 1,
             },
@@ -29229,6 +29358,10 @@ mod tests {
                     images: None,
                     exited_code: None,
                     exited_signal: None,
+                    prompt_state: None,
+                    cwd: None,
+                    progress: None,
+                    hyperlinks: Vec::new(),
                 },
             },
         }
@@ -34102,6 +34235,7 @@ mod tests {
                 incarnation: Some(incarnation),
                 query: "needle".to_owned(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 max_results: 4,
             },
             Request::SearchScrollback {
@@ -34111,6 +34245,7 @@ mod tests {
                 history_generation: 1,
                 query: "needle".to_owned(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 cursor: None,
                 max_results: 4,
             },

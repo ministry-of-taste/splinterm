@@ -176,6 +176,8 @@ fn structured_rows(arguments: &Arguments) -> Result<Option<Vec<TerminalRow>>> {
                 row_id: u64::try_from(row).ok().and_then(|row| row.checked_add(1)),
                 linebreak: true,
                 cells,
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             })
             .collect(),
     ))
@@ -231,6 +233,8 @@ fn snapshot(arguments: &Arguments) -> Result<TerminalSnapshot> {
                         attributes,
                     })
                     .collect(),
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             })
             .collect()
     };
@@ -287,6 +291,10 @@ fn snapshot(arguments: &Arguments) -> Result<TerminalSnapshot> {
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     })
 }
 

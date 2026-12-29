@@ -1535,6 +1535,7 @@ async fn search_scrollback(
             incarnation: expected,
             query: query.to_owned(),
             case_sensitive,
+            mode: splinterm_protocol::SearchMode::Literal,
             max_results,
         },
         Some(TerminalCursorState::Search {
@@ -1550,6 +1551,7 @@ async fn search_scrollback(
             history_generation,
             query: query.to_owned(),
             case_sensitive,
+            mode: splinterm_protocol::SearchMode::Literal,
             cursor: Some(daemon_cursor),
             max_results,
         },
@@ -3235,6 +3237,7 @@ mod tests {
             oldest_available_row_id: None,
             newest_available_row_id: None,
             rows: Vec::new(),
+            hyperlinks: Vec::new(),
             has_older: false,
         };
         let search = SearchPage {

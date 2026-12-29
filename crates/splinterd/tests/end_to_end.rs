@@ -2011,6 +2011,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                     incarnation: None,
                     query: "needle".to_owned(),
                     case_sensitive: false,
+                    mode: splinterm_protocol::SearchMode::Literal,
                     max_results: 4,
                 })
                 .await
@@ -2047,6 +2048,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                 incarnation: None,
                 query: "needle".to_owned(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 max_results: 4,
             })
             .await
@@ -2078,6 +2080,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                 history_generation: search_provenance.history_generation,
                 query: "needle".to_owned(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 cursor: None,
                 max_results: 4,
             })
@@ -4842,6 +4845,7 @@ async fn bounded_scrollback_search_pages_and_cursors_outlive_new_output() {
             history_generation,
             query: "NEEDLE".into(),
             case_sensitive: false,
+            mode: splinterm_protocol::SearchMode::Literal,
             cursor,
             max_results: 1,
         };
@@ -5322,6 +5326,8 @@ fn history_test_rows(first: u64, last: u64) -> Vec<TerminalRow> {
             row_id: Some(id),
             linebreak: false,
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         })
         .collect()
 }
@@ -5362,6 +5368,10 @@ fn history_test_snapshot(first: u64, last: u64, available: usize) -> TerminalSna
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     };
     snapshot.validate().expect("valid reconstruction fixture");
     snapshot
@@ -5402,6 +5412,10 @@ fn history_test_append(
             available_rows: available,
             omitted_oldest_rows: available - returned,
         }),
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: None,
     }
 }
 
@@ -8150,6 +8164,7 @@ async fn history_probe(
             incarnation: None,
             query: "needle".into(),
             case_sensitive: false,
+            mode: splinterm_protocol::SearchMode::Literal,
             max_results: 4,
         },
         _ => return None,
@@ -8171,6 +8186,7 @@ async fn history_probe(
             history_generation: page.history_generation,
             query: "needle".into(),
             case_sensitive: false,
+            mode: splinterm_protocol::SearchMode::Literal,
             cursor: page.next_cursor,
             max_results: 4,
         },

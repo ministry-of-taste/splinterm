@@ -180,6 +180,8 @@ fn reviewed_terminal_snapshot() -> TerminalSnapshot {
                     background: 0,
                 },
             }],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         }],
         history_generation: 3,
         oldest_available_scrollback_row_id: None,
@@ -190,6 +192,10 @@ fn reviewed_terminal_snapshot() -> TerminalSnapshot {
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -398,6 +404,7 @@ fn serve_subscription(stream_kind: ExpectedSubscription) -> (PathBuf, thread::Jo
                         title: "build".to_owned(),
                         topology_revision: TopologyRevision::new(1),
                         runtime: reviewed_topology().runtimes[0].clone(),
+                        floating: None,
                     },
                 );
             }
@@ -1076,6 +1083,7 @@ fn output_json_history_reads_emit_pages_and_resync_without_query_echo() {
                 newest_available_row_id: Some(1),
                 rows: terminal.visible_rows.clone(),
                 has_older: false,
+                hyperlinks: Vec::new(),
             },
         },
     );

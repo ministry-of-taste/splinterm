@@ -2200,6 +2200,10 @@ impl PaneView {
             images: snapshot.images.clone(),
             exited_code: snapshot.exited_code,
             exited_signal: snapshot.exited_signal,
+            prompt_state: snapshot.prompt_state,
+            cwd: snapshot.cwd.clone(),
+            progress: snapshot.progress,
+            hyperlinks: snapshot.hyperlinks.clone(),
         })
     }
 
@@ -4563,6 +4567,8 @@ fn pending_remote_snapshot(splint_id: SplintId, columns: usize, rows: usize) -> 
             } else {
                 Vec::new()
             },
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         })
         .collect();
     TerminalSnapshot {
@@ -4599,6 +4605,10 @@ fn pending_remote_snapshot(splint_id: SplintId, columns: usize, rows: usize) -> 
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -16712,6 +16722,10 @@ mod tests {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         }
     }
 
@@ -20143,6 +20157,7 @@ mod tests {
             newest_available_row_id: Some(60),
             rows: (40..=49).map(|id| history_row(id, 0)).collect(),
             has_older: true,
+            hyperlinks: Vec::new(),
         };
         let later = current.revision + 3;
         assert!(pages_join_history(&[page(later)], &current, Some(50)));
@@ -20351,6 +20366,8 @@ mod tests {
                 spacer_remaining: None,
                 attributes: current.visible_rows[0].cells[0].attributes,
             }],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
 
         apply_terminal_update(
@@ -20381,6 +20398,10 @@ mod tests {
                     omitted_oldest_rows: 18,
                 }),
                 images: None,
+                prompt_state: None,
+                cwd: None,
+                progress: None,
+                hyperlinks: None,
             },
         )
         .expect("bounded replace update");
@@ -20404,6 +20425,8 @@ mod tests {
                 spacer_remaining: None,
                 attributes: current.visible_rows[0].cells[0].attributes,
             }],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
         apply_terminal_update(
             &mut current,
@@ -20436,6 +20459,8 @@ mod tests {
                         row_id: Some(7),
                         linebreak: true,
                         cells: Vec::new(),
+                        prompt_mark: None,
+                        hyperlinks: Vec::new(),
                     }],
                     available_rows: 1,
                     omitted_oldest_rows: 0,
@@ -20445,6 +20470,10 @@ mod tests {
                     contents: Vec::new(),
                     placements: Vec::new(),
                 })),
+                prompt_state: None,
+                cwd: None,
+                progress: None,
+                hyperlinks: None,
             },
         )
         .expect("contiguous semantic update");
@@ -20521,6 +20550,10 @@ mod tests {
                 row_count: None,
                 scrollback: None,
                 images: None,
+                prompt_state: None,
+                cwd: None,
+                progress: None,
+                hyperlinks: None,
             },
         )
         .unwrap();
@@ -20607,6 +20640,10 @@ mod tests {
             row_count: None,
             scrollback: None,
             images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
         }
     }
 
@@ -21419,6 +21456,8 @@ mod tests {
             row_id: Some(1),
             linebreak: false,
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         });
         state.available_scrollback_rows = 5_000;
         let mut viewport = ScrollbackViewport::default();

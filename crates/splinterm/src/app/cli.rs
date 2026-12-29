@@ -1251,6 +1251,8 @@ mod tests {
                 row_id: Some(1),
                 linebreak: true,
                 cells: Vec::new(),
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             }],
             history_generation: 1,
             oldest_available_scrollback_row_id: None,
@@ -1261,6 +1263,10 @@ mod tests {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         }
     }
 
@@ -1664,6 +1670,10 @@ mod tests {
             row_count: None,
             scrollback: None,
             images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
         };
         assert!(update_advances_from(&update, 4));
         assert!(!update_advances_from(&update, 3));
@@ -1725,8 +1735,11 @@ mod tests {
                 row_id: Some(8),
                 linebreak: false,
                 cells: Vec::new(),
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             }],
             has_older: true,
+            hyperlinks: Vec::new(),
         };
         assert!(
             validate_scrollback_page_response(

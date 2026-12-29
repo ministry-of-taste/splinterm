@@ -66,7 +66,8 @@ const fn preflight_authorization(
     match mutation {
         splinterm_protocol::MutationPreflight::CreateLair
         | splinterm_protocol::MutationPreflight::SplitSplint { .. }
-        | splinterm_protocol::MutationPreflight::NewDojo { .. } => {
+        | splinterm_protocol::MutationPreflight::NewDojo { .. }
+        | splinterm_protocol::MutationPreflight::AddFloatingSplint { .. } => {
             RequestAuthorization::policy(&[Scope::ProcessSpawn, Scope::TopologyLayoutMutate])
         }
         splinterm_protocol::MutationPreflight::RelaunchSplint { .. } => {
@@ -77,7 +78,8 @@ const fn preflight_authorization(
         | splinterm_protocol::MutationPreflight::RestoreLair { .. } => {
             RequestAuthorization::policy(&[Scope::ProcessRestore])
         }
-        splinterm_protocol::MutationPreflight::CloseSplint { .. } => {
+        splinterm_protocol::MutationPreflight::CloseSplint { .. }
+        | splinterm_protocol::MutationPreflight::CloseFloatingSplint { .. } => {
             RequestAuthorization::Conditional {
                 base: &[Scope::TopologyLayoutMutate],
                 requirement: ConditionalRequirement::LiveProcessTermination,
@@ -94,7 +96,15 @@ const fn preflight_authorization(
             RequestAuthorization::policy(&[Scope::ProcessTerminate])
         }
         splinterm_protocol::MutationPreflight::SetSplitRatio { .. }
-        | splinterm_protocol::MutationPreflight::SetDojoDefaultFocus { .. } => {
+        | splinterm_protocol::MutationPreflight::SetDojoDefaultFocus { .. }
+        | splinterm_protocol::MutationPreflight::SwapSplints { .. }
+        | splinterm_protocol::MutationPreflight::RotateDojo { .. }
+        | splinterm_protocol::MutationPreflight::TransposeSplit { .. }
+        | splinterm_protocol::MutationPreflight::EqualizeDojo { .. }
+        | splinterm_protocol::MutationPreflight::BreakSplintToDojo { .. }
+        | splinterm_protocol::MutationPreflight::JoinSplintIntoDojo { .. }
+        | splinterm_protocol::MutationPreflight::ToggleFloatingSplint { .. }
+        | splinterm_protocol::MutationPreflight::SetFloatingSplintRect { .. } => {
             RequestAuthorization::policy(&[Scope::TopologyLayoutMutate])
         }
         splinterm_protocol::MutationPreflight::RenameLair { .. }
@@ -174,6 +184,7 @@ pub const fn for_request(request: &Request) -> RequestAuthorization {
         | Request::SplitSplintAutomation { .. }
         | Request::NewDojo { .. }
         | Request::NewDojoAutomation { .. }
+        | Request::AddFloatingSplint { .. }
         // Resolving prepares a creation, and its answer reveals whether
         // daemon-host paths exist and are usable.
         | Request::ResolveLaunchDirectory { .. } => {
@@ -185,10 +196,12 @@ pub const fn for_request(request: &Request) -> RequestAuthorization {
         Request::RestoreSplint { .. }
         | Request::RestoreDojo { .. }
         | Request::RestoreLair { .. } => RequestAuthorization::policy(&[Scope::ProcessRestore]),
-        Request::CloseSplint { .. } => RequestAuthorization::Conditional {
-            base: &[Scope::TopologyLayoutMutate],
-            requirement: ConditionalRequirement::LiveProcessTermination,
-        },
+        Request::CloseSplint { .. } | Request::CloseFloatingSplint { .. } => {
+            RequestAuthorization::Conditional {
+                base: &[Scope::TopologyLayoutMutate],
+                requirement: ConditionalRequirement::LiveProcessTermination,
+            }
+        }
         Request::CloseDojo { .. } | Request::TerminateLair { .. } => {
             RequestAuthorization::Conditional {
                 base: &[Scope::TopologyLayoutMutate],
@@ -201,7 +214,15 @@ pub const fn for_request(request: &Request) -> RequestAuthorization {
         }
         Request::SetSplitRatio { .. }
         | Request::SetDojoDefaultFocus { .. }
-        | Request::SetLairRetention { .. } => {
+        | Request::SetLairRetention { .. }
+        | Request::SwapSplints { .. }
+        | Request::RotateDojo { .. }
+        | Request::TransposeSplit { .. }
+        | Request::EqualizeDojo { .. }
+        | Request::BreakSplintToDojo { .. }
+        | Request::JoinSplintIntoDojo { .. }
+        | Request::ToggleFloatingSplint { .. }
+        | Request::SetFloatingSplintRect { .. } => {
             RequestAuthorization::policy(&[Scope::TopologyLayoutMutate])
         }
         Request::RenameLair { .. }
@@ -214,7 +235,10 @@ pub const fn for_request(request: &Request) -> RequestAuthorization {
             base: &[Scope::TerminalVisibleRead, Scope::TerminalSubscribe],
             requirement: ConditionalRequirement::AttachScrollback,
         },
-        Request::StartScrollbackPage { .. } | Request::ScrollbackPage { .. } => {
+        Request::StartScrollbackPage { .. }
+        | Request::ScrollbackPage { .. }
+        | Request::JumpPrompt { .. }
+        | Request::LastCommandOutput { .. } => {
             RequestAuthorization::policy(&[Scope::TerminalVisibleRead, Scope::ScrollbackRead])
         }
         Request::StartSearchScrollback { .. } | Request::SearchScrollback { .. } => {
@@ -446,6 +470,7 @@ mod tests {
                 incarnation: None,
                 query: "needle".into(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 max_results: 1,
             }),
             RequestAuthorization::Policy {
@@ -465,6 +490,7 @@ mod tests {
                 history_generation: 1,
                 query: "needle".into(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 cursor: None,
                 max_results: 1,
             }),

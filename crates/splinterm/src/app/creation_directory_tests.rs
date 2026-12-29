@@ -149,6 +149,7 @@ async fn splits_inherit_the_source_directory_by_default() {
                 agent_status: None,
                 foreground_app: None,
             },
+            floating: None,
         }]
     })
     .await;

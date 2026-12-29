@@ -119,6 +119,8 @@ pub(super) fn blank_row(columns: usize) -> TerminalRow {
             };
             columns
         ],
+        prompt_mark: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -788,6 +790,10 @@ mod tests {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         }
     }
 
@@ -834,6 +840,10 @@ mod tests {
                 rows: returned,
             }),
             images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
         }
     }
 

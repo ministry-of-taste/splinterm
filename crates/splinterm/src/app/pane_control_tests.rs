@@ -483,6 +483,8 @@ async fn history_pages_are_reread_at_a_newer_revision_of_the_same_generation() {
         row_id: Some(row_id),
         linebreak: true,
         cells: Vec::new(),
+        prompt_mark: None,
+        hyperlinks: Vec::new(),
     };
     let (result, updates, resyncs) = run_case(
         id,
@@ -510,6 +512,7 @@ async fn history_pages_are_reread_at_a_newer_revision_of_the_same_generation() {
                         newest_available_row_id: Some(120),
                         rows: vec![row(97), row(98), row(99)],
                         has_older: false,
+                        hyperlinks: Vec::new(),
                     },
                 }),
             ),
@@ -556,6 +559,7 @@ async fn an_empty_history_batch_still_reaches_the_frontend() {
                         newest_available_row_id: Some(120),
                         rows: Vec::new(),
                         has_older: false,
+                        hyperlinks: Vec::new(),
                     },
                 }),
             ),
@@ -1456,6 +1460,8 @@ fn stream_snapshot(splint_id: SplintId, revision: u64) -> TerminalSnapshot {
             row_id: Some(1),
             linebreak: true,
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         }],
         history_generation: 1,
         oldest_available_scrollback_row_id: None,
@@ -1466,6 +1472,10 @@ fn stream_snapshot(splint_id: SplintId, revision: u64) -> TerminalSnapshot {
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -1489,6 +1499,10 @@ fn update_event(subscription_id: u64, sequence: u64, base_revision: u64) -> Serv
                 row_count: None,
                 scrollback: None,
                 images: None,
+                prompt_state: None,
+                cwd: None,
+                progress: None,
+                hyperlinks: None,
             },
         },
     }
@@ -1957,6 +1971,7 @@ fn live_splint(splint_id: SplintId, live_incarnation: Option<u64>) -> Response {
             agent_status: None,
             foreground_app: None,
         },
+        floating: None,
     }
 }
 

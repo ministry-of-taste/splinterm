@@ -1240,12 +1240,16 @@ pub fn dialog_snapshot(
                     attributes: cell_attributes(cell),
                 })
                 .collect(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         })
         .collect();
     visible_rows.resize_with(grid_rows, || TerminalRow {
         row_id: None,
         linebreak: false,
         cells: Vec::new(),
+        prompt_mark: None,
+        hyperlinks: Vec::new(),
     });
     // A Window refuses a snapshot whose visible rows lack distinct, nonzero
     // identities (`TerminalSnapshot::validate`), before it maps.
@@ -1276,6 +1280,10 @@ pub fn dialog_snapshot(
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 

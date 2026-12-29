@@ -510,6 +510,8 @@ impl ChromeText {
                     );
                     cell_row
                 },
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             }],
             history_generation: 1,
             oldest_available_scrollback_row_id: None,
@@ -520,6 +522,10 @@ impl ChromeText {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         };
         let mut frame = SnapshotFrame::load_chrome_with_maximum_cell_height(
             &snapshot,

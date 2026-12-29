@@ -77,6 +77,34 @@ pub const fn operation_for_request(request: &Request) -> AuditOperation {
             splinterm_protocol::MutationPreflight::SetDojoDefaultFocus { .. } => {
                 AuditOperation::SetDojoDefaultFocus
             }
+            splinterm_protocol::MutationPreflight::SwapSplints { .. } => {
+                AuditOperation::SwapSplints
+            }
+            splinterm_protocol::MutationPreflight::RotateDojo { .. } => AuditOperation::RotateDojo,
+            splinterm_protocol::MutationPreflight::TransposeSplit { .. } => {
+                AuditOperation::TransposeSplit
+            }
+            splinterm_protocol::MutationPreflight::EqualizeDojo { .. } => {
+                AuditOperation::EqualizeDojo
+            }
+            splinterm_protocol::MutationPreflight::BreakSplintToDojo { .. } => {
+                AuditOperation::BreakSplintToDojo
+            }
+            splinterm_protocol::MutationPreflight::JoinSplintIntoDojo { .. } => {
+                AuditOperation::JoinSplintIntoDojo
+            }
+            splinterm_protocol::MutationPreflight::AddFloatingSplint { .. } => {
+                AuditOperation::AddFloatingSplint
+            }
+            splinterm_protocol::MutationPreflight::ToggleFloatingSplint { .. } => {
+                AuditOperation::ToggleFloatingSplint
+            }
+            splinterm_protocol::MutationPreflight::SetFloatingSplintRect { .. } => {
+                AuditOperation::SetFloatingSplintRect
+            }
+            splinterm_protocol::MutationPreflight::CloseFloatingSplint { .. } => {
+                AuditOperation::CloseFloatingSplint
+            }
         },
         Request::CreateLair { .. }
         | Request::CreateTransientLair { .. }
@@ -132,6 +160,18 @@ pub const fn operation_for_request(request: &Request) -> AuditOperation {
         Request::SubscribeConsentOffers { .. } => AuditOperation::SubscribeConsentOffers,
         Request::AnswerConsentOffer { .. } => AuditOperation::AnswerConsentOffer,
         Request::AnswerClipboardQuery { .. } => AuditOperation::ClipboardQuery,
+        Request::SwapSplints { .. } => AuditOperation::SwapSplints,
+        Request::RotateDojo { .. } => AuditOperation::RotateDojo,
+        Request::TransposeSplit { .. } => AuditOperation::TransposeSplit,
+        Request::EqualizeDojo { .. } => AuditOperation::EqualizeDojo,
+        Request::BreakSplintToDojo { .. } => AuditOperation::BreakSplintToDojo,
+        Request::JoinSplintIntoDojo { .. } => AuditOperation::JoinSplintIntoDojo,
+        Request::AddFloatingSplint { .. } => AuditOperation::AddFloatingSplint,
+        Request::ToggleFloatingSplint { .. } => AuditOperation::ToggleFloatingSplint,
+        Request::SetFloatingSplintRect { .. } => AuditOperation::SetFloatingSplintRect,
+        Request::CloseFloatingSplint { .. } => AuditOperation::CloseFloatingSplint,
+        Request::JumpPrompt { .. } => AuditOperation::JumpPrompt,
+        Request::LastCommandOutput { .. } => AuditOperation::LastCommandOutput,
     }
 }
 
@@ -346,6 +386,7 @@ mod tests {
                 incarnation: None,
                 query: "needle".into(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 max_results: 16,
             }),
             AuditOperation::SearchScrollback

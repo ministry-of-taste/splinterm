@@ -293,6 +293,7 @@ mod tests {
             lair_id: lair.id,
             dojo_id: dojo.id,
             focus,
+            endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
         }
     }
 

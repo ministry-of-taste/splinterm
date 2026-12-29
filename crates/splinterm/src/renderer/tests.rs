@@ -367,6 +367,8 @@ fn incremental_snapshot() -> TerminalSnapshot {
                         attributes,
                     })
                     .collect(),
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             })
             .collect(),
         history_generation: 1,
@@ -378,6 +380,10 @@ fn incremental_snapshot() -> TerminalSnapshot {
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -1196,6 +1202,8 @@ fn forward_and_reverse_viewport_scroll_copy_match_clean_full_repaint() {
                         attributes: default_attributes(),
                     })
                     .collect(),
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             })
             .collect();
         let mut incremental = SnapshotFrame::load_scaled(&initial, 120).expect("initial frame");
@@ -2810,6 +2818,8 @@ fn shaping_snapshot(lines: &[&str]) -> TerminalSnapshot {
                     attributes: default_attributes(),
                 })
                 .collect(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         })
         .collect();
     snapshot.input_modes.cursor_visible = false;

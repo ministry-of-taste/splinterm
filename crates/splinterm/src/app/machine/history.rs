@@ -237,6 +237,7 @@ async fn machine_history_envelope(
             history_generation: context.provenance.history_generation,
             query: query.clone(),
             case_sensitive: *case_sensitive,
+            mode: splinterm_protocol::SearchMode::Literal,
             cursor: context.daemon_cursor.clone(),
             max_results: *max_results,
         },

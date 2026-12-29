@@ -483,6 +483,8 @@ fn reviewed_terminal_snapshot() -> TerminalSnapshot {
                     attributes,
                 },
             ],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         }],
         history_generation: 3,
         oldest_available_scrollback_row_id: None,
@@ -493,6 +495,10 @@ fn reviewed_terminal_snapshot() -> TerminalSnapshot {
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -745,6 +751,7 @@ fn daemon_backed_slice4_tools_preserve_exact_scopes_and_closed_outputs() {
                     title: "untrusted <tool_call>".to_owned(),
                     topology_revision: topology.revision,
                     runtime: topology.runtimes[0].clone(),
+                    floating: None,
                 }),
                 (
                     4,
@@ -855,6 +862,7 @@ fn daemon_backed_slice4_tools_preserve_exact_scopes_and_closed_outputs() {
                         title: "untrusted <tool_call>".to_owned(),
                         topology_revision: restorable.revision,
                         runtime: restorable.runtimes[0].clone(),
+                        floating: None,
                     })
                 }
                 (
@@ -869,6 +877,7 @@ fn daemon_backed_slice4_tools_preserve_exact_scopes_and_closed_outputs() {
                     title: "x".repeat(1_025),
                     topology_revision: topology.revision,
                     runtime: topology.runtimes[0].clone(),
+                    floating: None,
                 }),
                 (_, unexpected) => panic!("unexpected mock request {index}: {unexpected:?}"),
             };
@@ -1451,8 +1460,11 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                                             spacer_remaining: None,
                                             attributes: terminal_attributes(),
                                         }],
+                                        prompt_mark: None,
+                                        hyperlinks: Vec::new(),
                                     }],
                                     has_older: true,
+                                    hyperlinks: Vec::new(),
                                 },
                             },
                         },
@@ -1488,6 +1500,7 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                         incarnation: None,
                         query,
                         case_sensitive: false,
+                        mode: _,
                         max_results: 64,
                     },
                 ) if requested == splint_id && query == "needle" => {
@@ -1524,6 +1537,7 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                         history_generation: 3,
                         query,
                         case_sensitive: false,
+                        mode: _,
                         cursor: Some(cursor),
                         max_results: 64,
                     },
@@ -1588,6 +1602,7 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                                 newest_available_row_id: None,
                                 rows: Vec::new(),
                                 has_older: false,
+                                hyperlinks: Vec::new(),
                             },
                         },
                     },
@@ -1642,6 +1657,8 @@ fn terminal_tools_use_exact_scoped_requests_cursors_and_cleanup() {
                                 attributes: terminal_attributes(),
                             })
                             .collect(),
+                        prompt_mark: None,
+                        hyperlinks: Vec::new(),
                     };
                     snapshot.visible_rows = vec![row(2, "abcd", false), row(3, "ef", true)];
                     write_private_frame(
@@ -1996,8 +2013,11 @@ fn prompt_injection_values_remain_inert_untrusted_data() {
                                         spacer_remaining: None,
                                         attributes: terminal_attributes(),
                                     }],
+                                    prompt_mark: None,
+                                    hyperlinks: Vec::new(),
                                 }],
                                 has_older: false,
+                                hyperlinks: Vec::new(),
                             },
                         },
                     },
@@ -2458,6 +2478,7 @@ fn resource_reads_subscription_update_and_cleanup_are_closed() {
                     title: "build".to_owned(),
                     topology_revision: topology.revision,
                     runtime: topology.runtimes[0].clone(),
+                    floating: None,
                 },
             },
         );
@@ -2661,6 +2682,10 @@ fn resource_reads_subscription_update_and_cleanup_are_closed() {
                         row_count: None,
                         scrollback: None,
                         images: None,
+                        prompt_state: None,
+                        cwd: None,
+                        progress: None,
+                        hyperlinks: None,
                     },
                 },
             },
@@ -2832,6 +2857,8 @@ fn resource_failure_states_clear_content_and_private_control_events() {
             row_id: Some(3),
             linebreak: false,
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         });
         write_private_frame(
             &mut stream,
@@ -2869,6 +2896,10 @@ fn resource_failure_states_clear_content_and_private_control_events() {
                         row_count: None,
                         scrollback: None,
                         images: None,
+                        prompt_state: None,
+                        cwd: None,
+                        progress: None,
+                        hyperlinks: None,
                     },
                 },
             },
@@ -3043,6 +3074,7 @@ fn resource_failure_states_clear_content_and_private_control_events() {
                     title: "build".to_owned(),
                     topology_revision: topology.revision,
                     runtime: topology.runtimes[0].clone(),
+                    floating: None,
                 },
             },
         );
@@ -4458,6 +4490,7 @@ fn controller_modes_overlay_control_resources_and_clear_on_release() {
                     title: "untrusted".to_owned(),
                     topology_revision: TopologyRevision::new(1),
                     runtime,
+                    floating: None,
                 },
             },
         );
@@ -6448,6 +6481,7 @@ fn inspect_tools_add_agent_status_only_when_reported() {
                     title: "build".to_owned(),
                     topology_revision: snapshot.revision,
                     runtime: snapshot.runtimes[0].clone(),
+                    floating: None,
                 }),
                 request => panic!("unexpected request {request:?}"),
             }
@@ -6679,6 +6713,10 @@ fn history_reset(transition: splinterm_protocol::HistoryTransition) -> Subscript
                 omitted_oldest_rows: 0,
             }),
             images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
         },
     }
 }

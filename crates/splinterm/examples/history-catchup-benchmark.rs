@@ -337,6 +337,10 @@ fn pane_state(history_rows: usize, mode: ViewportMode) -> PaneState {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         },
         viewport: ScrollbackViewport::default(),
     };
@@ -437,6 +441,10 @@ fn base_update(
         row_count: None,
         scrollback,
         images: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: None,
     }
 }
 
