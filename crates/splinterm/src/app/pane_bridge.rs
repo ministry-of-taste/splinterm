@@ -1915,6 +1915,10 @@ async fn execute_pane_search(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "bounded scrollback pagination, deduplication, and sanitization stay together for capture limits"
+)]
 async fn fetch_command_output_text(
     control: &mut Connection,
     splint_id: SplintId,
@@ -1962,6 +1966,7 @@ async fn fetch_command_output_text(
         .and_then(|row| row.row_id);
     let mut revision = snapshot.revision;
     let history_generation = snapshot.history_generation;
+    let mut resync_retries = 0usize;
     while let Some(before) = earliest_seen {
         if before <= span.start_row_id || rows.len() >= MAX_CAPTURE_LINES {
             break;
@@ -1980,6 +1985,7 @@ async fn fetch_command_output_text(
             .await?
         {
             Response::ScrollbackPage { page, .. } => {
+                resync_retries = 0;
                 if page.rows.is_empty() {
                     break;
                 }
@@ -1994,8 +2000,17 @@ async fn fetch_command_output_text(
                 current_revision,
                 history_generation: current_gen,
                 ..
-            } if current_gen == history_generation && current_revision > revision => {
-                revision = current_revision;
+            } => {
+                let Some(next_revision) = super::scrollback_editor::next_scrollback_resync_revision(
+                    revision,
+                    history_generation,
+                    current_revision,
+                    current_gen,
+                    &mut resync_retries,
+                ) else {
+                    break;
+                };
+                revision = next_revision;
             }
             _ => break,
         }
@@ -2204,7 +2219,8 @@ pub(in crate::app) const fn terminal_grid_limits(
 /// reaches its negotiated subscription limit or rejects the attach.
 #[allow(
     clippy::too_many_arguments,
-    reason = "pooled pane setup takes the endpoint pool, config, image cache, and control policy"
+    clippy::too_many_lines,
+    reason = "pooled pane setup takes the endpoint pool, config, image cache, and control policy with cleanup on failure"
 )]
 pub(in crate::app) async fn prepare_live_pane_pooled(
     factory: &ConnectionFactory,
@@ -2231,21 +2247,35 @@ pub(in crate::app) async fn prepare_live_pane_pooled(
         .await;
     };
     let incarnation = attached.snapshot.incarnation;
-    let subscription_id = attached.subscription_id;
+    let handle_id = attached.handle_id;
     let mut control = match factory.connect().await {
         Ok(control) => control,
         Err(error) => {
-            pool.detach_pane(subscription_id).await;
+            pool.detach_pane(handle_id).await;
             return Err(error);
         }
     };
-    if control.live_incarnation(splint_id).await? != incarnation {
-        pool.detach_pane(subscription_id).await;
+    let live_incarnation = match control.live_incarnation(splint_id).await {
+        Ok(live) => live,
+        Err(error) => {
+            pool.detach_pane(handle_id).await;
+            return Err(error);
+        }
+    };
+    if live_incarnation != incarnation {
+        pool.detach_pane(handle_id).await;
         bail!("control connection observed a different process incarnation");
     }
     let controller_id =
-        initial_pane_controller(factory, &mut control, splint_id, incarnation, claim_control)
-            .await?;
+        match initial_pane_controller(factory, &mut control, splint_id, incarnation, claim_control)
+            .await
+        {
+            Ok(controller_id) => controller_id,
+            Err(error) => {
+                pool.detach_pane(handle_id).await;
+                return Err(error);
+            }
+        };
     let (command_sender, commands) = mpsc::channel(WINDOW_COMMAND_QUEUE);
     let (resync_sender, mut resyncs) = mpsc::channel(1);
     let cancellation = tokio_util::sync::CancellationToken::new();
@@ -2272,7 +2302,7 @@ pub(in crate::app) async fn prepare_live_pane_pooled(
         loop {
             tokio::select! {
                 () = task_cancel.cancelled() => {
-                    pool_clone.detach_pane(subscription_id).await;
+                    pool_clone.detach_pane(handle_id).await;
                     if !controller_done {
                         let _ = (&mut controller).await;
                     }
@@ -2284,7 +2314,7 @@ pub(in crate::app) async fn prepare_live_pane_pooled(
                     let _ = updates.try_send(WindowUpdate::Control(false));
                 }
                 Some(()) = resyncs.recv() => {
-                    pool_clone.request_resync(subscription_id, splint_id, incarnation);
+                    pool_clone.request_resync(handle_id, splint_id, incarnation);
                 }
             }
         }

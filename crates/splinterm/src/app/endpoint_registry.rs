@@ -750,8 +750,7 @@ async fn connect_remote_factory_non_interactive(
         .await;
     env.terminal = false;
     env.user_askpass = None;
-    let session =
-        RemoteSession::connect_with_options(profile, program, timeout, &env, None).await?;
+    let session = RemoteSession::connect_non_interactive(profile, program, timeout, &env).await?;
     Ok(ConnectionFactory::from_remote_session_with_images(
         profile.name(),
         session,

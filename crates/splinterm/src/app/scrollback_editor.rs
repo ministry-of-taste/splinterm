@@ -37,8 +37,32 @@ use super::session_catalog::launch_parameters;
 pub(in crate::app) const MAX_CAPTURE_LINES: usize = 10_000;
 /// Maximum UTF-8 byte size written to the scrollback capture file (8 MiB).
 pub(in crate::app) const MAX_CAPTURE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum consecutive `ScrollbackResyncRequired` retries before stopping pagination.
+pub(in crate::app) const MAX_SCROLLBACK_RESYNC_RETRIES: usize = 8;
 /// Fallback editor when neither `[scrollback] editor`, `$VISUAL`, nor `$EDITOR` is set.
 const DEFAULT_FALLBACK_EDITOR: &str = "vi";
+
+/// Advances the scrollback pagination revision on `ScrollbackResyncRequired` up
+/// to [`MAX_SCROLLBACK_RESYNC_RETRIES`] consecutive retries, preventing infinite
+/// loops against rapidly mutating panes or misbehaving remotes.
+#[must_use]
+pub(in crate::app) fn next_scrollback_resync_revision(
+    current_revision: u64,
+    history_generation: u64,
+    response_revision: u64,
+    response_generation: u64,
+    retries: &mut usize,
+) -> Option<u64> {
+    if response_generation == history_generation
+        && response_revision > current_revision
+        && *retries < MAX_SCROLLBACK_RESYNC_RETRIES
+    {
+        *retries += 1;
+        Some(response_revision)
+    } else {
+        None
+    }
+}
 
 /// RAII handle owning one `0o600` scrollback capture file; removes it on drop.
 #[derive(Debug)]
@@ -330,6 +354,10 @@ fn truncate_utf8_bytes(text: &str, max_bytes: usize) -> &str {
 /// Collects bounded, sanitized plain text from retained scrollback + visible
 /// screen rows of `splint_id` on `connection` (capped at [`MAX_CAPTURE_LINES`]
 /// and [`MAX_CAPTURE_BYTES`]).
+#[allow(
+    clippy::too_many_lines,
+    reason = "bounded scrollback pagination, retry cap, and sanitization share one capture flow"
+)]
 pub(in crate::app) async fn fetch_bounded_scrollback_text(
     connection: &mut Connection,
     splint_id: SplintId,
@@ -365,6 +393,7 @@ pub(in crate::app) async fn fetch_bounded_scrollback_text(
         .and_then(|row| row.row_id);
     let mut terminal_revision = snapshot.revision;
     let history_generation = snapshot.history_generation;
+    let mut resync_retries = 0usize;
 
     while collected_rows < MAX_CAPTURE_LINES {
         let Some(before) = before_row_id else {
@@ -386,6 +415,7 @@ pub(in crate::app) async fn fetch_bounded_scrollback_text(
             .await?;
         match response {
             Response::ScrollbackPage { page, .. } => {
+                resync_retries = 0;
                 if page.rows.is_empty() {
                     break;
                 }
@@ -402,10 +432,18 @@ pub(in crate::app) async fn fetch_bounded_scrollback_text(
                 current_revision,
                 history_generation: current_gen,
                 ..
-            } if current_gen == history_generation && current_revision > terminal_revision => {
-                terminal_revision = current_revision;
+            } => {
+                let Some(next_revision) = next_scrollback_resync_revision(
+                    terminal_revision,
+                    history_generation,
+                    current_revision,
+                    current_gen,
+                    &mut resync_retries,
+                ) else {
+                    break;
+                };
+                terminal_revision = next_revision;
             }
-            Response::ScrollbackResyncRequired { .. } => break,
             _ => bail!("splinterd returned unexpected response during scrollback capture"),
         }
     }
@@ -604,5 +642,34 @@ mod tests {
 
         let _ = fs::remove_dir_all(&temp_root);
         let _ = fs::remove_dir_all(&symlink_root);
+    }
+
+    #[test]
+    fn scrollback_resync_retries_are_strictly_bounded() {
+        let mut retries = 0usize;
+        let mut rev = 10u64;
+        for step in 1..=MAX_SCROLLBACK_RESYNC_RETRIES {
+            let next = next_scrollback_resync_revision(rev, 3, rev + 1, 3, &mut retries);
+            assert_eq!(next, Some(rev + 1));
+            assert_eq!(retries, step);
+            rev += 1;
+        }
+        // Further incrementing revisions with unchanged generation must stop cleanly.
+        assert_eq!(
+            next_scrollback_resync_revision(rev, 3, rev + 1, 3, &mut retries),
+            None
+        );
+        assert_eq!(retries, MAX_SCROLLBACK_RESYNC_RETRIES);
+
+        // Generation change or non-advancing revision also stops immediately.
+        let mut fresh = 0usize;
+        assert_eq!(
+            next_scrollback_resync_revision(10, 3, 11, 4, &mut fresh),
+            None
+        );
+        assert_eq!(
+            next_scrollback_resync_revision(10, 3, 10, 3, &mut fresh),
+            None
+        );
     }
 }

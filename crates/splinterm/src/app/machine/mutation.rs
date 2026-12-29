@@ -132,6 +132,10 @@ pub(super) enum MachineMutation {
         yes: bool,
         expected_incarnation: Option<u64>,
     },
+    InvalidArgument {
+        operation: &'static str,
+        message: String,
+    },
 }
 
 #[allow(
@@ -263,31 +267,20 @@ pub(super) fn extract_machine_mutation(
                 title,
                 cwd,
                 command,
-            } => {
-                let Ok(rect) = FloatingRect::new(x, y, width, height) else {
-                    return Err(Command::Floating {
-                        command: FloatingCommand::Add {
-                            dojo_id,
-                            x,
-                            y,
-                            width,
-                            height,
-                            hidden,
-                            title,
-                            cwd,
-                            command,
-                        },
-                    });
-                };
-                MachineMutation::AddFloatingSplint {
+            } => match FloatingRect::new(x, y, width, height) {
+                Ok(rect) => MachineMutation::AddFloatingSplint {
                     dojo_id,
                     visible: !hidden,
                     rect,
                     title,
                     cwd,
                     command,
-                }
-            }
+                },
+                Err(error) => MachineMutation::InvalidArgument {
+                    operation: "add_floating_splint",
+                    message: error.to_string(),
+                },
+            },
             FloatingCommand::Toggle {
                 splint_id,
                 expected_incarnation,
@@ -302,25 +295,17 @@ pub(super) fn extract_machine_mutation(
                 width,
                 height,
                 expected_incarnation,
-            } => {
-                let Ok(rect) = FloatingRect::new(x, y, width, height) else {
-                    return Err(Command::Floating {
-                        command: FloatingCommand::Rect {
-                            splint_id,
-                            x,
-                            y,
-                            width,
-                            height,
-                            expected_incarnation,
-                        },
-                    });
-                };
-                MachineMutation::SetFloatingSplintRect {
+            } => match FloatingRect::new(x, y, width, height) {
+                Ok(rect) => MachineMutation::SetFloatingSplintRect {
                     splint_id,
                     rect,
                     expected_incarnation,
-                }
-            }
+                },
+                Err(error) => MachineMutation::InvalidArgument {
+                    operation: "set_floating_splint_rect",
+                    message: error.to_string(),
+                },
+            },
             FloatingCommand::Close {
                 splint_id,
                 yes,
@@ -364,6 +349,7 @@ impl MachineMutation {
             Self::ToggleFloatingSplint { .. } => "toggle_floating_splint",
             Self::SetFloatingSplintRect { .. } => "set_floating_splint_rect",
             Self::CloseFloatingSplint { .. } => "close_floating_splint",
+            Self::InvalidArgument { operation, .. } => operation,
         }
     }
 
@@ -764,6 +750,7 @@ fn machine_mutation_request(
                 splint_id: *splint_id,
             }
         }
+        MachineMutation::InvalidArgument { message, .. } => bail!("{message}"),
     })
 }
 
@@ -1288,6 +1275,10 @@ pub(super) async fn run_machine_mutation(
         )?;
         bail!("unsupported schema major {schema_major}");
     }
+    if let MachineMutation::InvalidArgument { operation, message } = mutation {
+        write_machine_read_failure(operation, CliErrorCodeV2::InvalidArgument, &message, false)?;
+        bail!("{message}");
+    }
     if mutation.confirmation_missing() {
         write_machine_read_failure(
             operation,
@@ -1459,5 +1450,53 @@ mod tests {
                 && requested_lair == lair_id
                 && name == "logs"
         ));
+    }
+
+    #[test]
+    fn invalid_floating_rect_extracts_as_invalid_argument_mutation_not_unimplemented() {
+        let add_invalid = Command::Floating {
+            command: FloatingCommand::Add {
+                dojo_id: DojoId::new(),
+                x: 900,
+                y: 900,
+                width: 500,
+                height: 500,
+                hidden: false,
+                title: None,
+                cwd: None,
+                command: Vec::new(),
+            },
+        };
+        let extracted_add = extract_machine_mutation(add_invalid)
+            .expect("invalid FloatingRect must stay in machine mutation path");
+        assert!(matches!(
+            extracted_add,
+            MachineMutation::InvalidArgument {
+                operation: "add_floating_splint",
+                ref message,
+            } if !message.is_empty()
+        ));
+        assert_eq!(extracted_add.operation(), "add_floating_splint");
+
+        let rect_invalid = Command::Floating {
+            command: FloatingCommand::Rect {
+                splint_id: SplintId::new(),
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                expected_incarnation: None,
+            },
+        };
+        let extracted_rect = extract_machine_mutation(rect_invalid)
+            .expect("invalid FloatingRect on rect must stay in machine mutation path");
+        assert!(matches!(
+            extracted_rect,
+            MachineMutation::InvalidArgument {
+                operation: "set_floating_splint_rect",
+                ref message,
+            } if !message.is_empty()
+        ));
+        assert_eq!(extracted_rect.operation(), "set_floating_splint_rect");
     }
 }

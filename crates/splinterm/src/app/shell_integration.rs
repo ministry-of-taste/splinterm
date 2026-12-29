@@ -72,8 +72,6 @@ if [[ -o interactive ]]; then
 
     __splinterm_osc7() {
         local LC_ALL=C
-        local pwd_enc="${PWD//(#m)[^-._~\/A-Za-z0-9]/${(l:3::0:)$(([##16]#MATCH))}}"
-        # Fallback pure-zsh percent encoding when extendedglob is unset.
         local encoded="" i ch hex
         for (( i = 1; i <= ${#PWD}; i++ )); do
             ch="${PWD[i]}"
