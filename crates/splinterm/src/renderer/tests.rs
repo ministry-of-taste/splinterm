@@ -1,4 +1,7 @@
-use super::{frame::select_face_for_text, *};
+use super::{
+    frame::{GlyphTable, UNINDEXED_GLYPH_SLOT, select_face_for_text},
+    *,
+};
 
 fn stage_test_font_generation() -> FontGeneration {
     stage_live_font_generation(
@@ -633,6 +636,7 @@ fn overlapping_glyphs_compose_in_foot_right_to_left_order() {
     frame.glyphs = vec![
         SnapshotGlyph {
             key: left_key,
+            cache_index: UNINDEXED_GLYPH_SLOT,
             column: 0,
             row: 0,
             cells: 1,
@@ -643,6 +647,7 @@ fn overlapping_glyphs_compose_in_foot_right_to_left_order() {
         },
         SnapshotGlyph {
             key: right_key,
+            cache_index: UNINDEXED_GLYPH_SLOT,
             column: 1,
             row: 0,
             cells: 1,
@@ -686,6 +691,7 @@ fn snapshot_fallback_uses_cell_pen_without_centering() {
     );
     frame.glyphs = vec![SnapshotGlyph {
         key,
+        cache_index: UNINDEXED_GLYPH_SLOT,
         column: 0,
         row: 0,
         cells: 2,
@@ -1536,6 +1542,7 @@ fn snapshot_framebuffer_paints_background_wide_composed_glyphs_and_cursor() {
         glyphs: vec![
             SnapshotGlyph {
                 key,
+                cache_index: 0,
                 column: 0,
                 row: 0,
                 cells: 2,
@@ -1546,6 +1553,7 @@ fn snapshot_framebuffer_paints_background_wide_composed_glyphs_and_cursor() {
             },
             SnapshotGlyph {
                 key,
+                cache_index: 0,
                 column: 0,
                 row: 0,
                 cells: 2,
@@ -1556,7 +1564,7 @@ fn snapshot_framebuffer_paints_background_wide_composed_glyphs_and_cursor() {
             },
         ],
         decorations: Vec::new(),
-        cache: HashMap::from([(
+        cache: GlyphTable::from([(
             key,
             Arc::new(CachedGlyph {
                 content: Content::Mask,
@@ -1642,6 +1650,7 @@ fn glassy_alpha_makes_only_the_default_background_translucent() {
         font_generation: Arc::clone(snapshot_font_generation().unwrap()),
         glyphs: vec![SnapshotGlyph {
             key,
+            cache_index: 0,
             column: 0,
             row: 0,
             cells: 1,
@@ -1651,7 +1660,7 @@ fn glassy_alpha_makes_only_the_default_background_translucent() {
             foreground: [200, 100, 50],
         }],
         decorations: Vec::new(),
-        cache: HashMap::from([(
+        cache: GlyphTable::from([(
             key,
             Arc::new(CachedGlyph {
                 content: Content::Mask,
@@ -1721,7 +1730,7 @@ fn damage_test_frame() -> SnapshotFrame {
         font_generation: Arc::clone(snapshot_font_generation().unwrap()),
         glyphs: Vec::new(),
         decorations: Vec::new(),
-        cache: HashMap::new(),
+        cache: GlyphTable::new(),
         backgrounds: vec![[1, 0, 0], [2, 0, 0], [3, 0, 0]],
         default_backgrounds: vec![false; 3],
         foregrounds: vec![[255, 255, 255]; 3],
@@ -2130,6 +2139,7 @@ fn add_selection_foreground_fixture(frame: &mut SnapshotFrame) {
     let key = GlyphKey { face: 0, glyph: 1 };
     frame.glyphs = vec![SnapshotGlyph {
         key,
+        cache_index: UNINDEXED_GLYPH_SLOT,
         column: 0,
         row: 0,
         cells: 1,
@@ -2281,6 +2291,7 @@ fn selection_repaint_preserves_foot_right_to_left_glyph_overlap_order() {
     frame.glyphs = vec![
         SnapshotGlyph {
             key: first,
+            cache_index: UNINDEXED_GLYPH_SLOT,
             column: 0,
             row: 0,
             cells: 1,
@@ -2291,6 +2302,7 @@ fn selection_repaint_preserves_foot_right_to_left_glyph_overlap_order() {
         },
         SnapshotGlyph {
             key: second,
+            cache_index: UNINDEXED_GLYPH_SLOT,
             column: 0,
             row: 0,
             cells: 1,
@@ -2653,7 +2665,7 @@ fn terminal_size_calculation_clamps_minimum_and_protocol_limits() {
         font_generation: Arc::clone(snapshot_font_generation().unwrap()),
         glyphs: Vec::new(),
         decorations: Vec::new(),
-        cache: HashMap::new(),
+        cache: GlyphTable::new(),
         backgrounds: Vec::new(),
         default_backgrounds: Vec::new(),
         foregrounds: Vec::new(),
@@ -3190,7 +3202,7 @@ fn live_shaping_overhanging_and_merged_glyph_ink_is_clipped_by_selection_and_cur
         frame.columns = 3;
         frame.rows = 1;
         let key = GlyphKey { face: 0, glyph: 1 };
-        frame.cache.insert(
+        let cache_index = frame.cache.insert(
             key,
             Arc::new(CachedGlyph {
                 content: Content::Mask,
@@ -3203,6 +3215,7 @@ fn live_shaping_overhanging_and_merged_glyph_ink_is_clipped_by_selection_and_cur
         );
         frame.glyphs.push(SnapshotGlyph {
             key,
+            cache_index,
             column,
             row: 0,
             cells,
@@ -3275,4 +3288,272 @@ fn live_shaping_overhanging_and_merged_glyph_ink_is_clipped_by_selection_and_cur
             }
         }
     }
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "self-contained fixture exercises coalesced runs, gaps, and wide-cell overwrites against reference RTL painting"
+)]
+fn coalesced_background_spans_match_per_cell_rtl_painting_bit_exactly() {
+    let metrics = DecorationMetrics {
+        underline_position: -1,
+        underline_thickness: 1,
+        strike_position: 1,
+        strike_thickness: 1,
+    };
+    let columns = 10_u32;
+    let rows = 3_u32;
+    let cell_count = usize::try_from(columns * rows).unwrap();
+    let red = [200, 20, 30];
+    let green = [20, 180, 40];
+    let blue = [30, 40, 210];
+    let mut backgrounds = vec![[14, 18, 22]; cell_count];
+    let mut default_backgrounds = vec![true; cell_count];
+    let mut cell_spans = vec![1_u32; cell_count];
+
+    // Row 0: 6 contiguous red cells, 1 default gap, 3 contiguous blue cells.
+    for col in 0..6 {
+        backgrounds[col] = red;
+        default_backgrounds[col] = false;
+    }
+    for col in 7..10 {
+        backgrounds[col] = blue;
+        default_backgrounds[col] = false;
+    }
+
+    // Row 1: wide cell at col 0 (red, span=2) overwriting spacer col 1 (green, span=0),
+    // followed by wide cell at col 2 (red, span=2) merging with col 4 (red, span=1),
+    // followed by col 5 (blue, span=3) overlapping col 6..7 (green, span=1).
+    let r1 = 10;
+    backgrounds[r1] = red;
+    default_backgrounds[r1] = false;
+    cell_spans[r1] = 2;
+    backgrounds[r1 + 1] = green;
+    default_backgrounds[r1 + 1] = false;
+    cell_spans[r1 + 1] = 0;
+    backgrounds[r1 + 2] = red;
+    default_backgrounds[r1 + 2] = false;
+    cell_spans[r1 + 2] = 2;
+    backgrounds[r1 + 3] = blue;
+    default_backgrounds[r1 + 3] = false;
+    cell_spans[r1 + 3] = 0;
+    backgrounds[r1 + 4] = red;
+    default_backgrounds[r1 + 4] = false;
+    backgrounds[r1 + 5] = blue;
+    default_backgrounds[r1 + 5] = false;
+    cell_spans[r1 + 5] = 3;
+    for col in 6..10 {
+        backgrounds[r1 + col] = green;
+        default_backgrounds[r1 + col] = false;
+    }
+
+    // Row 2: uniform green run across all 10 cells -> must coalesce to 1 span.
+    let r2 = 20;
+    for col in 0..10 {
+        backgrounds[r2 + col] = green;
+        default_backgrounds[r2 + col] = false;
+    }
+
+    let frame = SnapshotFrame {
+        font_ligatures: crate::font_shaping::FontLigatures::Off,
+        font_features: crate::font_shaping::FeatureSettings::default(),
+        font_size: BASE_FONT_SIZE,
+        font_generation: Arc::clone(snapshot_font_generation().unwrap()),
+        glyphs: Vec::new(),
+        decorations: Vec::new(),
+        cache: GlyphTable::new(),
+        backgrounds,
+        default_backgrounds,
+        foregrounds: vec![[235, 235, 235]; cell_count],
+        cell_metrics: vec![metrics; cell_count],
+        primary_metrics: [metrics; 4],
+        cell_spans,
+        columns,
+        rows,
+        cell_width: 4,
+        cell_height: 4,
+        ascent: 3,
+        descent: 1,
+        baseline: 3,
+        underline_position: -1,
+        underline_thickness: 1,
+        strike_position: 1,
+        strike_thickness: 1,
+        padding: TerminalPadding::uniform(2),
+        cursor: None,
+        canvas_background: [14, 18, 22],
+        background_alpha: u16::MAX,
+        cursor_color: [235, 235, 235],
+        images: Vec::new(),
+        scale_120: 120,
+    };
+    let geometry = frame.tight_geometry().unwrap();
+    let width = geometry.buffer_width();
+    let height = geometry.buffer_height();
+
+    // Verify coalescing dramatically reduces span count (row 0 -> 2 spans,
+    // row 2 -> 1 span, total 8 spans vs 29 non-default cells even with mismatched spacers).
+    let spans = frame.background_spans(&geometry, None);
+    assert_eq!(spans.len(), 8, "expected exact coalesced runs: {spans:?}");
+    assert_eq!(
+        spans.iter().filter(|span| span.row == 0).count(),
+        2,
+        "row 0 coalesces into two runs across the default gap"
+    );
+    assert_eq!(
+        spans.iter().filter(|span| span.row == 2).count(),
+        1,
+        "row 2 coalesces all 10 uniform cells into one run"
+    );
+
+    let mut actual = vec![0_u8; usize::try_from(width * height * 4).unwrap()];
+    paint_snapshot(
+        &mut actual,
+        width,
+        height,
+        &frame,
+        &geometry,
+        false,
+        CursorStyle::Block,
+    );
+
+    // Reference naive per-cell RTL painter.
+    let mut reference = vec![0_u8; actual.len()];
+    let canvas_bg = premultiplied_rgba(frame.canvas_background, alpha_u8(frame.background_alpha));
+    fill_rect(
+        &mut reference,
+        width,
+        height,
+        (0, 0, width, height),
+        canvas_bg,
+    );
+    for row in 0..frame.rows {
+        for column in (0..frame.columns).rev() {
+            let index = usize::try_from(row * frame.columns + column).unwrap();
+            if frame.default_backgrounds[index] {
+                continue;
+            }
+            if let Some((x, y, cw, ch)) = frame.cell_rect(&geometry, column, row) {
+                fill_rect(
+                    &mut reference,
+                    width,
+                    height,
+                    (x, y, cw.saturating_mul(frame.cell_spans[index].max(1)), ch),
+                    [
+                        frame.backgrounds[index][0],
+                        frame.backgrounds[index][1],
+                        frame.backgrounds[index][2],
+                        u8::MAX,
+                    ],
+                );
+            }
+        }
+    }
+    assert_eq!(
+        actual, reference,
+        "coalesced horizontal spans must be bit-exact with per-cell RTL painting"
+    );
+}
+
+#[test]
+fn indexed_glyph_table_and_render_plan_accessors_match_cpu_frame() {
+    let mut snapshot = incremental_snapshot();
+    snapshot.columns = 4;
+    for row in &mut snapshot.visible_rows {
+        let template = row.cells[0].clone();
+        row.cells.resize(4, template);
+    }
+    snapshot.visible_rows[0].cells[0].content = "A".into();
+    snapshot.visible_rows[0].cells[0].attributes.underline = UnderlineStyle::Single;
+    snapshot.visible_rows[0].cells[0].attributes.strikethrough = true;
+    snapshot.visible_rows[0].cells[1].content = "█".into();
+    snapshot.visible_rows[0].cells[1]
+        .attributes
+        .background_source = ColorSource::Rgb;
+    snapshot.visible_rows[0].cells[1].attributes.background = 0x0012_3456;
+    snapshot.visible_rows[0].cells[2].content = "B".into();
+    snapshot.visible_rows[0].cells[2]
+        .attributes
+        .background_source = ColorSource::Rgb;
+    snapshot.visible_rows[0].cells[2].attributes.background = 0x0012_3456;
+    snapshot.visible_rows[0].cells[3].content = "C".into();
+    snapshot.cursor_column = 3;
+    snapshot.cursor_row = 0;
+
+    let frame = SnapshotFrame::load_scaled(&snapshot, 120).unwrap();
+    assert_eq!(frame.columns(), u32::try_from(snapshot.columns).unwrap());
+    assert_eq!(frame.rows(), u32::try_from(snapshot.rows).unwrap());
+    assert_eq!(frame.scale_120(), 120);
+    assert!(frame.font_generation_id() > 0);
+    assert!(frame.font_size() > 0.0);
+    assert_eq!(frame.backgrounds().len(), snapshot.columns * snapshot.rows);
+    assert_eq!(
+        frame.default_backgrounds().len(),
+        snapshot.columns * snapshot.rows
+    );
+    assert_eq!(frame.foregrounds().len(), snapshot.columns * snapshot.rows);
+    assert_eq!(frame.cell_spans().len(), snapshot.columns * snapshot.rows);
+
+    // Every prepared glyph must carry a valid direct slot index matching the table.
+    let table_len = frame.glyph_table_entries().count();
+    assert!(table_len > 0);
+    for placed in frame.placed_glyphs() {
+        assert!(
+            usize::try_from(placed.cache_index()).unwrap() < table_len,
+            "glyph slot must index directly into dense table"
+        );
+        let direct = frame.glyph_for(placed);
+        let by_key = frame.cached_glyph(placed.key()).expect("key in table");
+        assert!(std::ptr::eq(direct, by_key));
+        assert_eq!(direct.width(), by_key.width());
+        assert_eq!(direct.height(), by_key.height());
+        assert_eq!(direct.data().len(), by_key.data().len());
+    }
+
+    let geometry = frame.tight_geometry().unwrap();
+    let region = Rect {
+        x: 0,
+        y: 0,
+        width: geometry.buffer_width(),
+        height: geometry.buffer_height(),
+    };
+    let plan = frame.render_plan(
+        &geometry,
+        region,
+        None,
+        true,
+        CursorStyle::Block,
+        CursorPresentation::FOCUSED_STEADY,
+    );
+    assert_eq!(plan.font_generation_id, frame.font_generation_id());
+    assert_eq!(plan.scale_120, 120);
+    assert_eq!(
+        plan.canvas_background,
+        frame.canvas_background_premultiplied_rgba()
+    );
+    // Cells 1 and 2 share 0x123456 background -> coalesced into one 2-column span.
+    assert!(
+        plan.background_spans.iter().any(|span| {
+            span.row == 0
+                && span.start_column == 1
+                && span.columns == 2
+                && span.color == [0x12, 0x34, 0x56]
+        }),
+        "expected coalesced 2-column span in render plan: {:?}",
+        plan.background_spans
+    );
+    // Full block glyph '█' resolves to an OpaqueBlock draw command.
+    assert!(
+        plan.glyphs
+            .iter()
+            .any(|draw| matches!(draw, ResolvedGlyphDraw::OpaqueBlock { .. }))
+    );
+    assert!(
+        plan.glyphs
+            .iter()
+            .any(|draw| matches!(draw, ResolvedGlyphDraw::Bitmap { .. }))
+    );
+    assert!(!plan.decorations.is_empty());
+    assert!(plan.cursor.is_some());
 }

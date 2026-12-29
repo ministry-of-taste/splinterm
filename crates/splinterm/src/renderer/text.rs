@@ -335,9 +335,10 @@ fn place_icons(
             face: ICON_FACE,
             glyph: u16::try_from(*icon as usize).context("icon index fits u16")?,
         };
-        frame.cache.insert(key, glyph);
+        let cache_index = frame.cache.insert(key, glyph);
         frame.glyphs.push(SnapshotGlyph {
             key,
+            cache_index,
             column: *column,
             row: 0,
             cells: ChromeIcon::CELLS,

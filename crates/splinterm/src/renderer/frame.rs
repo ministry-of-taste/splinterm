@@ -15,23 +15,157 @@ use swash::{scale::image::Content, shape::ShapeContext};
 
 use crate::{
     box_drawing,
+    config::CursorStyle,
     font_shaping::{FeatureSettings, FontLigatures},
-    geometry::{CellGeometry, TerminalPadding, WindowGeometry},
+    geometry::{CellGeometry, Rect, TerminalPadding, WindowGeometry},
 };
 
 use super::{
-    BOX_DRAWING_FACE, CachedGlyph, CellMetrics, FontFace, FontGeneration, GlyphKey, RenderContext,
-    SNAPSHOT_CJK, SNAPSHOT_EMOJI, SNAPSHOT_FALLBACK_START, SNAPSHOT_PRIMARY_BOLD,
-    SNAPSHOT_PRIMARY_BOLD_ITALIC, SNAPSHOT_PRIMARY_ITALIC, SNAPSHOT_PRIMARY_REGULAR, cell_metrics,
-    compatibility_render_context,
-    decorations::{DecorationMetrics, DecorationSpan},
-    images::{SnapshotImage, prepare_snapshot_images},
-    snapshot_color_advance, snapshot_glyph, u32_to_f32, with_font_ref,
+    BOX_DRAWING_FACE, CachedGlyph, CellMetrics, CursorPresentation, EffectiveCursorShape, FontFace,
+    FontGeneration, GlyphBitmapKind, GlyphKey, RenderContext, SNAPSHOT_CJK, SNAPSHOT_EMOJI,
+    SNAPSHOT_FALLBACK_START, SNAPSHOT_PRIMARY_BOLD, SNAPSHOT_PRIMARY_BOLD_ITALIC,
+    SNAPSHOT_PRIMARY_ITALIC, SNAPSHOT_PRIMARY_REGULAR, cell_metrics, compatibility_render_context,
+    cursor::{cursor_colors_for_cell, cursor_draw_rects, cursor_span, effective_cursor_shape},
+    decorations::{
+        DecorationMetrics, DecorationSpan, ResolvedDecorationDraw, resolve_decoration_span,
+    },
+    images::{ResolvedImageDraw, SnapshotImage, prepare_snapshot_images, resolve_image_draw},
+    raster::{alpha_u8, premultiplied_rgba},
+    round_to_i32, snapshot_color_advance, snapshot_glyph, u32_to_f32, with_font_ref,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct SnapshotGlyph {
+pub(super) const UNINDEXED_GLYPH_SLOT: u32 = u32::MAX;
+
+/// Compact dense glyph table backing a [`SnapshotFrame`].
+///
+/// Lookups during row preparation use the hash index to deduplicate unique
+/// `(face, glyph)` pairs, while hot composition reads directly from `entries`
+/// via [`SnapshotGlyph::cache_index`] with zero hashing.
+#[derive(Default)]
+pub(super) struct GlyphTable {
+    entries: Vec<(GlyphKey, Arc<CachedGlyph>)>,
+    indices: HashMap<GlyphKey, u32>,
+}
+
+impl GlyphTable {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear(&mut self) {
+        self.entries.clear();
+        self.indices.clear();
+    }
+
+    #[cfg(test)]
+    pub(super) fn contains_key(&self, key: &GlyphKey) -> bool {
+        self.indices.contains_key(key)
+    }
+
+    pub(super) fn get(&self, key: &GlyphKey) -> Option<&Arc<CachedGlyph>> {
+        let index = *self.indices.get(key)?;
+        self.entries
+            .get(usize::try_from(index).ok()?)
+            .map(|(_, glyph)| glyph)
+    }
+
+    pub(super) fn get_index(&self, key: &GlyphKey) -> Option<u32> {
+        self.indices.get(key).copied()
+    }
+
+    pub(super) fn get_by_slot(&self, slot: u32, key: GlyphKey) -> &CachedGlyph {
+        if let Ok(index) = usize::try_from(slot)
+            && let Some((entry_key, glyph)) = self.entries.get(index)
+            && *entry_key == key
+        {
+            return glyph;
+        }
+        &self[&key]
+    }
+
+    pub(super) fn insert(&mut self, key: GlyphKey, glyph: Arc<CachedGlyph>) -> u32 {
+        if let Some(&slot) = self.indices.get(&key)
+            && let Ok(index) = usize::try_from(slot)
+            && let Some(entry) = self.entries.get_mut(index)
+        {
+            entry.1 = glyph;
+            return slot;
+        }
+        let slot = u32::try_from(self.entries.len()).expect("frame glyph table fits u32");
+        self.entries.push((key, glyph));
+        self.indices.insert(key, slot);
+        slot
+    }
+
+    pub(super) fn get_or_insert_with(
+        &mut self,
+        key: GlyphKey,
+        create: impl FnOnce() -> Result<Arc<CachedGlyph>>,
+    ) -> Result<u32> {
+        if let Some(&slot) = self.indices.get(&key) {
+            return Ok(slot);
+        }
+        let glyph = create()?;
+        Ok(self.insert(key, glyph))
+    }
+
+    #[allow(
+        dead_code,
+        reason = "read-only iterator for Wave 2G/4A GPU atlas upload"
+    )]
+    pub(super) fn entries(&self) -> &[(GlyphKey, Arc<CachedGlyph>)] {
+        &self.entries
+    }
+
+    #[cfg(test)]
+    pub(super) fn keys(&self) -> impl Iterator<Item = &GlyphKey> {
+        self.entries.iter().map(|(key, _)| key)
+    }
+
+    pub(super) fn retain_referenced(&mut self, referenced: &HashSet<GlyphKey>) {
+        let mut compacted = Vec::with_capacity(referenced.len());
+        let mut indices = HashMap::with_capacity(referenced.len());
+        for (key, glyph) in self.entries.drain(..) {
+            if referenced.contains(&key) {
+                let slot = u32::try_from(compacted.len()).expect("compacted glyph table fits u32");
+                compacted.push((key, glyph));
+                indices.insert(key, slot);
+            }
+        }
+        self.entries = compacted;
+        self.indices = indices;
+    }
+}
+
+impl std::ops::Index<&GlyphKey> for GlyphTable {
+    type Output = Arc<CachedGlyph>;
+
+    fn index(&self, key: &GlyphKey) -> &Self::Output {
+        let slot = self.indices[key];
+        &self.entries[usize::try_from(slot).expect("glyph slot fits usize")].1
+    }
+}
+
+#[cfg(test)]
+impl<const N: usize> From<[(GlyphKey, Arc<CachedGlyph>); N]> for GlyphTable {
+    fn from(items: [(GlyphKey, Arc<CachedGlyph>); N]) -> Self {
+        let mut table = Self::new();
+        for (key, glyph) in items {
+            table.insert(key, glyph);
+        }
+        table
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SnapshotGlyph {
     pub(super) key: GlyphKey,
+    pub(super) cache_index: u32,
     /// Source grid column, not the left edge of ink or contextual dependencies.
     pub(super) column: u32,
     pub(super) row: u32,
@@ -43,6 +177,141 @@ pub(super) struct SnapshotGlyph {
     pub(super) foreground: [u8; 3],
 }
 
+impl PartialEq for SnapshotGlyph {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.column == other.column
+            && self.row == other.row
+            && self.cells == other.cells
+            && self.cluster_advance == other.cluster_advance
+            && self.x_offset == other.x_offset
+            && self.y_offset == other.y_offset
+            && self.foreground == other.foreground
+    }
+}
+
+#[allow(dead_code, reason = "read-only accessors for Wave 2G/4A GPU backend")]
+impl SnapshotGlyph {
+    #[must_use]
+    pub(crate) const fn key(self) -> GlyphKey {
+        self.key
+    }
+
+    #[must_use]
+    pub(crate) const fn cache_index(self) -> u32 {
+        self.cache_index
+    }
+
+    #[must_use]
+    pub(crate) const fn column(self) -> u32 {
+        self.column
+    }
+
+    #[must_use]
+    pub(crate) const fn row(self) -> u32 {
+        self.row
+    }
+
+    #[must_use]
+    pub(crate) const fn cells(self) -> u32 {
+        self.cells
+    }
+
+    #[must_use]
+    pub(crate) const fn cluster_advance(self) -> f32 {
+        self.cluster_advance
+    }
+
+    #[must_use]
+    pub(crate) const fn x_offset(self) -> f32 {
+        self.x_offset
+    }
+
+    #[must_use]
+    pub(crate) const fn y_offset(self) -> f32 {
+        self.y_offset
+    }
+
+    #[must_use]
+    pub(crate) const fn foreground(self) -> [u8; 3] {
+        self.foreground
+    }
+
+    #[must_use]
+    pub(crate) const fn is_box_drawing(self) -> bool {
+        self.key.face == BOX_DRAWING_FACE
+    }
+}
+
+/// One coalesced horizontal run of non-default opaque cell backgrounds.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BackgroundSpan {
+    pub(crate) row: u32,
+    pub(crate) start_column: u32,
+    pub(crate) columns: u32,
+    pub(crate) color: [u8; 3],
+}
+
+/// Resolved draw command for one placed glyph, shared between CPU SHM and GPU backends.
+#[allow(
+    dead_code,
+    reason = "read-only render-plan DTO for Wave 2G/4A GPU backend"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResolvedGlyphDraw {
+    /// Box-drawing solid block rectangle matching Foot's exact opaque fast path.
+    OpaqueBlock {
+        rect: (i32, i32, u32, u32),
+        color: [u8; 4],
+    },
+    /// Rasterized monochrome or color glyph bitmap positioned in buffer pixels.
+    Bitmap {
+        key: GlyphKey,
+        cache_index: u32,
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        kind: GlyphBitmapKind,
+        foreground: [u8; 3],
+        clip: (i32, i32, i32, i32),
+    },
+}
+
+/// Resolved cursor draw geometry and color for one frame.
+#[allow(
+    dead_code,
+    reason = "read-only render-plan DTO for Wave 2G/4A GPU backend"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedCursorDraw {
+    pub(crate) column: u32,
+    pub(crate) row: u32,
+    pub(crate) shape: EffectiveCursorShape,
+    pub(crate) color: [u8; 4],
+    pub(crate) rects: [Option<(i32, i32, u32, u32)>; 4],
+}
+
+/// Immutable front-half render plan consumed by GPU backends without duplicating
+/// shaping, rasterization, box-drawing, or Foot layout math.
+#[allow(
+    dead_code,
+    reason = "read-only render-plan DTO for Wave 2G/4A GPU backend"
+)]
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct SnapshotRenderPlan {
+    pub(crate) font_generation_id: u64,
+    pub(crate) scale_120: u16,
+    pub(crate) canvas_background: [u8; 4],
+    pub(crate) background_spans: Vec<BackgroundSpan>,
+    pub(crate) images_tier0: Vec<ResolvedImageDraw>,
+    pub(crate) images_tier1: Vec<ResolvedImageDraw>,
+    pub(crate) glyphs: Vec<ResolvedGlyphDraw>,
+    pub(crate) decorations: Vec<ResolvedDecorationDraw>,
+    pub(crate) images_tier2: Vec<ResolvedImageDraw>,
+    pub(crate) cursor: Option<ResolvedCursorDraw>,
+}
+
 /// One immutable, scale-dependent rendering of an owned daemon snapshot.
 pub(crate) struct SnapshotFrame {
     pub(super) font_generation: Arc<FontGeneration>,
@@ -51,7 +320,7 @@ pub(crate) struct SnapshotFrame {
     pub(super) font_size: f32,
     pub(super) glyphs: Vec<SnapshotGlyph>,
     pub(super) decorations: Vec<DecorationSpan>,
-    pub(super) cache: HashMap<GlyphKey, Arc<CachedGlyph>>,
+    pub(super) cache: GlyphTable,
     pub(super) backgrounds: Vec<[u8; 3]>,
     pub(super) default_backgrounds: Vec<bool>,
     pub(super) foregrounds: Vec<[u8; 3]>,
@@ -101,9 +370,505 @@ impl SnapshotFrame {
         self.images.len()
     }
 
-    #[cfg(test)]
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
     pub(crate) const fn scale_120(&self) -> u16 {
         self.scale_120
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn font_generation_id(&self) -> u64 {
+        self.font_generation.id
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn font_size(&self) -> f32 {
+        self.font_size
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn font_ligatures(&self) -> FontLigatures {
+        self.font_ligatures
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn columns(&self) -> u32 {
+        self.columns
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn rows(&self) -> u32 {
+        self.rows
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn ascent(&self) -> u32 {
+        self.ascent
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn descent(&self) -> u32 {
+        self.descent
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn baseline(&self) -> i32 {
+        self.baseline
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn padding(&self) -> TerminalPadding {
+        self.padding
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn canvas_background(&self) -> [u8; 3] {
+        self.canvas_background
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn background_alpha(&self) -> u16 {
+        self.background_alpha
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn canvas_background_premultiplied_rgba(&self) -> [u8; 4] {
+        premultiplied_rgba(self.canvas_background, alpha_u8(self.background_alpha))
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn cursor_position(&self) -> Option<(u32, u32)> {
+        self.cursor
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn cursor_color(&self) -> [u8; 3] {
+        self.cursor_color
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn backgrounds(&self) -> &[[u8; 3]] {
+        &self.backgrounds
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn default_backgrounds(&self) -> &[bool] {
+        &self.default_backgrounds
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn foregrounds(&self) -> &[[u8; 3]] {
+        &self.foregrounds
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn cell_spans(&self) -> &[u32] {
+        &self.cell_spans
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn placed_glyphs(&self) -> &[SnapshotGlyph] {
+        &self.glyphs
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn decorations(&self) -> &[DecorationSpan] {
+        &self.decorations
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn images(&self) -> &[SnapshotImage] {
+        &self.images
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) fn cached_glyph(&self, key: GlyphKey) -> Option<&CachedGlyph> {
+        self.cache.get(&key).map(Arc::as_ref)
+    }
+
+    /// Direct compact-table lookup used by the CPU hot loop and GPU atlas uploader.
+    #[inline]
+    pub(crate) fn glyph_for(&self, placed: &SnapshotGlyph) -> &CachedGlyph {
+        self.cache.get_by_slot(placed.cache_index, placed.key)
+    }
+
+    /// Iterates every unique rasterized glyph in the frame's dense table with its slot index.
+    #[allow(
+        dead_code,
+        reason = "read-only accessor for Wave 2G/4A GPU atlas upload"
+    )]
+    pub(crate) fn glyph_table_entries(
+        &self,
+    ) -> impl Iterator<Item = (u32, GlyphKey, &CachedGlyph)> {
+        self.cache
+            .entries()
+            .iter()
+            .enumerate()
+            .map(|(slot, (key, glyph))| {
+                (
+                    u32::try_from(slot).expect("glyph slot fits u32"),
+                    *key,
+                    glyph.as_ref(),
+                )
+            })
+    }
+
+    /// Emits bit-exact coalesced horizontal runs of non-default opaque cell backgrounds
+    /// for all dirty visible rows, preserving Foot's right-to-left wide-cell overwrite order.
+    pub(crate) fn for_each_background_span(
+        &self,
+        visible_columns: u32,
+        visible_rows: u32,
+        dirty_rows: Option<&[bool]>,
+        mut visit: impl FnMut(BackgroundSpan),
+    ) {
+        let rows = self.rows.min(visible_rows);
+        let cols = self.columns.min(visible_columns);
+        if rows == 0 || cols == 0 {
+            return;
+        }
+        let frame_cols = usize::try_from(self.columns).expect("frame columns fit usize");
+        for row in 0..rows {
+            if let Some(dirty) = dirty_rows
+                && !dirty
+                    .get(usize::try_from(row).expect("row fits usize"))
+                    .copied()
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+            let row_base = usize::try_from(row).expect("row fits usize") * frame_cols;
+            let mut active: Option<(u32, u32, [u8; 3])> = None;
+            for column in (0..cols).rev() {
+                let index = row_base + usize::try_from(column).expect("column fits usize");
+                if self.default_backgrounds[index] {
+                    if let Some((start, end, color)) = active.take() {
+                        visit(BackgroundSpan {
+                            row,
+                            start_column: start,
+                            columns: end - start,
+                            color,
+                        });
+                    }
+                    continue;
+                }
+                let span = self.cell_spans[index].max(1);
+                let col_end = column.saturating_add(span);
+                let color = self.backgrounds[index];
+                match active {
+                    Some((run_start, run_end, run_color))
+                        if run_color == color && col_end >= run_start =>
+                    {
+                        active = Some((column, run_end.max(col_end), color));
+                    }
+                    Some((_, run_end, _)) if col_end >= run_end => {
+                        active = Some((column, col_end, color));
+                    }
+                    Some((run_start, run_end, run_color)) => {
+                        let clipped_start = run_start.max(col_end);
+                        if clipped_start < run_end {
+                            visit(BackgroundSpan {
+                                row,
+                                start_column: clipped_start,
+                                columns: run_end - clipped_start,
+                                color: run_color,
+                            });
+                        }
+                        active = Some((column, col_end, color));
+                    }
+                    None => {
+                        active = Some((column, col_end, color));
+                    }
+                }
+            }
+            if let Some((start, end, color)) = active {
+                visit(BackgroundSpan {
+                    row,
+                    start_column: start,
+                    columns: end - start,
+                    color,
+                });
+            }
+        }
+    }
+
+    #[allow(
+        dead_code,
+        reason = "read-only render-plan helper for Wave 2G/4A GPU backend"
+    )]
+    #[must_use]
+    pub(crate) fn background_spans(
+        &self,
+        geometry: &WindowGeometry,
+        dirty_rows: Option<&[bool]>,
+    ) -> Vec<BackgroundSpan> {
+        let mut spans = Vec::new();
+        self.for_each_background_span(geometry.columns, geometry.rows, dirty_rows, |span| {
+            spans.push(span);
+        });
+        spans
+    }
+
+    #[allow(
+        dead_code,
+        reason = "read-only render-plan helper for Wave 2G/4A GPU backend"
+    )]
+    #[must_use]
+    pub(crate) fn resolve_glyph_draw(
+        &self,
+        geometry: &WindowGeometry,
+        placed: &SnapshotGlyph,
+        foreground: [u8; 3],
+        clip: Option<(i32, i32, i32, i32)>,
+    ) -> Option<ResolvedGlyphDraw> {
+        let glyph = self.glyph_for(placed);
+        let (cell_x, cell_y, _, _) = self.cell_rect(geometry, placed.column, placed.row)?;
+        let pen_x = cell_x + round_to_i32(placed.x_offset);
+        let baseline = cell_y + self.baseline - round_to_i32(placed.y_offset);
+        let grid = geometry.grid_rect;
+        let grid_clip = (
+            i32::try_from(grid.x).unwrap_or(i32::MAX),
+            i32::try_from(grid.y).unwrap_or(i32::MAX),
+            i32::try_from(grid.x.saturating_add(grid.width)).unwrap_or(i32::MAX),
+            i32::try_from(grid.y.saturating_add(grid.height)).unwrap_or(i32::MAX),
+        );
+        let clip = clip.map_or(Some(grid_clip), |clip| {
+            let intersection = (
+                grid_clip.0.max(clip.0),
+                grid_clip.1.max(clip.1),
+                grid_clip.2.min(clip.2),
+                grid_clip.3.min(clip.3),
+            );
+            (intersection.0 < intersection.2 && intersection.1 < intersection.3)
+                .then_some(intersection)
+        })?;
+        if placed.key.face == BOX_DRAWING_FACE {
+            let character = char::from_u32(u32::from(placed.key.glyph));
+            if let Some((rect_x, rect_y, rect_width, rect_height)) =
+                character.and_then(|character| {
+                    box_drawing::opaque_block_rect(character, glyph.width, glyph.height)
+                })
+            {
+                let block_left =
+                    pen_x + glyph.left + i32::try_from(rect_x).expect("block x fits i32");
+                let block_top =
+                    baseline - glyph.top + i32::try_from(rect_y).expect("block y fits i32");
+                let left = block_left.max(clip.0);
+                let top = block_top.max(clip.1);
+                let right = block_left
+                    .saturating_add(i32::try_from(rect_width).unwrap_or(i32::MAX))
+                    .min(clip.2);
+                let bottom = block_top
+                    .saturating_add(i32::try_from(rect_height).unwrap_or(i32::MAX))
+                    .min(clip.3);
+                if left < right && top < bottom {
+                    return Some(ResolvedGlyphDraw::OpaqueBlock {
+                        rect: (
+                            left,
+                            top,
+                            u32::try_from(right - left).unwrap_or(0),
+                            u32::try_from(bottom - top).unwrap_or(0),
+                        ),
+                        color: [foreground[0], foreground[1], foreground[2], 0xff],
+                    });
+                }
+                return None;
+            }
+        }
+        Some(ResolvedGlyphDraw::Bitmap {
+            key: placed.key,
+            cache_index: self
+                .cache
+                .get_index(&placed.key)
+                .unwrap_or(placed.cache_index),
+            x: pen_x + glyph.left,
+            y: baseline - glyph.top,
+            width: glyph.width,
+            height: glyph.height,
+            kind: glyph.bitmap_kind(),
+            foreground,
+            clip,
+        })
+    }
+
+    #[allow(
+        dead_code,
+        reason = "read-only render-plan helper for Wave 2G/4A GPU backend"
+    )]
+    #[must_use]
+    pub(crate) fn resolved_image_draws(
+        &self,
+        geometry: &WindowGeometry,
+        region: Rect,
+        tier: u8,
+    ) -> Vec<ResolvedImageDraw> {
+        self.images
+            .iter()
+            .enumerate()
+            .filter(|(_, image)| image.tier() == tier)
+            .filter_map(|(index, image)| resolve_image_draw(self, geometry, region, index, image))
+            .collect()
+    }
+
+    #[allow(
+        dead_code,
+        reason = "read-only render-plan helper for Wave 2G/4A GPU backend"
+    )]
+    #[must_use]
+    pub(crate) fn cursor_draw(
+        &self,
+        geometry: &WindowGeometry,
+        cursor_visible: bool,
+        cursor_style: CursorStyle,
+        presentation: CursorPresentation,
+    ) -> Option<ResolvedCursorDraw> {
+        let shape = effective_cursor_shape(cursor_style, cursor_visible, presentation);
+        if shape == EffectiveCursorShape::None {
+            return None;
+        }
+        let (column, row) = self.cursor?;
+        let index = usize::try_from(row.checked_mul(self.columns)?.checked_add(column)?).ok()?;
+        let (x, y, _, _) = self.cell_rect(geometry, column, row)?;
+        let cursor_color = cursor_colors_for_cell(
+            Some(self.cursor_color),
+            *self.foregrounds.get(index)?,
+            *self.backgrounds.get(index)?,
+        )
+        .0;
+        let rects = cursor_draw_rects(
+            self,
+            x,
+            y,
+            cursor_span(self, column, row),
+            *self.cell_metrics.get(index)?,
+            shape,
+        );
+        Some(ResolvedCursorDraw {
+            column,
+            row,
+            shape,
+            color: [cursor_color[0], cursor_color[1], cursor_color[2], 0xff],
+            rects,
+        })
+    }
+
+    /// Builds a complete front-half render plan matching CPU SHM composition order.
+    #[allow(
+        dead_code,
+        clippy::too_many_arguments,
+        reason = "read-only render-plan entrypoint for Wave 2G/4A GPU backend"
+    )]
+    #[must_use]
+    pub(crate) fn render_plan(
+        &self,
+        geometry: &WindowGeometry,
+        region: Rect,
+        dirty_rows: Option<&[bool]>,
+        cursor_visible: bool,
+        cursor_style: CursorStyle,
+        presentation: CursorPresentation,
+    ) -> SnapshotRenderPlan {
+        let row_is_dirty = |row: u32| {
+            dirty_rows.is_none_or(|rows| {
+                rows.get(usize::try_from(row).expect("row fits usize"))
+                    .copied()
+                    .unwrap_or(false)
+            })
+        };
+        let background_spans = self.background_spans(geometry, dirty_rows);
+        let images_tier0 = self.resolved_image_draws(geometry, region, 0);
+        let images_tier1 = self.resolved_image_draws(geometry, region, 1);
+        let images_tier2 = self.resolved_image_draws(geometry, region, 2);
+        let effective = effective_cursor_shape(cursor_style, cursor_visible, presentation);
+        let mut glyphs = Vec::new();
+        let mut decorations = Vec::new();
+        for row in 0..self.rows {
+            if !row_is_dirty(row) {
+                continue;
+            }
+            let glyph_start = self.glyphs.partition_point(|glyph| glyph.row < row);
+            let glyph_end = self.glyphs.partition_point(|glyph| glyph.row <= row);
+            let row_glyphs = &self.glyphs[glyph_start..glyph_end];
+            let decoration_start = self
+                .decorations
+                .partition_point(|decoration| decoration.row < row);
+            let decoration_end = self
+                .decorations
+                .partition_point(|decoration| decoration.row <= row);
+            let row_decorations = &self.decorations[decoration_start..decoration_end];
+            let mut g_end = row_glyphs.len();
+            let mut d_end = row_decorations.len();
+            for column in (0..self.columns).rev() {
+                let has_block_cursor =
+                    self.cursor == Some((column, row)) && effective == EffectiveCursorShape::Block;
+                let mut g_start = g_end;
+                while g_start > 0 && row_glyphs[g_start - 1].column == column {
+                    g_start -= 1;
+                }
+                if !has_block_cursor || self.font_ligatures != FontLigatures::Off {
+                    for placed in row_glyphs[g_start..g_end].iter().rev() {
+                        if let Some(draw) =
+                            self.resolve_glyph_draw(geometry, placed, placed.foreground, None)
+                        {
+                            glyphs.push(draw);
+                        }
+                    }
+                }
+                g_end = g_start;
+
+                let mut d_start = d_end;
+                while d_start > 0 && row_decorations[d_start - 1].column == column {
+                    d_start -= 1;
+                }
+                if !has_block_cursor {
+                    for decoration in &row_decorations[d_start..d_end] {
+                        if let Some(draw) =
+                            resolve_decoration_span(self, geometry, decoration, None)
+                        {
+                            decorations.push(draw);
+                        }
+                    }
+                }
+                d_end = d_start;
+            }
+        }
+        let cursor = self
+            .cursor
+            .filter(|(_, row)| row_is_dirty(*row))
+            .and_then(|_| self.cursor_draw(geometry, cursor_visible, cursor_style, presentation));
+        SnapshotRenderPlan {
+            font_generation_id: self.font_generation.id,
+            scale_120: self.scale_120,
+            canvas_background: self.canvas_background_premultiplied_rgba(),
+            background_spans,
+            images_tier0,
+            images_tier1,
+            glyphs,
+            decorations,
+            images_tier2,
+            cursor,
+        }
     }
 
     pub(super) fn cell_geometry(&self) -> Result<CellGeometry> {
@@ -409,7 +1174,7 @@ impl SnapshotFrame {
         let mut cell_spans = vec![1; background_len];
         let mut glyphs = Vec::new();
         let mut decorations = Vec::new();
-        let mut cache = HashMap::new();
+        let mut cache = GlyphTable::new();
         let mut shape_context = ShapeContext::new();
         let primary_metrics = primary_decoration_metrics(faces, font_size)?;
 
@@ -711,7 +1476,13 @@ impl SnapshotFrame {
             return;
         }
         let referenced: HashSet<_> = self.glyphs.iter().map(|glyph| glyph.key).collect();
-        self.cache.retain(|key, _| referenced.contains(key));
+        self.cache.retain_referenced(&referenced);
+        for glyph in &mut self.glyphs {
+            glyph.cache_index = self
+                .cache
+                .get_index(&glyph.key)
+                .unwrap_or(UNINDEXED_GLYPH_SLOT);
+        }
     }
 
     /// Marks only old/new reported cursor rows, never blink/focus presentation.
@@ -834,7 +1605,7 @@ pub(super) fn prepare_snapshot_row(
     cell_spans: &mut [u32],
     glyphs: &mut Vec<SnapshotGlyph>,
     decorations: &mut Vec<DecorationSpan>,
-    cache: &mut HashMap<GlyphKey, Arc<CachedGlyph>>,
+    cache: &mut GlyphTable,
 ) -> Result<()> {
     let Some(row) = snapshot.visible_rows.get(row_index) else {
         return Ok(());
@@ -917,27 +1688,28 @@ pub(super) fn prepare_snapshot_row(
                 face: BOX_DRAWING_FACE,
                 glyph,
             };
-            let generated =
-                if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(key) {
-                    let thickness = box_drawing::default_thickness(cell_width, cell_height, scale);
-                    box_drawing::generate(character, cell_width, cell_height, thickness)
-                        .is_some_and(|mask| {
-                            entry.insert(Arc::new(CachedGlyph {
-                                content: Content::Mask,
-                                left: 0,
-                                top: baseline,
-                                width: mask.width,
-                                height: mask.height,
-                                data: mask.data,
-                            }));
-                            true
-                        })
-                } else {
-                    true
-                };
-            if generated {
+            let slot = if let Some(slot) = cache.get_index(&key) {
+                Some(slot)
+            } else {
+                let thickness = box_drawing::default_thickness(cell_width, cell_height, scale);
+                box_drawing::generate(character, cell_width, cell_height, thickness).map(|mask| {
+                    cache.insert(
+                        key,
+                        Arc::new(CachedGlyph {
+                            content: Content::Mask,
+                            left: 0,
+                            top: baseline,
+                            width: mask.width,
+                            height: mask.height,
+                            data: mask.data,
+                        }),
+                    )
+                })
+            };
+            if let Some(cache_index) = slot {
                 glyphs.push(SnapshotGlyph {
                     key,
+                    cache_index,
                     column,
                     row: row_number,
                     cells,
@@ -978,9 +1750,9 @@ pub(super) fn prepare_snapshot_row(
                 face: face_index,
                 glyph: glyph_id,
             };
-            cache
-                .entry(key)
-                .or_insert(snapshot_glyph(faces, face_index, glyph_id, font_size)?);
+            let cache_index = cache.get_or_insert_with(key, || {
+                snapshot_glyph(faces, face_index, glyph_id, font_size)
+            })?;
             let cluster_advance = if face_index == SNAPSHOT_EMOJI {
                 f32::from(
                     i16::try_from(snapshot_color_advance(
@@ -993,6 +1765,7 @@ pub(super) fn prepare_snapshot_row(
             };
             glyphs.push(SnapshotGlyph {
                 key,
+                cache_index,
                 column,
                 row: row_number,
                 cells,
@@ -1023,7 +1796,7 @@ fn prepare_ascii_runs(
     features: &FeatureSettings,
     context: &mut ShapeContext,
     glyphs: &mut Vec<SnapshotGlyph>,
-    cache: &mut HashMap<GlyphKey, Arc<CachedGlyph>>,
+    cache: &mut GlyphTable,
     default_foreground: [u8; 3],
     default_background: [u8; 3],
 ) -> Result<Vec<bool>> {
@@ -1119,13 +1892,15 @@ fn prepare_ascii_runs(
                         face,
                         glyph: glyph.id,
                     };
-                    if let std::collections::hash_map::Entry::Vacant(entry) = cache.entry(key) {
-                        entry.insert(snapshot_glyph(faces, face, glyph.id, font_size)?);
-                    }
+                    let cache_index = cache.get_or_insert_with(key, || {
+                        snapshot_glyph(faces, face, glyph.id, font_size)
+                    })?;
+                    let cached = cache.get_by_slot(cache_index, key);
                     // Spaces remain shaping context, but empty masks need no placement or repaint.
-                    if cache[&key].width != 0 && cache[&key].height != 0 {
+                    if cached.width != 0 && cached.height != 0 {
                         glyphs.push(SnapshotGlyph {
                             key,
+                            cache_index,
                             column: u32::try_from(cluster.source.columns.start)
                                 .expect("bounded column"),
                             row: u32::try_from(row_index).expect("bounded row"),

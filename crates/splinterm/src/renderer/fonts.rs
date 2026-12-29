@@ -187,9 +187,29 @@ pub(super) enum CorpusKind {
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) struct GlyphKey {
+pub(crate) struct GlyphKey {
     pub(super) face: usize,
     pub(super) glyph: u16,
+}
+
+impl GlyphKey {
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn face(self) -> usize {
+        self.face
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn glyph(self) -> u16 {
+        self.glyph
+    }
+
+    #[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+    #[must_use]
+    pub(crate) const fn is_box_drawing(self) -> bool {
+        self.face == BOX_DRAWING_FACE
+    }
 }
 
 pub(super) const BOX_DRAWING_FACE: usize = usize::MAX;
@@ -349,13 +369,62 @@ impl FontFace {
     }
 }
 
-pub(super) struct CachedGlyph {
+/// Pixel layout of a rasterized [`CachedGlyph`].
+#[allow(dead_code, reason = "read-only accessor for Wave 2G/4A GPU backend")]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub(crate) enum GlyphBitmapKind {
+    /// One 8-bit coverage byte per pixel (`R8Unorm` atlas).
+    Mask,
+    /// Four 8-bit subpixel mask channels per pixel.
+    SubpixelMask,
+    /// Four 8-bit premultiplied RGBA bytes per pixel (`Rgba8Unorm` atlas).
+    Color,
+}
+
+pub(crate) struct CachedGlyph {
     pub(super) content: Content,
     pub(super) left: i32,
     pub(super) top: i32,
     pub(super) width: u32,
     pub(super) height: u32,
     pub(super) data: Vec<u8>,
+}
+
+#[allow(dead_code, reason = "read-only accessors for Wave 2G/4A GPU backend")]
+impl CachedGlyph {
+    #[must_use]
+    pub(crate) const fn bitmap_kind(&self) -> GlyphBitmapKind {
+        match self.content {
+            Content::Mask => GlyphBitmapKind::Mask,
+            Content::SubpixelMask => GlyphBitmapKind::SubpixelMask,
+            Content::Color => GlyphBitmapKind::Color,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn left(&self) -> i32 {
+        self.left
+    }
+
+    #[must_use]
+    pub(crate) const fn top(&self) -> i32 {
+        self.top
+    }
+
+    #[must_use]
+    pub(crate) const fn width(&self) -> u32 {
+        self.width
+    }
+
+    #[must_use]
+    pub(crate) const fn height(&self) -> u32 {
+        self.height
+    }
+
+    #[must_use]
+    pub(crate) fn data(&self) -> &[u8] {
+        &self.data
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
