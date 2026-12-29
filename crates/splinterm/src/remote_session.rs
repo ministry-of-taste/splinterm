@@ -11,18 +11,20 @@ use std::{
     path::{Path, PathBuf},
     pin::Pin,
     process::Stdio,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, PoisonError, Weak},
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail};
 use splinterm_automation_client::Connection;
-use splinterm_graphical_relay::{ClientMultiplexer, LogicalChannel};
+use splinterm_graphical_relay::{
+    ClientMultiplexer, LogicalChannel, MAX_VERSION, MIN_VERSION, VERSION_V1,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf},
     process::{Child, Command},
-    sync::watch,
+    sync::{Mutex as AsyncMutex, watch},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -34,6 +36,10 @@ use crate::{
 const MAX_SSH_DIAGNOSTIC_BYTES: usize = 16 * 1024;
 const CHILD_GRACE_PERIOD: Duration = Duration::from_millis(250);
 const AUTHENTICATION_GRACE_PERIOD: Duration = Duration::from_secs(120);
+/// Default interval between SPGR v2 keepalive probes on an active remote session.
+pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Default timeout for each SPGR v2 keepalive probe before declaring link loss.
+pub const DEFAULT_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most time negotiation may spend paused on native prompts in total, so
 /// sequential questions each get their full prompt timeout while a helper that
 /// keeps asking still ends.
@@ -224,19 +230,58 @@ impl Drop for RemoteLifetime {
     }
 }
 
-/// One authenticated OpenSSH child and its negotiated graphical multiplexer.
-#[derive(Clone, Debug)]
-pub struct RemoteSession {
+/// Observable lifecycle state of a supervised [`RemoteSession`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RemoteSessionStatus {
+    /// Outer SSH transport and SPGR multiplexer are active at `epoch`.
+    Connected { epoch: u64, protocol_version: u16 },
+    /// A single-flight reconnect attempt is currently in progress.
+    Reconnecting { epoch: u64, attempt: u32 },
+    /// Non-interactive background reconnect requires user credentials or host
+    /// confirmation. Splinterm never pops an unsolicited askpass dialog; the
+    /// user must trigger an explicit interactive reconnect.
+    NeedsInteractiveAuth { epoch: u64, reason: String },
+    /// Outer SSH transport is disconnected.
+    Disconnected { epoch: u64, reason: String },
+}
+
+#[derive(Debug)]
+struct ActiveTransport {
     multiplexer: ClientMultiplexer,
     diagnostics: Arc<Mutex<DiagnosticRing>>,
     lifetime: Arc<RemoteLifetime>,
+    epoch: u64,
     terminal: bool,
     askpass_available: bool,
+}
+
+#[derive(Debug)]
+struct SessionInner {
+    profile: RemoteProfile,
+    program: OsString,
+    negotiation_timeout: Duration,
     operation_timeout: Duration,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
+    environment: AuthEnvironment,
+    active: Mutex<ActiveTransport>,
+    reconnect_lock: AsyncMutex<()>,
+    status_tx: watch::Sender<RemoteSessionStatus>,
+}
+
+/// One supervised OpenSSH session and its negotiated SPGR graphical multiplexer.
+///
+/// Retains only the credential-free [`RemoteProfile`] and [`AuthEnvironment`]
+/// so single-flight reconnects can re-establish a dropped SSH transport without
+/// ever storing secrets or spawning unsolicited background askpass popups.
+#[derive(Clone, Debug)]
+pub struct RemoteSession {
+    inner: Arc<SessionInner>,
 }
 
 impl RemoteSession {
-    /// Starts OpenSSH from a validated profile and negotiates the graphical relay.
+    /// Starts OpenSSH from a validated profile and negotiates the graphical relay
+    /// across SPGR `1..=2` (automatically falling back to v1 for older relays).
     ///
     /// # Errors
     ///
@@ -310,103 +355,76 @@ impl RemoteSession {
         environment: &AuthEnvironment,
         native_prompt: Option<&NativePrompt>,
     ) -> Result<Self> {
+        Self::connect_with_keepalive(
+            profile,
+            program,
+            negotiation_timeout,
+            environment,
+            native_prompt,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            DEFAULT_KEEPALIVE_TIMEOUT,
+        )
+        .await
+    }
+
+    #[doc(hidden)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal test and supervision entry point binds explicit timeouts"
+    )]
+    pub async fn connect_with_keepalive(
+        profile: &RemoteProfile,
+        program: &OsStr,
+        negotiation_timeout: Duration,
+        environment: &AuthEnvironment,
+        native_prompt: Option<&NativePrompt>,
+        keepalive_interval: Duration,
+        keepalive_timeout: Duration,
+    ) -> Result<Self> {
         if negotiation_timeout.is_zero() {
             bail!("remote relay negotiation timeout must be nonzero");
         }
-        let terminal = environment.terminal;
-        let (provider, broker) = prepare_prompt(environment, native_prompt)?;
-        let askpass_available = matches!(
-            provider,
-            PromptProvider::UserAskpass | PromptProvider::NativePrompt
-        );
-        let mut child = spawn_openssh(profile, program, provider, environment, broker.as_ref())?;
-        let stdin = child
-            .child
-            .stdin
-            .take()
-            .context("OpenSSH child stdin pipe is unavailable")?;
-        let stdout = child
-            .child
-            .stdout
-            .take()
-            .context("OpenSSH child stdout pipe is unavailable")?;
-        let stderr = child
-            .child
-            .stderr
-            .take()
-            .context("OpenSSH child stderr pipe is unavailable")?;
-        // Serves prompts only from this OpenSSH child's descendants, and only
-        // until negotiation ends. Dropping it unreleased (a failure, or the
-        // status Window dropping this attempt) SIGKILLs OpenSSH before closing
-        // any open prompt, so OpenSSH never reads a refusal as an empty password.
-        let askpass_service =
-            broker.and_then(|broker| child.child.id().map(|pid| broker.serve(pid)));
-        let diagnostics = Arc::new(Mutex::new(DiagnosticRing::default()));
-        let stderr_diagnostics = diagnostics.clone();
-        let stderr_task = tokio::spawn(async move {
-            drain_stderr(stderr, stderr_diagnostics).await;
-        });
-
-        // Time a native prompt waits on the user does not count against the
-        // negotiation deadline: each sequential question gets its own full
-        // prompt timeout from the status Window.
-        let prompt_open = askpass_service
-            .as_ref()
-            .map(askpass::AskpassService::prompt_open);
-        let multiplexer = match timeout_outside_prompts(
-            negotiation_timeout,
-            MAX_NATIVE_PROMPT_PAUSE,
-            prompt_open,
-            ClientMultiplexer::negotiate(stdout, stdin),
-        )
-        .await
-        {
-            Some(Ok(multiplexer)) => multiplexer,
-            Some(Err(error)) => {
-                terminate_child(&mut child.child).await;
-                // Ends a helper still waiting on the socket, so it releases
-                // the inherited stderr pipe. OpenSSH is already dead.
-                drop(askpass_service);
-                let _ = stderr_task.await;
-                let diagnostic = rendered_diagnostics(&diagnostics);
-                return Err(anyhow::Error::new(RemoteFailure {
-                    kind: classify_failure(
-                        &format!("{error:#}\n{diagnostic}"),
-                        terminal,
-                        askpass_available,
-                    ),
-                    diagnostic: bounded_failure_message(&format!("{error:#}\n{diagnostic}")),
-                }));
-            }
-            None => {
-                terminate_child(&mut child.child).await;
-                drop(askpass_service);
-                let _ = stderr_task.await;
-                return Err(anyhow::Error::new(RemoteFailure {
-                    kind: RemoteFailureKind::TransportFailed,
-                    diagnostic: "SSH authentication or graphical relay negotiation timed out"
-                        .to_owned(),
-                }));
-            }
-        };
-
-        // Authenticated: stop serving prompts without killing OpenSSH.
-        if let Some(service) = askpass_service {
-            service.release();
+        if keepalive_interval.is_zero() || keepalive_timeout.is_zero() {
+            bail!("remote relay keepalive interval and timeout must be nonzero");
         }
-        let cancellation = CancellationToken::new();
-        let lifetime = Arc::new(RemoteLifetime {
-            cancellation: cancellation.clone(),
+        let transport = connect_transport(
+            profile,
+            program,
+            negotiation_timeout,
+            environment,
+            native_prompt,
+            false,
+            keepalive_interval,
+            keepalive_timeout,
+            1,
+        )
+        .await?;
+        let protocol_version = transport.multiplexer.protocol_version();
+        let watcher_multiplexer = transport.multiplexer.clone();
+        let watcher_cancellation = transport.lifetime.cancellation.clone();
+        let (status_tx, _) = watch::channel(RemoteSessionStatus::Connected {
+            epoch: 1,
+            protocol_version,
         });
-        tokio::spawn(supervise_child(child, cancellation, stderr_task));
-        Ok(Self {
-            multiplexer,
-            diagnostics,
-            lifetime,
-            terminal,
-            askpass_available,
+        let inner = Arc::new(SessionInner {
+            profile: profile.clone(),
+            program: program.to_os_string(),
+            negotiation_timeout,
             operation_timeout: Duration::from_secs(u64::from(profile.connect_timeout_seconds())),
-        })
+            keepalive_interval,
+            keepalive_timeout,
+            environment: environment.clone(),
+            active: Mutex::new(transport),
+            reconnect_lock: AsyncMutex::new(()),
+            status_tx,
+        });
+        spawn_transport_watcher(
+            Arc::downgrade(&inner),
+            1,
+            watcher_multiplexer,
+            watcher_cancellation,
+        );
+        Ok(Self { inner })
     }
 
     /// Opens and negotiates one independent human-interactive daemon connection.
@@ -414,26 +432,36 @@ impl RemoteSession {
     /// # Errors
     ///
     /// Returns an error when channel admission or the private daemon handshake
-    /// fails. The connection never receives local compositor or image authority.
+    /// fails. The connection never receives local compositor or sealed-memfd
+    /// image authority.
     pub async fn connect_interactive(&self) -> Result<Connection> {
-        let deadline = tokio::time::Instant::now() + self.operation_timeout;
+        let (multiplexer, diagnostics, lifetime, terminal, askpass_available) = {
+            let active = self.active_transport();
+            (
+                active.multiplexer.clone(),
+                active.diagnostics.clone(),
+                active.lifetime.clone(),
+                active.terminal,
+                active.askpass_available,
+            )
+        };
+        let deadline = tokio::time::Instant::now() + self.inner.operation_timeout;
         let channel = if let Ok(result) =
-            tokio::time::timeout_at(deadline, self.multiplexer.open_channel()).await
+            tokio::time::timeout_at(deadline, multiplexer.open_channel()).await
         {
             result.map_err(|error| {
-                let diagnostic = rendered_diagnostics(&self.diagnostics);
+                let diagnostic = rendered_diagnostics(&diagnostics);
                 anyhow::Error::new(RemoteFailure {
                     kind: classify_failure(
                         &format!("{error:#}\n{diagnostic}"),
-                        self.terminal,
-                        self.askpass_available,
+                        terminal,
+                        askpass_available,
                     ),
                     diagnostic: bounded_failure_message(&format!("{error:#}\n{diagnostic}")),
                 })
             })?
         } else {
-            let stage = self
-                .multiplexer
+            let stage = multiplexer
                 .terminal_failure()
                 .unwrap_or_else(|| "graphical relay channel admission was cancelled".to_owned());
             return Err(anyhow::Error::new(RemoteFailure {
@@ -444,7 +472,7 @@ impl RemoteSession {
         let channel_id = channel.channel_id();
         let channel = SessionChannel {
             inner: channel,
-            _lifetime: self.lifetime.clone(),
+            _lifetime: lifetime,
         };
         let (reader, writer) = tokio::io::split(channel);
         match tokio::time::timeout_at(
@@ -485,23 +513,537 @@ impl RemoteSession {
         }
     }
 
+    /// Opens one bounded SPGR v2 binary image-transfer channel to the remote
+    /// daemon's `.content` socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session negotiated SPGR v1, channel admission
+    /// times out, the concurrency limit is reached, or the relay rejects it.
+    pub async fn open_image_channel(&self) -> Result<RemoteImageChannel> {
+        let (multiplexer, diagnostics, lifetime, terminal, askpass_available) = {
+            let active = self.active_transport();
+            (
+                active.multiplexer.clone(),
+                active.diagnostics.clone(),
+                active.lifetime.clone(),
+                active.terminal,
+                active.askpass_available,
+            )
+        };
+        if !multiplexer.supports_image_channels() {
+            bail!("remote graphical relay negotiated SPGR v1 and does not support image channels");
+        }
+        let deadline = tokio::time::Instant::now() + self.inner.operation_timeout;
+        let channel = if let Ok(result) =
+            tokio::time::timeout_at(deadline, multiplexer.open_image_channel()).await
+        {
+            result.map_err(|error| {
+                let diagnostic = rendered_diagnostics(&diagnostics);
+                anyhow::Error::new(RemoteFailure {
+                    kind: classify_failure(
+                        &format!("{error:#}\n{diagnostic}"),
+                        terminal,
+                        askpass_available,
+                    ),
+                    diagnostic: bounded_failure_message(&format!("{error:#}\n{diagnostic}")),
+                })
+            })?
+        } else {
+            let stage = multiplexer.terminal_failure().unwrap_or_else(|| {
+                "graphical relay image channel admission was cancelled".to_owned()
+            });
+            return Err(anyhow::Error::new(RemoteFailure {
+                kind: RemoteFailureKind::TransportFailed,
+                diagnostic: format!("remote image channel admission timed out: {stage}"),
+            }));
+        };
+        Ok(RemoteImageChannel {
+            inner: channel,
+            _lifetime: lifetime,
+        })
+    }
+
+    /// Sends one explicit SPGR v2 keepalive probe and returns the measured RTT.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on SPGR v1 sessions, closed sessions, or timeout.
+    pub async fn keepalive(&self, timeout: Duration) -> Result<Duration> {
+        let multiplexer = self.active_transport().multiplexer.clone();
+        multiplexer.keepalive(timeout).await
+    }
+
+    /// Performs a single-flight, strictly non-interactive supervised reconnect
+    /// when the outer SSH transport has closed.
+    ///
+    /// Concurrent callers share one reconnect flight and receive the bumped
+    /// `reconnect_epoch`. This method NEVER spawns unsolicited background
+    /// askpass popups (`BatchMode=yes`, no terminal/askpass/native prompt); if
+    /// interactive authentication is required, the status transitions to
+    /// [`RemoteSessionStatus::NeedsInteractiveAuth`] and the caller must invoke
+    /// [`Self::reconnect_interactive`] after explicit user action.
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying categorized [`RemoteFailure`] or [`LocalSshFailure`].
+    pub async fn reconnect(&self) -> Result<u64> {
+        let non_interactive = AuthEnvironment {
+            terminal: false,
+            user_askpass: None,
+            agent: self.inner.environment.agent.clone(),
+        };
+        self.reconnect_inner(&non_interactive, None, true).await
+    }
+
+    /// Performs an explicit user-initiated single-flight reconnect that may use
+    /// the retained interactive [`AuthEnvironment`] and optional [`NativePrompt`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the underlying categorized [`RemoteFailure`] or [`LocalSshFailure`].
+    pub async fn reconnect_interactive(&self, prompt: Option<&NativePrompt>) -> Result<u64> {
+        self.reconnect_inner(&self.inner.environment, prompt, false)
+            .await
+    }
+
+    async fn reconnect_inner(
+        &self,
+        environment: &AuthEnvironment,
+        prompt: Option<&NativePrompt>,
+        batch_mode: bool,
+    ) -> Result<u64> {
+        let _flight = self.inner.reconnect_lock.lock().await;
+        let current_epoch = {
+            let active = self.active_transport();
+            if !active.multiplexer.is_closed() {
+                return Ok(active.epoch);
+            }
+            active.epoch
+        };
+        let _ = self
+            .inner
+            .status_tx
+            .send_replace(RemoteSessionStatus::Reconnecting {
+                epoch: current_epoch,
+                attempt: 1,
+            });
+        let next_epoch = current_epoch.saturating_add(1);
+        match connect_transport(
+            &self.inner.profile,
+            &self.inner.program,
+            self.inner.negotiation_timeout,
+            environment,
+            prompt,
+            batch_mode,
+            self.inner.keepalive_interval,
+            self.inner.keepalive_timeout,
+            next_epoch,
+        )
+        .await
+        {
+            Ok(new_transport) => {
+                let protocol_version = new_transport.multiplexer.protocol_version();
+                let watcher_multiplexer = new_transport.multiplexer.clone();
+                let watcher_cancellation = new_transport.lifetime.cancellation.clone();
+                let old_transport = {
+                    let mut active = self.active_transport();
+                    let old = std::mem::replace(&mut *active, new_transport);
+                    let _ = self
+                        .inner
+                        .status_tx
+                        .send_replace(RemoteSessionStatus::Connected {
+                            epoch: next_epoch,
+                            protocol_version,
+                        });
+                    old
+                };
+                spawn_transport_watcher(
+                    Arc::downgrade(&self.inner),
+                    next_epoch,
+                    watcher_multiplexer,
+                    watcher_cancellation,
+                );
+                drop(old_transport);
+                Ok(next_epoch)
+            }
+            Err(error) => {
+                let reason = bounded_failure_message(&format!("{error:#}"));
+                let needs_auth = batch_mode
+                    && error
+                        .downcast_ref::<RemoteFailure>()
+                        .is_some_and(|failure| {
+                            matches!(
+                                failure.kind(),
+                                RemoteFailureKind::AuthenticationFailed
+                                    | RemoteFailureKind::InteractiveAuthenticationUnavailable
+                            )
+                        });
+                let next_status = if needs_auth {
+                    RemoteSessionStatus::NeedsInteractiveAuth {
+                        epoch: current_epoch,
+                        reason,
+                    }
+                } else {
+                    RemoteSessionStatus::Disconnected {
+                        epoch: current_epoch,
+                        reason,
+                    }
+                };
+                let _ = self.inner.status_tx.send_replace(next_status);
+                Err(error)
+            }
+        }
+    }
+
+    /// Returns the credential-free [`RemoteProfile`] bound to this session.
+    #[must_use]
+    pub fn profile(&self) -> &RemoteProfile {
+        &self.inner.profile
+    }
+
+    /// Returns the negotiated SPGR outer protocol version (`1` or `2`).
+    #[must_use]
+    pub fn protocol_version(&self) -> u16 {
+        self.active_transport().multiplexer.protocol_version()
+    }
+
+    /// Returns whether the active transport supports SPGR v2 binary image channels.
+    #[must_use]
+    pub fn supports_image_channels(&self) -> bool {
+        self.active_transport()
+            .multiplexer
+            .supports_image_channels()
+    }
+
+    /// Returns whether the active transport supports SPGR v2 keepalive probes.
+    #[must_use]
+    pub fn supports_keepalive(&self) -> bool {
+        self.active_transport().multiplexer.supports_keepalive()
+    }
+
+    /// Returns the current connection epoch (`1` initially, incremented on each
+    /// successful reconnect).
+    #[must_use]
+    pub fn reconnect_epoch(&self) -> u64 {
+        self.active_transport().epoch
+    }
+
+    /// Returns whether the current outer SSH multiplexer is open.
+    #[must_use]
+    pub fn is_connected(&self) -> bool {
+        !self.active_transport().multiplexer.is_closed()
+    }
+
+    /// Returns the current supervised [`RemoteSessionStatus`].
+    #[must_use]
+    pub fn status(&self) -> RemoteSessionStatus {
+        self.inner.status_tx.borrow().clone()
+    }
+
+    /// Subscribes to live [`RemoteSessionStatus`] transitions.
+    #[must_use]
+    pub fn subscribe_status(&self) -> watch::Receiver<RemoteSessionStatus> {
+        self.inner.status_tx.subscribe()
+    }
+
     /// The profile's connect timeout, which bounds each channel admission.
     #[must_use]
-    pub const fn operation_timeout(&self) -> Duration {
-        self.operation_timeout
+    pub fn operation_timeout(&self) -> Duration {
+        self.inner.operation_timeout
     }
 
     /// Returns bounded sanitized SSH diagnostics retained for this session.
     #[must_use]
     pub fn diagnostics(&self) -> String {
-        rendered_diagnostics(&self.diagnostics)
+        let diagnostics = self.active_transport().diagnostics.clone();
+        rendered_diagnostics(&diagnostics)
     }
 
     /// Returns the terminal multiplexer failure, if one has occurred.
     #[must_use]
     pub fn terminal_failure(&self) -> Option<String> {
-        self.multiplexer.terminal_failure()
+        self.active_transport().multiplexer.terminal_failure()
     }
+
+    fn active_transport(&self) -> std::sync::MutexGuard<'_, ActiveTransport> {
+        self.inner
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// One SPGR v2 binary image-transfer byte stream tied to its SSH session lifetime.
+#[derive(Debug)]
+pub struct RemoteImageChannel {
+    inner: LogicalChannel,
+    _lifetime: Arc<RemoteLifetime>,
+}
+
+impl RemoteImageChannel {
+    /// Returns the session-unique SPGR channel identifier.
+    #[must_use]
+    pub fn channel_id(&self) -> u32 {
+        self.inner.channel_id()
+    }
+}
+
+impl AsyncRead for RemoteImageChannel {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(context, buffer)
+    }
+}
+
+impl AsyncWrite for RemoteImageChannel {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+        buffer: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(context, buffer)
+    }
+
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(context)
+    }
+
+    fn poll_shutdown(
+        mut self: Pin<&mut Self>,
+        context: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(context)
+    }
+}
+
+fn spawn_transport_watcher(
+    inner: Weak<SessionInner>,
+    epoch: u64,
+    multiplexer: ClientMultiplexer,
+    lifetime_cancellation: CancellationToken,
+) {
+    tokio::spawn(async move {
+        let reason = tokio::select! {
+            biased;
+            () = lifetime_cancellation.cancelled() => return,
+            reason = multiplexer.wait_closed() => reason,
+        };
+        let Some(inner) = inner.upgrade() else {
+            return;
+        };
+        let active = inner.active.lock().unwrap_or_else(PoisonError::into_inner);
+        if active.epoch == epoch {
+            inner.status_tx.send_if_modified(|status| {
+                if matches!(status, RemoteSessionStatus::Connected { epoch: current, .. } if *current == epoch) {
+                    *status = RemoteSessionStatus::Disconnected {
+                        epoch,
+                        reason: bounded_failure_message(&reason),
+                    };
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+        drop(active);
+    });
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "transport negotiation keeps fallback and keepalive setup together"
+)]
+async fn connect_transport(
+    profile: &RemoteProfile,
+    program: &OsStr,
+    negotiation_timeout: Duration,
+    environment: &AuthEnvironment,
+    native_prompt: Option<&NativePrompt>,
+    batch_mode: bool,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
+    epoch: u64,
+) -> Result<ActiveTransport> {
+    match connect_transport_once(
+        profile,
+        program,
+        negotiation_timeout,
+        environment,
+        native_prompt,
+        batch_mode,
+        MIN_VERSION,
+        MAX_VERSION,
+        keepalive_interval,
+        keepalive_timeout,
+        epoch,
+    )
+    .await
+    {
+        Ok(transport) => Ok(transport),
+        Err(error)
+            if error
+                .downcast_ref::<RemoteFailure>()
+                .is_some_and(|failure| {
+                    failure.kind() == RemoteFailureKind::MultiplexerIncompatible
+                }) =>
+        {
+            // Automatic fallback for legacy SPGR v1-only relays that reject a v2
+            // range Hello. Never re-triggers an unsolicited native prompt.
+            let fallback_env = AuthEnvironment {
+                terminal: false,
+                user_askpass: None,
+                agent: environment.agent.clone(),
+            };
+            connect_transport_once(
+                profile,
+                program,
+                negotiation_timeout,
+                &fallback_env,
+                None,
+                batch_mode,
+                VERSION_V1,
+                VERSION_V1,
+                keepalive_interval,
+                keepalive_timeout,
+                epoch,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one negotiation helper keeps prompt lifecycle, child reaping, and keepalive together"
+)]
+async fn connect_transport_once(
+    profile: &RemoteProfile,
+    program: &OsStr,
+    negotiation_timeout: Duration,
+    environment: &AuthEnvironment,
+    native_prompt: Option<&NativePrompt>,
+    batch_mode: bool,
+    min_version: u16,
+    max_version: u16,
+    keepalive_interval: Duration,
+    keepalive_timeout: Duration,
+    epoch: u64,
+) -> Result<ActiveTransport> {
+    let terminal = !batch_mode && environment.terminal;
+    let (provider, broker) = if batch_mode {
+        (PromptProvider::Unavailable, None)
+    } else {
+        prepare_prompt(environment, native_prompt)?
+    };
+    let askpass_available = matches!(
+        provider,
+        PromptProvider::UserAskpass | PromptProvider::NativePrompt
+    );
+    let mut child = spawn_openssh(
+        profile,
+        program,
+        provider,
+        environment,
+        broker.as_ref(),
+        batch_mode,
+    )?;
+    let stdin = child
+        .child
+        .stdin
+        .take()
+        .context("OpenSSH child stdin pipe is unavailable")?;
+    let stdout = child
+        .child
+        .stdout
+        .take()
+        .context("OpenSSH child stdout pipe is unavailable")?;
+    let stderr = child
+        .child
+        .stderr
+        .take()
+        .context("OpenSSH child stderr pipe is unavailable")?;
+    // Serves prompts only from this OpenSSH child's descendants, and only
+    // until negotiation ends. Dropping it unreleased (a failure, or the
+    // status Window dropping this attempt) SIGKILLs OpenSSH before closing
+    // any open prompt, so OpenSSH never reads a refusal as an empty password.
+    let askpass_service = broker.and_then(|broker| child.child.id().map(|pid| broker.serve(pid)));
+    let diagnostics = Arc::new(Mutex::new(DiagnosticRing::default()));
+    let stderr_diagnostics = diagnostics.clone();
+    let stderr_task = tokio::spawn(async move {
+        drain_stderr(stderr, stderr_diagnostics).await;
+    });
+
+    // Time a native prompt waits on the user does not count against the
+    // negotiation deadline: each sequential question gets its own full
+    // prompt timeout from the status Window.
+    let prompt_open = askpass_service
+        .as_ref()
+        .map(askpass::AskpassService::prompt_open);
+    let multiplexer = match timeout_outside_prompts(
+        negotiation_timeout,
+        MAX_NATIVE_PROMPT_PAUSE,
+        prompt_open,
+        ClientMultiplexer::negotiate_range(stdout, stdin, min_version, max_version),
+    )
+    .await
+    {
+        Some(Ok(multiplexer)) => multiplexer,
+        Some(Err(error)) => {
+            terminate_child(&mut child.child).await;
+            // Ends a helper still waiting on the socket, so it releases
+            // the inherited stderr pipe. OpenSSH is already dead.
+            drop(askpass_service);
+            let _ = stderr_task.await;
+            let diagnostic = rendered_diagnostics(&diagnostics);
+            return Err(anyhow::Error::new(RemoteFailure {
+                kind: classify_failure(
+                    &format!("{error:#}\n{diagnostic}"),
+                    terminal,
+                    askpass_available,
+                ),
+                diagnostic: bounded_failure_message(&format!("{error:#}\n{diagnostic}")),
+            }));
+        }
+        None => {
+            terminate_child(&mut child.child).await;
+            drop(askpass_service);
+            let _ = stderr_task.await;
+            return Err(anyhow::Error::new(RemoteFailure {
+                kind: RemoteFailureKind::TransportFailed,
+                diagnostic: "SSH authentication or graphical relay negotiation timed out"
+                    .to_owned(),
+            }));
+        }
+    };
+
+    // Authenticated: stop serving prompts without killing OpenSSH.
+    if let Some(service) = askpass_service {
+        service.release();
+    }
+    if multiplexer.supports_keepalive() {
+        let _ = multiplexer.start_keepalive(keepalive_interval, keepalive_timeout);
+    }
+    let cancellation = CancellationToken::new();
+    let lifetime = Arc::new(RemoteLifetime {
+        cancellation: cancellation.clone(),
+    });
+    tokio::spawn(supervise_child(child, cancellation, stderr_task));
+    Ok(ActiveTransport {
+        multiplexer,
+        diagnostics,
+        lifetime,
+        epoch,
+        terminal,
+        askpass_available,
+    })
 }
 
 #[derive(Debug)]
@@ -568,6 +1110,7 @@ fn prepare_prompt(
 
 /// Builds the OpenSSH command with piped protocol stdio and only the askpass
 /// environment the selected provider needs.
+#[cfg(test)]
 fn ssh_command(
     profile: &RemoteProfile,
     program: &OsStr,
@@ -575,8 +1118,22 @@ fn ssh_command(
     environment: &AuthEnvironment,
     broker: Option<&AskpassBroker>,
 ) -> Command {
+    ssh_command_with_batch_mode(profile, program, provider, environment, broker, false)
+}
+
+fn ssh_command_with_batch_mode(
+    profile: &RemoteProfile,
+    program: &OsStr,
+    provider: PromptProvider,
+    environment: &AuthEnvironment,
+    broker: Option<&AskpassBroker>,
+    batch_mode: bool,
+) -> Command {
     let plan = profile.ssh_plan();
     let mut command = Command::new(program);
+    if batch_mode {
+        command.arg("-o").arg("BatchMode=yes");
+    }
     if environment.agent.add_keys {
         // The fixed plan never sets AddKeysToAgent, so this is the only value.
         command.arg("-o").arg("AddKeysToAgent=yes");
@@ -592,7 +1149,11 @@ fn ssh_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    if provider == PromptProvider::UserAskpass
+    if batch_mode {
+        command
+            .env_remove("SSH_ASKPASS")
+            .env_remove("SSH_ASKPASS_REQUIRE");
+    } else if provider == PromptProvider::UserAskpass
         && let Some(user_askpass) = &environment.user_askpass
     {
         // Exactly the program that was validated.
@@ -846,22 +1407,24 @@ fn spawn_openssh(
     provider: PromptProvider,
     environment: &AuthEnvironment,
     broker: Option<&AskpassBroker>,
+    batch_mode: bool,
 ) -> Result<OpenSsh> {
-    let terminal_modes = (provider == PromptProvider::Terminal)
+    let terminal_modes = (!batch_mode && provider == PromptProvider::Terminal)
         .then(ControllingTerminal::open)
         .flatten()
         .and_then(TerminalModeGuard::capture);
-    let child = ssh_command(profile, program, provider, environment, broker)
-        .spawn()
-        .map_err(|error| {
-            LocalSshFailure::new(
-                LocalSshProblem::OpenSshUnavailable,
-                &format!(
-                    "cannot launch OpenSSH executable {}: {error}",
-                    program.to_string_lossy()
-                ),
-            )
-        })?;
+    let child =
+        ssh_command_with_batch_mode(profile, program, provider, environment, broker, batch_mode)
+            .spawn()
+            .map_err(|error| {
+                LocalSshFailure::new(
+                    LocalSshProblem::OpenSshUnavailable,
+                    &format!(
+                        "cannot launch OpenSSH executable {}: {error}",
+                        program.to_string_lossy()
+                    ),
+                )
+            })?;
     Ok(OpenSsh {
         child,
         _terminal_modes: terminal_modes,
@@ -1672,5 +2235,293 @@ mod tests {
         );
         assert_eq!(&arguments[2..], fixed);
         assert_eq!(auth_sock(&full), Some(Some(socket.into_os_string())));
+    }
+
+    const FAKE_SSH_FIXTURE: &str = include_str!("../tests/fixtures/fake_ssh.py");
+
+    fn install_fake_ssh(directory: &Path, mode: &str) -> PathBuf {
+        let path = directory.join("ssh");
+        let source = FAKE_SSH_FIXTURE.replace(
+            "mode = os.environ.get('SPLINTERM_FAKE_SSH_MODE', 'read-only')",
+            &format!("mode = {mode:?}"),
+        );
+        fs::write(&path, source).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn spgr_v2_negotiates_image_channels_and_respects_config_flag() {
+        use tokio::io::AsyncWriteExt as _;
+
+        use crate::endpoint::{ConnectionFactory, ImageTransport};
+
+        let directory = scratch_directory("spgr-v2-images");
+        let ssh = install_fake_ssh(&directory, "read-only");
+        let profile = agent_profile();
+        let session = RemoteSession::connect_with_program(&profile, ssh.as_os_str())
+            .await
+            .unwrap();
+        assert_eq!(session.protocol_version(), 2);
+        assert!(session.supports_image_channels());
+        assert!(session.supports_keepalive());
+        assert_eq!(session.reconnect_epoch(), 1);
+        assert_eq!(
+            session.status(),
+            RemoteSessionStatus::Connected {
+                epoch: 1,
+                protocol_version: 2,
+            }
+        );
+
+        let factory_enabled = ConnectionFactory::from_remote_session("test", session.clone());
+        assert_eq!(
+            factory_enabled.capabilities().image_transport,
+            ImageTransport::RemoteBinaryChunks
+        );
+        let mut channel = factory_enabled.open_remote_image_channel().await.unwrap();
+        channel.write_all(b"chunk-payload").await.unwrap();
+        channel.flush().await.unwrap();
+        let mut response = [0_u8; 17];
+        channel.read_exact(&mut response).await.unwrap();
+        assert_eq!(&response, b"IMG:chunk-payload");
+        drop(channel);
+
+        let factory_disabled =
+            ConnectionFactory::from_remote_session_with_images("test", session.clone(), false);
+        assert_eq!(
+            factory_disabled.capabilities().image_transport,
+            ImageTransport::Unavailable
+        );
+        assert!(factory_disabled.open_remote_image_channel().await.is_err());
+
+        drop(factory_enabled);
+        drop(factory_disabled);
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert_eq!(fs::read_to_string(directory.join("count")).unwrap(), "1");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn spgr_v1_fallback_handles_v1_only_and_legacy_strict_relays() {
+        use crate::endpoint::{ConnectionFactory, ImageTransport};
+
+        for (mode, expected_spawns) in [("v1-only", "1"), ("v1-legacy-strict", "2")] {
+            let directory = scratch_directory(&format!("spgr-{mode}"));
+            let ssh = install_fake_ssh(&directory, mode);
+            let profile = agent_profile();
+            let session = RemoteSession::connect_with_program(&profile, ssh.as_os_str())
+                .await
+                .unwrap();
+            assert_eq!(session.protocol_version(), 1, "{mode}");
+            assert!(!session.supports_image_channels(), "{mode}");
+            assert!(!session.supports_keepalive(), "{mode}");
+            assert!(session.open_image_channel().await.is_err(), "{mode}");
+
+            let factory = ConnectionFactory::from_remote_session("test", session.clone());
+            assert_eq!(
+                factory.capabilities().image_transport,
+                ImageTransport::Unavailable,
+                "{mode}"
+            );
+            assert!(factory.open_remote_image_channel().await.is_err(), "{mode}");
+
+            let mut conn = factory.connect().await.unwrap();
+            assert!(matches!(
+                conn.request(splinterm_protocol::Request::Ping)
+                    .await
+                    .unwrap(),
+                splinterm_protocol::Response::Pong
+            ));
+            drop(conn);
+            drop(factory);
+            drop(session);
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            assert_eq!(
+                fs::read_to_string(directory.join("count")).unwrap(),
+                expected_spawns,
+                "{mode}"
+            );
+            fs::remove_dir_all(directory).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn spgr_v2_keepalive_detects_healthy_and_stalled_links() {
+        let healthy_dir = scratch_directory("keepalive-ok");
+        let ssh_ok = install_fake_ssh(&healthy_dir, "read-only");
+        let profile = agent_profile();
+        let session_ok = RemoteSession::connect_with_keepalive(
+            &profile,
+            ssh_ok.as_os_str(),
+            Duration::from_secs(5),
+            &AuthEnvironment::default(),
+            None,
+            Duration::from_millis(60),
+            Duration::from_millis(500),
+        )
+        .await
+        .unwrap();
+        let rtt = session_ok.keepalive(Duration::from_secs(1)).await.unwrap();
+        assert!(rtt < Duration::from_secs(1));
+        assert!(session_ok.is_connected());
+        drop(session_ok);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(
+            fs::read_to_string(healthy_dir.join("events.jsonl"))
+                .unwrap()
+                .contains("keepalive-ping")
+        );
+        fs::remove_dir_all(healthy_dir).unwrap();
+
+        let stalled_dir = scratch_directory("keepalive-stall");
+        let ssh_stall = install_fake_ssh(&stalled_dir, "stall-keepalive");
+        let session_stall = RemoteSession::connect_with_keepalive(
+            &profile,
+            ssh_stall.as_os_str(),
+            Duration::from_secs(5),
+            &AuthEnvironment::default(),
+            None,
+            Duration::from_millis(40),
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap();
+        let mut status_rx = session_stall.subscribe_status();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                status_rx.changed().await.unwrap();
+                if matches!(
+                    &*status_rx.borrow(),
+                    RemoteSessionStatus::Disconnected { .. }
+                ) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stalled keepalive transitions session to Disconnected");
+        assert!(!session_stall.is_connected());
+        drop(session_stall);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        fs::remove_dir_all(stalled_dir).unwrap();
+    }
+
+    async fn kill_pid_and_wait_disconnected(
+        directory: &Path,
+        pid_file: &str,
+        session: &RemoteSession,
+    ) {
+        let pid = fs::read_to_string(directory.join(pid_file)).unwrap();
+        assert!(
+            std::process::Command::new("kill")
+                .args(["-KILL", pid.trim()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut status_rx = session.subscribe_status();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while session.is_connected() {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .expect("killed SSH process marks session disconnected");
+    }
+
+    #[tokio::test]
+    async fn supervised_reconnect_coalesces_concurrent_callers_and_bumps_epoch() {
+        let directory = scratch_directory("supervised-reconnect");
+        let ssh = install_fake_ssh(&directory, "read-only");
+        let profile = agent_profile();
+        let session = RemoteSession::connect_with_program(&profile, ssh.as_os_str())
+            .await
+            .unwrap();
+        assert_eq!(session.reconnect_epoch(), 1);
+        kill_pid_and_wait_disconnected(&directory, "pid-1", &session).await;
+
+        // Concurrent callers share one single-flight reconnect and see epoch 2.
+        let (a, b, c) = tokio::join!(
+            session.reconnect(),
+            session.reconnect(),
+            session.reconnect()
+        );
+        assert_eq!(a.unwrap(), 2);
+        assert_eq!(b.unwrap(), 2);
+        assert_eq!(c.unwrap(), 2);
+        assert_eq!(session.reconnect_epoch(), 2);
+        assert_eq!(
+            session.status(),
+            RemoteSessionStatus::Connected {
+                epoch: 2,
+                protocol_version: 2,
+            }
+        );
+        assert_eq!(fs::read_to_string(directory.join("count")).unwrap(), "2");
+        let mut conn = session.connect_interactive().await.unwrap();
+        assert!(matches!(
+            conn.request(splinterm_protocol::Request::Ping)
+                .await
+                .unwrap(),
+            splinterm_protocol::Response::Pong
+        ));
+        drop(conn);
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervised_background_reconnect_never_spawns_unsolicited_askpass() {
+        let auth_dir = scratch_directory("reconnect-needs-auth");
+        let ssh_auth = install_fake_ssh(&auth_dir, "require-interactive-auth-on-reconnect");
+        let fake_askpass = auth_dir.join("askpass");
+        fs::write(&fake_askpass, "#!/bin/sh\necho secret\n").unwrap();
+        fs::set_permissions(&fake_askpass, fs::Permissions::from_mode(0o700)).unwrap();
+        let env_with_askpass = AuthEnvironment {
+            terminal: false,
+            user_askpass: Some(fake_askpass.into_os_string()),
+            agent: AgentSetup::default(),
+        };
+        let profile = agent_profile();
+        let session = RemoteSession::connect_with_options(
+            &profile,
+            ssh_auth.as_os_str(),
+            Duration::from_secs(5),
+            &env_with_askpass,
+            None,
+        )
+        .await
+        .unwrap();
+        kill_pid_and_wait_disconnected(&auth_dir, "pid-1", &session).await;
+
+        // Background non-interactive reconnect must NOT invoke askpass.
+        let err = session.reconnect().await.unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<RemoteFailure>().unwrap().kind(),
+            RemoteFailureKind::AuthenticationFailed
+        );
+        assert!(matches!(
+            session.status(),
+            RemoteSessionStatus::NeedsInteractiveAuth { epoch: 1, .. }
+        ));
+        let argv_after_bg: Vec<String> =
+            serde_json::from_slice(&fs::read(auth_dir.join("argv.json")).unwrap()).unwrap();
+        assert!(argv_after_bg.iter().any(|arg| arg == "BatchMode=yes"));
+
+        // Explicit user-initiated interactive reconnect is allowed to use askpass.
+        assert_eq!(session.reconnect_interactive(None).await.unwrap(), 2);
+        assert_eq!(
+            session.status(),
+            RemoteSessionStatus::Connected {
+                epoch: 2,
+                protocol_version: 2,
+            }
+        );
+        drop(session);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        fs::remove_dir_all(auth_dir).unwrap();
     }
 }

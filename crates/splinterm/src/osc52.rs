@@ -22,6 +22,8 @@ use std::{
 use splinterm_protocol::ClipboardSelection;
 use tokio::sync::oneshot;
 
+use crate::endpoint::EndpointId;
+
 /// How long a pane waits for its Window's answer before answering empty.
 /// Shorter than the daemon's own wait, so the program hears the answer.
 pub const QUERY_ANSWER_TIMEOUT: Duration = Duration::from_millis(1_500);
@@ -179,6 +181,64 @@ impl Osc52Hub {
     }
 }
 
+/// Per-endpoint OSC 52 policies: local panes follow `[clipboard] osc52`
+/// (default `copy-paste`), while remote panes follow `[remote] osc52`
+/// (default `copy`, preventing remote programs from silently reading local
+/// clipboard secrets).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct EndpointOsc52Policies {
+    pub local: Osc52Policy,
+    pub remote: Osc52Policy,
+}
+
+impl Default for EndpointOsc52Policies {
+    fn default() -> Self {
+        Self {
+            local: Osc52Policy::CopyPaste,
+            remote: Osc52Policy::Copy,
+        }
+    }
+}
+
+impl EndpointOsc52Policies {
+    /// Returns the effective [`Osc52Policy`] for `endpoint`.
+    #[must_use]
+    pub const fn policy_for(self, endpoint: &EndpointId) -> Osc52Policy {
+        policy_for_endpoint(endpoint, self.local, self.remote)
+    }
+
+    /// Whether programs on `endpoint` may set the local clipboard via OSC 52.
+    #[must_use]
+    pub const fn allows_set(self, endpoint: &EndpointId) -> bool {
+        self.policy_for(endpoint).allows_set()
+    }
+
+    /// Whether programs on `endpoint` may read the local clipboard via OSC 52.
+    #[must_use]
+    pub const fn allows_read(self, endpoint: &EndpointId) -> bool {
+        self.policy_for(endpoint).allows_read()
+    }
+
+    /// Answers an OSC 52 query originating from `endpoint`.
+    #[must_use]
+    pub fn query_answer(self, endpoint: &EndpointId, read: Option<Vec<u8>>) -> Vec<u8> {
+        query_answer(self.policy_for(endpoint), read)
+    }
+}
+
+/// Resolves the effective OSC 52 policy for `endpoint`.
+#[must_use]
+pub const fn policy_for_endpoint(
+    endpoint: &EndpointId,
+    local: Osc52Policy,
+    remote: Osc52Policy,
+) -> Osc52Policy {
+    match endpoint {
+        EndpointId::Local => local,
+        EndpointId::Remote(_) => remote,
+    }
+}
+
 /// The text a query answers with under `policy`: the clipboard's text, or
 /// nothing when the policy refuses or the clipboard read gave no UTF-8 text.
 #[must_use]
@@ -295,5 +355,33 @@ mod tests {
         for receiver in rest {
             assert_eq!(receiver.await.unwrap(), b"x");
         }
+    }
+
+    #[test]
+    fn endpoint_policies_isolate_remote_reads_from_local_clipboard() {
+        let policies = EndpointOsc52Policies::default();
+        let local = EndpointId::Local;
+        let remote = EndpointId::remote("wintermute").unwrap();
+
+        assert_eq!(policies.policy_for(&local), Osc52Policy::CopyPaste);
+        assert_eq!(policies.policy_for(&remote), Osc52Policy::Copy);
+        assert!(policies.allows_set(&local) && policies.allows_read(&local));
+        assert!(policies.allows_set(&remote) && !policies.allows_read(&remote));
+        assert_eq!(
+            policies.query_answer(&local, Some(b"secret".to_vec())),
+            b"secret"
+        );
+        assert!(
+            policies
+                .query_answer(&remote, Some(b"secret".to_vec()))
+                .is_empty()
+        );
+
+        let locked_remote = EndpointOsc52Policies {
+            local: Osc52Policy::CopyPaste,
+            remote: Osc52Policy::Off,
+        };
+        assert!(!locked_remote.allows_set(&remote));
+        assert!(!locked_remote.allows_read(&remote));
     }
 }

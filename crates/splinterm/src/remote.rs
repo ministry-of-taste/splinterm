@@ -25,6 +25,12 @@ const MAX_IDENTITY_FILES: usize = 8;
 const MIN_CONNECT_TIMEOUT_SECONDS: u16 = 1;
 const MAX_CONNECT_TIMEOUT_SECONDS: u16 = 300;
 const DEFAULT_CONNECT_TIMEOUT_SECONDS: u16 = 15;
+const MIN_SERVER_ALIVE_INTERVAL_SECONDS: u16 = 1;
+const MAX_SERVER_ALIVE_INTERVAL_SECONDS: u16 = 300;
+const DEFAULT_SERVER_ALIVE_INTERVAL_SECONDS: u16 = 15;
+const MIN_SERVER_ALIVE_COUNT_MAX: u16 = 1;
+const MAX_SERVER_ALIVE_COUNT_MAX: u16 = 10;
+const DEFAULT_SERVER_ALIVE_COUNT_MAX: u16 = 3;
 const DEFAULT_REMOTE_EXECUTABLE: &str = "/usr/bin/splinterm";
 
 fn default_remote_executable() -> String {
@@ -52,10 +58,22 @@ struct RawRemoteProfile {
     known_hosts_file: Option<String>,
     #[serde(default = "default_connect_timeout_seconds")]
     connect_timeout_seconds: u16,
+    #[serde(default = "default_server_alive_interval_seconds")]
+    server_alive_interval_seconds: u16,
+    #[serde(default = "default_server_alive_count_max")]
+    server_alive_count_max: u16,
 }
 
 const fn default_connect_timeout_seconds() -> u16 {
     DEFAULT_CONNECT_TIMEOUT_SECONDS
+}
+
+const fn default_server_alive_interval_seconds() -> u16 {
+    DEFAULT_SERVER_ALIVE_INTERVAL_SECONDS
+}
+
+const fn default_server_alive_count_max() -> u16 {
+    DEFAULT_SERVER_ALIVE_COUNT_MAX
 }
 
 /// One validated named OpenSSH destination.
@@ -69,6 +87,8 @@ pub struct RemoteProfile {
     executable: String,
     known_hosts_file: Option<PathBuf>,
     connect_timeout_seconds: u16,
+    server_alive_interval_seconds: u16,
+    server_alive_count_max: u16,
 }
 
 impl RemoteProfile {
@@ -114,6 +134,18 @@ impl RemoteProfile {
         self.connect_timeout_seconds
     }
 
+    /// Returns the bounded OpenSSH `ServerAliveInterval` in seconds.
+    #[must_use]
+    pub const fn server_alive_interval_seconds(&self) -> u16 {
+        self.server_alive_interval_seconds
+    }
+
+    /// Returns the bounded OpenSSH `ServerAliveCountMax`.
+    #[must_use]
+    pub const fn server_alive_count_max(&self) -> u16 {
+        self.server_alive_count_max
+    }
+
     /// Constructs the fixed, non-shell OpenSSH process plan.
     #[must_use]
     pub fn ssh_plan(&self) -> SshLaunchPlan {
@@ -137,6 +169,16 @@ impl RemoteProfile {
             OsString::from("SessionType=default"),
             OsString::from("-o"),
             OsString::from(format!("ConnectTimeout={}", self.connect_timeout_seconds)),
+            OsString::from("-o"),
+            OsString::from(format!(
+                "ServerAliveInterval={}",
+                self.server_alive_interval_seconds
+            )),
+            OsString::from("-o"),
+            OsString::from(format!(
+                "ServerAliveCountMax={}",
+                self.server_alive_count_max
+            )),
         ];
         if let Some(port) = self.port {
             arguments.push(OsString::from("-p"));
@@ -289,6 +331,20 @@ impl RemoteCatalog {
                     "remote profile {name} connect timeout must be {MIN_CONNECT_TIMEOUT_SECONDS}..={MAX_CONNECT_TIMEOUT_SECONDS} seconds"
                 );
             }
+            if !(MIN_SERVER_ALIVE_INTERVAL_SECONDS..=MAX_SERVER_ALIVE_INTERVAL_SECONDS)
+                .contains(&raw.server_alive_interval_seconds)
+            {
+                bail!(
+                    "remote profile {name} server alive interval must be {MIN_SERVER_ALIVE_INTERVAL_SECONDS}..={MAX_SERVER_ALIVE_INTERVAL_SECONDS} seconds"
+                );
+            }
+            if !(MIN_SERVER_ALIVE_COUNT_MAX..=MAX_SERVER_ALIVE_COUNT_MAX)
+                .contains(&raw.server_alive_count_max)
+            {
+                bail!(
+                    "remote profile {name} server alive count max must be {MIN_SERVER_ALIVE_COUNT_MAX}..={MAX_SERVER_ALIVE_COUNT_MAX}"
+                );
+            }
             if raw.identity_files.len() > MAX_IDENTITY_FILES {
                 bail!("remote profile {name} has too many identity files");
             }
@@ -319,6 +375,8 @@ impl RemoteCatalog {
                     identity_files,
                     known_hosts_file,
                     connect_timeout_seconds: raw.connect_timeout_seconds,
+                    server_alive_interval_seconds: raw.server_alive_interval_seconds,
+                    server_alive_count_max: raw.server_alive_count_max,
                 },
             );
         }
@@ -529,8 +587,51 @@ connect_timeout_seconds = 23
                 .any(|argument| argument == "PermitLocalCommand=no")
         );
         assert!(args.iter().any(|argument| argument == "RemoteCommand=none"));
+        assert!(
+            args.iter()
+                .any(|argument| argument == "ServerAliveInterval=15")
+        );
+        assert!(
+            args.iter()
+                .any(|argument| argument == "ServerAliveCountMax=3")
+        );
         assert!(!args.iter().any(|argument| argument.contains("fixture key")));
         fs::remove_dir_all(home).unwrap();
+    }
+
+    #[test]
+    fn server_alive_options_are_bounded_and_included_in_ssh_plan() {
+        let catalog = RemoteCatalog::parse(
+            "version = 1\n[remotes.keepalive]\nhost = \"example.invalid\"\nserver_alive_interval_seconds = 30\nserver_alive_count_max = 5\n",
+            None,
+        )
+        .unwrap();
+        let profile = catalog.get("keepalive").unwrap();
+        assert_eq!(profile.server_alive_interval_seconds(), 30);
+        assert_eq!(profile.server_alive_count_max(), 5);
+        let args: Vec<String> = profile
+            .ssh_plan()
+            .arguments()
+            .iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-o", "ServerAliveInterval=30"])
+        );
+        assert!(
+            args.windows(2)
+                .any(|pair| pair == ["-o", "ServerAliveCountMax=5"])
+        );
+
+        for bad in [
+            "version = 1\n[remotes.bad]\nhost = \"safe\"\nserver_alive_interval_seconds = 0\n",
+            "version = 1\n[remotes.bad]\nhost = \"safe\"\nserver_alive_interval_seconds = 301\n",
+            "version = 1\n[remotes.bad]\nhost = \"safe\"\nserver_alive_count_max = 0\n",
+            "version = 1\n[remotes.bad]\nhost = \"safe\"\nserver_alive_count_max = 11\n",
+        ] {
+            assert!(RemoteCatalog::parse(bad, None).is_err(), "{bad}");
+        }
     }
 
     #[test]

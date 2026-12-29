@@ -1,15 +1,74 @@
 //! Explicit local-versus-remote daemon endpoint capabilities.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::{
+    fmt,
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
+};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use splinterm_automation_client::Connection;
 use splinterm_core::SplintId;
 
 use crate::{
-    handoff_control::HandoffControlRestore, handoff_status::HandoffStatusHub, osc52::Osc52Hub,
-    remote::RemoteProfile, remote_askpass::NativePrompt, remote_session::RemoteSession,
+    handoff_control::HandoffControlRestore,
+    handoff_status::HandoffStatusHub,
+    osc52::Osc52Hub,
+    remote::{RemoteProfile, is_valid_profile_name},
+    remote_askpass::NativePrompt,
+    remote_session::{RemoteImageChannel, RemoteSession},
 };
+
+/// Stable identity of the daemon endpoint backing a Window tab or runtime slot.
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum EndpointId {
+    #[default]
+    Local,
+    Remote(String),
+}
+
+impl EndpointId {
+    /// Builds a validated remote endpoint identifier for a configured SSH profile name.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `profile` is not a valid remote profile name.
+    pub fn remote(profile: &str) -> Result<Self> {
+        if !is_valid_profile_name(profile) {
+            bail!("remote endpoint profile name {profile:?} is invalid");
+        }
+        Ok(Self::Remote(profile.to_owned()))
+    }
+
+    /// Returns `true` only for the local trusted daemon endpoint.
+    #[must_use]
+    pub const fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    /// Returns `true` for any remote SSH profile endpoint.
+    #[must_use]
+    pub const fn is_remote(&self) -> bool {
+        matches!(self, Self::Remote(_))
+    }
+
+    /// Returns the local SSH profile name for a remote endpoint, or `None` locally.
+    #[must_use]
+    pub fn remote_profile(&self) -> Option<&str> {
+        match self {
+            Self::Local => None,
+            Self::Remote(profile) => Some(profile.as_str()),
+        }
+    }
+}
+
+impl fmt::Display for EndpointId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Local => formatter.write_str("local"),
+            Self::Remote(profile) => write!(formatter, "remote:{profile}"),
+        }
+    }
+}
 
 /// Informational connection-time identity, not a security or authority signal.
 /// Constructed only from a remote endpoint's negotiated daemon metadata.
@@ -46,8 +105,33 @@ impl RemoteDisplayIdentity {
 /// Whether terminal image bodies may be retrieved for an endpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ImageTransport {
+    /// Local trusted Unix-socket endpoint (may use sealed memfd or binary chunks).
     LocalTrusted,
+    /// Remote SPGR v2 endpoint (strictly `BinaryChunks` over `OpenImageChannel`;
+    /// never `SealedMemfd`).
+    RemoteBinaryChunks,
+    /// Terminal images are unavailable or disabled for this endpoint.
     Unavailable,
+}
+
+impl ImageTransport {
+    /// Returns `true` when terminal images may be retrieved for this endpoint.
+    #[must_use]
+    pub const fn is_available(self) -> bool {
+        !matches!(self, Self::Unavailable)
+    }
+
+    /// Returns `true` only when local sealed-memfd transfers are permitted.
+    #[must_use]
+    pub const fn supports_sealed_memfd(self) -> bool {
+        matches!(self, Self::LocalTrusted)
+    }
+
+    /// Returns `true` when binary chunk transfers are permitted.
+    #[must_use]
+    pub const fn supports_binary_chunks(self) -> bool {
+        matches!(self, Self::LocalTrusted | Self::RemoteBinaryChunks)
+    }
 }
 
 /// How graphical compositor focus may be published to the daemon.
@@ -99,7 +183,10 @@ pub struct EndpointCapabilities {
 #[derive(Debug)]
 enum EndpointKind {
     Local,
-    Remote(RemoteSession),
+    Remote {
+        profile: String,
+        session: RemoteSession,
+    },
 }
 
 /// A cloneable factory bound to exactly one local or authenticated remote endpoint.
@@ -189,14 +276,32 @@ impl ConnectionFactory {
         }
     }
 
-    /// Authenticates one remote profile and binds all factory clones to it.
+    /// Authenticates one remote profile and binds all factory clones to it,
+    /// enabling SPGR v2 binary-chunk remote images when negotiated.
     ///
     /// # Errors
     ///
     /// Returns an error when OpenSSH or graphical-relay negotiation fails.
     pub async fn remote(profile: &RemoteProfile) -> Result<Self> {
+        Self::remote_with_options(profile, true).await
+    }
+
+    /// Like [`Self::remote`], explicitly controlling whether SPGR v2 remote
+    /// images are enabled (`[remote] images`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when OpenSSH or graphical-relay negotiation fails.
+    pub async fn remote_with_options(
+        profile: &RemoteProfile,
+        remote_images_enabled: bool,
+    ) -> Result<Self> {
         let session = RemoteSession::connect(profile).await?;
-        Ok(Self::from_remote_session(profile.name(), session))
+        Ok(Self::from_remote_session_with_images(
+            profile.name(),
+            session,
+            remote_images_enabled,
+        ))
     }
 
     /// Like [`Self::remote`], but asks through `prompt` (the status Window)
@@ -209,17 +314,56 @@ impl ConnectionFactory {
         profile: &RemoteProfile,
         prompt: &NativePrompt,
     ) -> Result<Self> {
-        let session = RemoteSession::connect_with_prompt(profile, prompt).await?;
-        Ok(Self::from_remote_session(profile.name(), session))
+        Self::remote_with_prompt_and_options(profile, prompt, true).await
     }
 
+    /// Like [`Self::remote_with_prompt`], explicitly controlling whether SPGR v2
+    /// remote images are enabled (`[remote] images`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when OpenSSH or graphical-relay negotiation fails.
+    pub async fn remote_with_prompt_and_options(
+        profile: &RemoteProfile,
+        prompt: &NativePrompt,
+        remote_images_enabled: bool,
+    ) -> Result<Self> {
+        let session = RemoteSession::connect_with_prompt(profile, prompt).await?;
+        Ok(Self::from_remote_session_with_images(
+            profile.name(),
+            session,
+            remote_images_enabled,
+        ))
+    }
+
+    /// Wraps an already-connected [`RemoteSession`], defaulting to enabled
+    /// remote binary-chunk images when the session negotiated SPGR v2.
     #[doc(hidden)]
     #[must_use]
     pub fn from_remote_session(profile_name: &str, session: RemoteSession) -> Self {
+        Self::from_remote_session_with_images(profile_name, session, true)
+    }
+
+    /// Wraps an already-connected [`RemoteSession`] with an explicit
+    /// `[remote] images` preference.
+    #[must_use]
+    pub fn from_remote_session_with_images(
+        profile_name: &str,
+        session: RemoteSession,
+        remote_images_enabled: bool,
+    ) -> Self {
+        let image_transport = if remote_images_enabled && session.supports_image_channels() {
+            ImageTransport::RemoteBinaryChunks
+        } else {
+            ImageTransport::Unavailable
+        };
         Self {
-            endpoint: Arc::new(EndpointKind::Remote(session)),
+            endpoint: Arc::new(EndpointKind::Remote {
+                profile: profile_name.to_owned(),
+                session,
+            }),
             capabilities: Arc::new(EndpointCapabilities {
-                image_transport: ImageTransport::Unavailable,
+                image_transport,
                 graphical_focus_publication: GraphicalFocusPublication::Disabled,
                 launch_semantics: LaunchSemantics::RemoteInteractive,
                 // Plan 0072 M3: confirmed in this Window's own dialog, through
@@ -246,7 +390,7 @@ impl ConnectionFactory {
     pub async fn connect(&self) -> Result<Connection> {
         let mut connection = match self.endpoint.as_ref() {
             EndpointKind::Local => Connection::connect().await?,
-            EndpointKind::Remote(session) => session.connect_interactive().await?,
+            EndpointKind::Remote { session, .. } => session.connect_interactive().await?,
         };
         if let Some(correlation) = crate::diagnostics::global()
             .and_then(crate::diagnostics::ClientDiagnostics::protocol_correlation)
@@ -254,6 +398,40 @@ impl ConnectionFactory {
             connection.set_diagnostic_correlation(correlation);
         }
         Ok(connection)
+    }
+
+    /// Opens one bounded SPGR v2 binary image-transfer channel on a remote endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when this endpoint is local, remote images are disabled
+    /// or unsupported (SPGR v1), or channel admission fails.
+    pub async fn open_remote_image_channel(&self) -> Result<RemoteImageChannel> {
+        if self.capabilities.image_transport != ImageTransport::RemoteBinaryChunks {
+            bail!("remote image transport is unavailable for this endpoint");
+        }
+        match self.endpoint.as_ref() {
+            EndpointKind::Local => bail!("local endpoint does not use remote image channels"),
+            EndpointKind::Remote { session, .. } => session.open_image_channel().await,
+        }
+    }
+
+    /// Returns the stable [`EndpointId`] for this factory.
+    #[must_use]
+    pub fn endpoint_id(&self) -> EndpointId {
+        match self.endpoint.as_ref() {
+            EndpointKind::Local => EndpointId::Local,
+            EndpointKind::Remote { profile, .. } => EndpointId::Remote(profile.clone()),
+        }
+    }
+
+    /// Returns the underlying [`RemoteSession`] for a remote endpoint, or `None` locally.
+    #[must_use]
+    pub fn remote_session(&self) -> Option<&RemoteSession> {
+        match self.endpoint.as_ref() {
+            EndpointKind::Local => None,
+            EndpointKind::Remote { session, .. } => Some(session),
+        }
     }
 
     /// Freeze this Window's display identity from its initial protocol connection.
@@ -308,7 +486,7 @@ impl ConnectionFactory {
     pub fn remote_operation_timeout(&self) -> Option<std::time::Duration> {
         match self.endpoint.as_ref() {
             EndpointKind::Local => None,
-            EndpointKind::Remote(session) => Some(session.operation_timeout()),
+            EndpointKind::Remote { session, .. } => Some(session.operation_timeout()),
         }
     }
 }
@@ -400,5 +578,41 @@ mod tests {
         assert!(forces.contains(splint, 3), "the other pane still forces it");
         drop(second);
         assert!(!forces.contains(splint, 3));
+    }
+
+    #[test]
+    fn endpoint_id_validates_remote_profiles_and_distinguishes_local() {
+        let local = EndpointId::Local;
+        assert!(local.is_local());
+        assert!(!local.is_remote());
+        assert_eq!(local.remote_profile(), None);
+        assert_eq!(local.to_string(), "local");
+        assert_eq!(ConnectionFactory::local().endpoint_id(), EndpointId::Local);
+        assert!(ConnectionFactory::local().remote_session().is_none());
+
+        let remote = EndpointId::remote("wintermute").unwrap();
+        assert!(!remote.is_local());
+        assert!(remote.is_remote());
+        assert_eq!(remote.remote_profile(), Some("wintermute"));
+        assert_eq!(remote.to_string(), "remote:wintermute");
+
+        assert!(EndpointId::remote("").is_err());
+        assert!(EndpointId::remote("bad name").is_err());
+        assert!(EndpointId::remote("bad\nname").is_err());
+    }
+
+    #[test]
+    fn image_transport_capability_helpers_enforce_sealed_memfd_boundary() {
+        assert!(ImageTransport::LocalTrusted.is_available());
+        assert!(ImageTransport::LocalTrusted.supports_sealed_memfd());
+        assert!(ImageTransport::LocalTrusted.supports_binary_chunks());
+
+        assert!(ImageTransport::RemoteBinaryChunks.is_available());
+        assert!(!ImageTransport::RemoteBinaryChunks.supports_sealed_memfd());
+        assert!(ImageTransport::RemoteBinaryChunks.supports_binary_chunks());
+
+        assert!(!ImageTransport::Unavailable.is_available());
+        assert!(!ImageTransport::Unavailable.supports_sealed_memfd());
+        assert!(!ImageTransport::Unavailable.supports_binary_chunks());
     }
 }
