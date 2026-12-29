@@ -6808,6 +6808,12 @@ async fn revoke_retired_identities(
     reason: &'static str,
 ) {
     {
+        let mut notifications = state.notifications.lock().unwrap();
+        for &splint_id in splint_ids {
+            notifications.remove(splint_id);
+        }
+    }
+    {
         let mut focus = state.graphical_focus.lock().await;
         if focus
             .as_ref()
@@ -7416,7 +7422,8 @@ fn requested_limits(request: &Request, active_subscriptions: usize) -> policy::R
         | Request::SplitSplint { .. }
         | Request::SplitSplintAutomation { .. }
         | Request::NewDojo { .. }
-        | Request::NewDojoAutomation { .. } => {
+        | Request::NewDojoAutomation { .. }
+        | Request::AddFloatingSplint { .. } => {
             limits.spawn_count = Some(1);
         }
         _ => {}
@@ -9502,7 +9509,8 @@ fn spawn_audit_metadata(request: &Request) -> (Option<usize>, Option<String>) {
     | Request::CreateTransientLair { launch, .. }
     | Request::SplitSplint { launch, .. }
     | Request::RelaunchSplint { launch, .. }
-    | Request::NewDojo { launch, .. }) = request
+    | Request::NewDojo { launch, .. }
+    | Request::AddFloatingSplint { launch, .. }) = request
     else {
         return (None, None);
     };
@@ -11219,6 +11227,7 @@ async fn handle_authorized_request(
                 *lair = candidate;
                 begin_runtime_shutdowns(&state.retiring, runtimes.remove(splint_id))
             };
+            state.notifications.lock().unwrap().remove(splint_id);
             publish_topology(state, topology_revision, TopologyChangeKind::SplintClosed).await;
             drop(transaction);
             // Committed: the closed Splints left the registry, so capture
@@ -13101,6 +13110,7 @@ async fn handle_authorized_request(
                 *topology = candidate;
                 begin_runtime_shutdowns(&state.retiring, runtimes.remove(splint_id))
             };
+            state.notifications.lock().unwrap().remove(splint_id);
             publish_topology(
                 state,
                 topology_revision,
@@ -18693,7 +18703,27 @@ struct NotificationLimiter {
 }
 
 impl NotificationLimiter {
+    fn remove(&mut self, splint_id: SplintId) {
+        self.per_splint.remove(&splint_id);
+    }
+
     fn admit(&mut self, splint_id: SplintId, now: Instant) -> (bool, NotificationAuditDecision) {
+        if !self.per_splint.contains_key(&splint_id) && self.per_splint.len() >= MAX_LIVE_SPLINTS {
+            // Evict idle entries first; if still at capacity, evict the stalest entry so
+            // daemon memory remains strictly bounded over daemon lifetime.
+            self.per_splint.retain(|_, budget| {
+                now.saturating_duration_since(budget.last_refill) < NOTIFICATION_AUDIT_WINDOW
+            });
+            if self.per_splint.len() >= MAX_LIVE_SPLINTS
+                && let Some(oldest_id) = self
+                    .per_splint
+                    .iter()
+                    .min_by_key(|(_, budget)| budget.last_refill)
+                    .map(|(&id, _)| id)
+            {
+                self.per_splint.remove(&oldest_id);
+            }
+        }
         let entry = self
             .per_splint
             .entry(splint_id)
@@ -37343,6 +37373,124 @@ mod tests {
 
         for runtime in state.runtimes.lock().await.drain() {
             let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn add_floating_splint_enforces_max_spawn_count_and_records_spawn_audit_metadata() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let (lair_id, dojo_id, rev) = {
+            let mut topology = state.topology.write().await;
+            let lair = topology
+                .create_lair("policy-float", PathBuf::from("/tmp"))
+                .unwrap();
+            let lair_id = lair.id;
+            let dojo_id = lair.dojos[0].id;
+            (lair_id, dojo_id, topology.revision())
+        };
+
+        let mut peer = PeerIdentity::for_test();
+        let exec = executable_identity::ExecutableIdentity::from_pid(std::process::id()).unwrap();
+        let exec_path = exec.path.clone();
+        let exec_sha = exec.sha256.clone();
+        peer.install_persistent_executable(exec);
+
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let policy_path = dir.join("float-spawn-policy.json");
+        let policy = serde_json::json!({
+            "schema": "splinterm.policy.v2",
+            "rules": [{
+                "id": "float-spawn-once",
+                "executable": {
+                    "path": exec_path,
+                    "sha256": exec_sha,
+                },
+                "scopes": ["process_spawn", "topology_layout_mutate"],
+                "resources": [{"kind": "lair", "lair_id": lair_id}],
+                "limits": {"max_spawn_count": 1},
+            }],
+        });
+        std::fs::write(&policy_path, serde_json::to_vec(&policy).unwrap()).unwrap();
+        std::fs::set_permissions(&policy_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let topology = state.topology.read().await.clone();
+            let generation = state
+                .policy
+                .lock()
+                .await
+                .reload(Some(policy_path.as_path()), &topology);
+            assert_eq!(generation.diagnostic, None);
+        }
+
+        let make_add = |expected_topology_revision: TopologyRevision| Request::AddFloatingSplint {
+            expected_topology_revision,
+            dojo_id,
+            visible: true,
+            rect: splinterm_core::FloatingRect::new(100, 100, 500, 400).unwrap(),
+            launch: splinterm_protocol::LaunchParameters {
+                cwd: PathBuf::from("/tmp"),
+                command: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+                shell: None,
+                login_shell: false,
+                scrollback_lines: 1000,
+            },
+            title: Some("policy-scratch".into()),
+        };
+
+        assert_eq!(requested_limits(&make_add(rev), 0).spawn_count, Some(1));
+        assert_eq!(
+            spawn_audit_metadata(&make_add(rev)),
+            (Some(2), Some("sh".to_owned()))
+        );
+
+        // First spawn succeeds under max_spawn_count = 1 and records spawn audit metadata.
+        let Response::SplintStarted {
+            topology_revision: rev,
+            ..
+        } = handle_request(make_add(rev), &state, &peer, 801, 0, false, false)
+            .await
+            .unwrap()
+            .response
+        else {
+            panic!("expected SplintStarted");
+        };
+        let audit_page = state.audit.lock().await.page(None, 64);
+        let float_audit = audit_page
+            .records
+            .iter()
+            .find(|r| r.operation == splinterm_protocol::AuditOperation::AddFloatingSplint)
+            .expect("AddFloatingSplint audit record");
+        assert_eq!(float_audit.argument_count, Some(2));
+        assert_eq!(float_audit.executable_basename.as_deref(), Some("sh"));
+
+        // Second spawn is refused because max_spawn_count = 1 is exhausted.
+        let second_err = handle_request(make_add(rev), &state, &peer, 801, 0, false, false)
+            .await
+            .unwrap_err();
+        assert_eq!(second_err.code, ErrorCode::Unauthorized);
+
+        let _ = std::fs::remove_dir_all(&dir);
+        for runtime in state.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[test]
+    fn notification_limiter_prunes_closed_splints_and_enforces_hard_bound() {
+        let mut limiter = NotificationLimiter::default();
+        let start = Instant::now();
+        let closed = SplintId::new();
+        assert!(limiter.admit(closed, start).0);
+        assert!(limiter.per_splint.contains_key(&closed));
+        limiter.remove(closed);
+        assert!(!limiter.per_splint.contains_key(&closed));
+
+        for index in 0..(MAX_LIVE_SPLINTS + 32) {
+            let id = SplintId::new();
+            let now = start + Duration::from_millis(u64::try_from(index).unwrap());
+            let _ = limiter.admit(id, now);
+            assert!(limiter.per_splint.len() <= MAX_LIVE_SPLINTS);
         }
     }
 }
