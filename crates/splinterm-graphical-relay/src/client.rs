@@ -3,9 +3,10 @@ use std::{
     pin::Pin,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     task::{Context as TaskContext, Poll},
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
@@ -16,19 +17,26 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    ChannelIdAllocator, FairDataChannel, FairDataSender, Frame, MAX_DATA_BYTES,
-    MAX_INCOMING_CHANNEL_QUEUED_BYTES, MAX_LOGICAL_CHANNELS, MAX_SESSION_QUEUED_BYTES,
-    fair_data_queue, read_frame, write_data_frame, write_frame,
+    ChannelIdAllocator, ChannelKind, FairDataChannel, FairDataSender, Frame, MAX_DATA_BYTES,
+    MAX_IMAGE_SESSION_QUEUED_BYTES, MAX_IMAGE_TRANSFERS_PER_DAEMON,
+    MAX_INCOMING_CHANNEL_QUEUED_BYTES, MAX_INCOMING_IMAGE_CHANNEL_QUEUED_BYTES,
+    MAX_LOGICAL_CHANNELS, MAX_SESSION_QUEUED_BYTES, MAX_TOTAL_CHANNELS, VERSION_V1, VERSION_V2,
+    fair_data_queue, read_frame_versioned, read_server_hello_ack, write_client_hello,
+    write_data_frame_versioned, write_frame_versioned,
 };
 
 const CHANNEL_QUEUE_FRAMES: usize = MAX_INCOMING_CHANNEL_QUEUED_BYTES / MAX_DATA_BYTES + 2;
-const CONTROL_QUEUE_FRAMES: usize = MAX_LOGICAL_CHANNELS * 2 + 16;
+const IMAGE_CHANNEL_QUEUE_FRAMES: usize =
+    MAX_INCOMING_IMAGE_CHANNEL_QUEUED_BYTES / MAX_DATA_BYTES + 2;
+const CONTROL_QUEUE_FRAMES: usize = MAX_TOTAL_CHANNELS * 2 + 16;
+const MAX_IN_FLIGHT_KEEPALIVES: usize = 4;
 
 #[derive(Debug)]
 struct IncomingData {
     bytes: Vec<u8>,
     _channel_bytes: OwnedSemaphorePermit,
     _session_bytes: OwnedSemaphorePermit,
+    _image_session_bytes: Option<OwnedSemaphorePermit>,
 }
 
 #[derive(Debug)]
@@ -39,6 +47,7 @@ enum IncomingCommand {
 
 #[derive(Debug)]
 struct Route {
+    kind: ChannelKind,
     opened: Option<oneshot::Sender<Result<(), String>>>,
     incoming: mpsc::Sender<IncomingCommand>,
     incoming_bytes: Arc<Semaphore>,
@@ -56,13 +65,24 @@ impl Drop for Route {
     }
 }
 
+#[derive(Debug, Default)]
+struct KeepaliveState {
+    next_nonce: u64,
+    pending: HashMap<u64, Option<oneshot::Sender<()>>>,
+    background_started: bool,
+}
+
 #[derive(Debug)]
 struct ClientState {
+    version: u16,
     control_outbound: mpsc::Sender<Frame>,
     data_outbound: FairDataSender,
     incoming_session_bytes: Arc<Semaphore>,
+    incoming_image_session_bytes: Arc<Semaphore>,
     channel_slots: Arc<Semaphore>,
+    image_channel_slots: Arc<Semaphore>,
     routes: Mutex<HashMap<u32, Route>>,
+    keepalives: Mutex<KeepaliveState>,
     // IDs never repeat. Live routes take precedence; this watermark remembers
     // local closes without retaining one tombstone per channel for the session.
     locally_closed_through: AtomicU32,
@@ -88,6 +108,7 @@ impl ClientState {
         *failure = Some(reason.clone());
         self.cancellation.cancel();
         self.channel_slots.close();
+        self.image_channel_slots.close();
         drop(failure);
         if let Ok(mut routes) = self.routes.lock() {
             for (_, mut route) in routes.drain() {
@@ -95,6 +116,9 @@ impl ClientState {
                     let _ = opened.send(Err(reason.clone()));
                 }
             }
+        }
+        if let Ok(mut keepalives) = self.keepalives.lock() {
+            keepalives.pending.clear();
         }
     }
 
@@ -139,6 +163,40 @@ impl Drop for OpeningGuard {
 }
 
 #[derive(Debug)]
+struct KeepaliveGuard<'a> {
+    state: &'a ClientState,
+    nonce: u64,
+    sent: &'a AtomicBool,
+    armed: bool,
+}
+
+impl KeepaliveGuard<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for KeepaliveGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(mut keepalives) = self.state.keepalives.lock()
+        {
+            if self.sent.load(Ordering::Acquire) {
+                if let Some(waiter) = keepalives.pending.get_mut(&self.nonce) {
+                    // Keep the pending slot until the peer's pong arrives so canceling
+                    // a keepalive future never triggers a spurious session failure, while
+                    // still rejecting duplicate or forged pongs.
+                    *waiter = None;
+                }
+            } else {
+                // Ping was never queued onto the control channel, so no pong can arrive.
+                keepalives.pending.remove(&self.nonce);
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct ClientHandle {
     state: Arc<ClientState>,
 }
@@ -157,33 +215,56 @@ pub struct ClientMultiplexer {
 }
 
 impl ClientMultiplexer {
-    /// Negotiates the exact outer protocol and starts bounded routing tasks.
+    /// Negotiates the legacy SPGR v1 outer protocol and starts bounded routing tasks.
+    ///
+    /// Use [`Self::negotiate_range`] with [`crate::MIN_VERSION`]..=[`crate::MAX_VERSION`]
+    /// to negotiate SPGR v2 capabilities (`OpenImageChannel` and keepalive) when
+    /// supported by the remote relay.
     ///
     /// # Errors
     ///
     /// Returns an error for transport failure or an invalid/incompatible relay
     /// handshake.
-    pub async fn negotiate<R, W>(mut reader: R, mut writer: W) -> Result<Self>
+    pub async fn negotiate<R, W>(reader: R, writer: W) -> Result<Self>
     where
         R: AsyncRead + Unpin + Send + 'static,
         W: AsyncWrite + Unpin + Send + 'static,
     {
-        write_frame(&mut writer, &Frame::Hello).await?;
-        match read_frame(&mut reader).await? {
-            Some(Frame::HelloAck) => {}
-            Some(Frame::SessionError { reason }) => bail!("remote graphical relay: {reason}"),
-            Some(_) => bail!("remote graphical relay sent an invalid handshake"),
-            None => bail!("remote graphical relay closed before acknowledging the handshake"),
-        }
+        Self::negotiate_range(reader, writer, VERSION_V1, VERSION_V1).await
+    }
+
+    /// Negotiates an inclusive SPGR protocol version range (`min_version..=max_version`)
+    /// and starts bounded routing tasks at the server-selected version.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid version range, transport failure, or an
+    /// invalid/incompatible relay handshake.
+    pub async fn negotiate_range<R, W>(
+        mut reader: R,
+        mut writer: W,
+        min_version: u16,
+        max_version: u16,
+    ) -> Result<Self>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
+        write_client_hello(&mut writer, min_version, max_version).await?;
+        let version = read_server_hello_ack(&mut reader, min_version, max_version).await?;
 
         let (control_outbound, mut control_rx) = mpsc::channel::<Frame>(CONTROL_QUEUE_FRAMES);
         let (data_outbound, mut data_rx) = fair_data_queue();
         let state = Arc::new(ClientState {
+            version,
             control_outbound,
             data_outbound,
             incoming_session_bytes: Arc::new(Semaphore::new(MAX_SESSION_QUEUED_BYTES)),
+            incoming_image_session_bytes: Arc::new(Semaphore::new(MAX_IMAGE_SESSION_QUEUED_BYTES)),
             channel_slots: Arc::new(Semaphore::new(MAX_LOGICAL_CHANNELS)),
+            image_channel_slots: Arc::new(Semaphore::new(MAX_IMAGE_TRANSFERS_PER_DAEMON)),
             routes: Mutex::new(HashMap::new()),
+            keepalives: Mutex::new(KeepaliveState::default()),
             locally_closed_through: AtomicU32::new(0),
             allocator: Mutex::new(ChannelIdAllocator::default()),
             failure: Mutex::new(None),
@@ -201,12 +282,12 @@ impl ClientMultiplexer {
                         let result = tokio::select! {
                             biased;
                             frame = control_rx.recv() => match frame {
-                                Some(frame) => write_frame(&mut writer, &frame).await,
+                                Some(frame) => write_frame_versioned(&mut writer, version, &frame).await,
                                 None => return,
                             },
                             data = data_rx.recv() => match data {
-                                Some(data) => write_data_frame(
-                                    &mut writer, data.channel_id(), data.bytes(),
+                                Some(data) => write_data_frame_versioned(
+                                    &mut writer, version, data.channel_id(), data.bytes(),
                                 ).await,
                                 None => return,
                             },
@@ -225,7 +306,7 @@ impl ClientMultiplexer {
             loop {
                 let frame = tokio::select! {
                     () = reader_state.cancellation.cancelled() => return,
-                    frame = read_frame(&mut reader) => frame,
+                    frame = read_frame_versioned(&mut reader, version) => frame,
                 };
                 let frame = match frame {
                     Ok(Some(frame)) => frame,
@@ -250,7 +331,25 @@ impl ClientMultiplexer {
         })
     }
 
-    /// Opens one independently bounded logical byte channel.
+    /// Returns the negotiated SPGR outer protocol version (`1` or `2`).
+    #[must_use]
+    pub fn protocol_version(&self) -> u16 {
+        self.handle.state.version
+    }
+
+    /// Returns whether this session negotiated SPGR v2 binary image channels.
+    #[must_use]
+    pub fn supports_image_channels(&self) -> bool {
+        self.handle.state.version >= VERSION_V2
+    }
+
+    /// Returns whether this session negotiated SPGR v2 outer keepalive probes.
+    #[must_use]
+    pub fn supports_keepalive(&self) -> bool {
+        self.handle.state.version >= VERSION_V2
+    }
+
+    /// Opens one independently bounded logical byte channel to the daemon socket.
     ///
     /// # Errors
     ///
@@ -258,19 +357,32 @@ impl ClientMultiplexer {
     /// exhausted, the local channel limit is reached (including pending incoming
     /// drains), or the remote relay rejects the channel.
     pub async fn open_channel(&self) -> Result<LogicalChannel> {
+        self.open_channel_with_kind(ChannelKind::Logical).await
+    }
+
+    /// Opens one independently bounded SPGR v2 binary image-transfer channel to
+    /// the daemon's `.content` socket.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session negotiated SPGR v1, the session has
+    /// failed, the concurrency cap (`MAX_IMAGE_TRANSFERS_PER_DAEMON`) is
+    /// reached, or the remote relay rejects the image channel.
+    pub async fn open_image_channel(&self) -> Result<LogicalChannel> {
+        if !self.supports_image_channels() {
+            bail!("remote graphical relay negotiated SPGR v1 and does not support image channels");
+        }
+        self.open_channel_with_kind(ChannelKind::Image).await
+    }
+
+    async fn open_channel_with_kind(&self, kind: ChannelKind) -> Result<LogicalChannel> {
         let state = &self.handle.state;
         if let Some(reason) = state.failure() {
             bail!(reason);
         }
         // Remote EOF may leave ordered incoming data waiting on a slow consumer.
         // Admission remains charged until both that pump and the application end.
-        let channel_slot = Arc::new(
-            state
-                .channel_slots
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| anyhow::anyhow!("graphical relay logical channel limit reached"))?,
-        );
+        let (channel_slot, incoming_limit, incoming_frames) = acquire_channel_slot(state, kind)?;
         let channel_id = state
             .allocator
             .lock()
@@ -278,7 +390,7 @@ impl ClientMultiplexer {
             .allocate()?;
         let (application, bridge) = tokio::io::duplex(MAX_DATA_BYTES);
         let (bridge_reader, bridge_writer) = tokio::io::split(bridge);
-        let (incoming, incoming_rx) = mpsc::channel(CHANNEL_QUEUE_FRAMES);
+        let (incoming, incoming_rx) = mpsc::channel(incoming_frames);
         let (opened_tx, opened_rx) = oneshot::channel();
         let outgoing_cancellation = state.cancellation.child_token();
         let incoming_cancellation = state.cancellation.child_token();
@@ -290,9 +402,10 @@ impl ClientMultiplexer {
             .insert(
                 channel_id,
                 Route {
+                    kind,
                     opened: Some(opened_tx),
                     incoming,
-                    incoming_bytes: Arc::new(Semaphore::new(MAX_INCOMING_CHANNEL_QUEUED_BYTES)),
+                    incoming_bytes: Arc::new(Semaphore::new(incoming_limit)),
                     outgoing_cancellation: outgoing_cancellation.clone(),
                     incoming_cancellation: incoming_cancellation.clone(),
                     data_outbound: data_outbound.clone(),
@@ -311,11 +424,15 @@ impl ClientMultiplexer {
             incoming_cancellation.clone(),
             channel_slot.clone(),
         ));
+        let open_frame = match kind {
+            ChannelKind::Logical => Frame::OpenChannel { channel_id },
+            ChannelKind::Image => Frame::OpenImageChannel { channel_id },
+        };
         let admission = tokio::select! {
             biased;
             // Honor an acknowledgement already delivered before transport EOF.
             admission = async {
-                if state.control_outbound.send(Frame::OpenChannel { channel_id }).await.is_err() {
+                if state.control_outbound.send(open_frame).await.is_err() {
                     state.close_channel(channel_id);
                 }
                 opened_rx.await
@@ -349,6 +466,7 @@ impl ClientMultiplexer {
             stream: application,
             guard: Arc::new(ChannelGuard {
                 channel_id,
+                kind,
                 handle: self.handle.clone(),
                 data_outbound,
                 incoming_cancellation,
@@ -357,10 +475,192 @@ impl ClientMultiplexer {
         })
     }
 
+    /// Sends one SPGR v2 keepalive ping and awaits the matching pong within
+    /// `timeout`.
+    ///
+    /// If `timeout` expires without a matching pong (including when the write
+    /// pipe is stalled), this marks the multiplexer session as failed so all
+    /// channels close cleanly and [`Self::wait_closed`] wakes immediately.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session negotiated SPGR v1, `timeout` is zero,
+    /// the keepalive concurrency limit is reached, the session closes, or the
+    /// keepalive times out.
+    pub async fn keepalive(&self, timeout: Duration) -> Result<Duration> {
+        run_keepalive(&self.handle.state, timeout).await
+    }
+
+    /// Starts a bounded background keepalive supervisor for this SPGR v2
+    /// session.
+    ///
+    /// Every `interval`, it sends one keepalive probe bounded by `timeout`. A
+    /// missed keepalive fails the multiplexer cleanly so callers waiting on
+    /// [`Self::wait_closed`] or active channels observe transport loss promptly.
+    /// The background task exits automatically when the multiplexer is dropped
+    /// or fails and never keeps the session handle alive.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the session negotiated SPGR v1, `interval` or
+    /// `timeout` is zero, the session is already closed, or keepalive has
+    /// already been started.
+    pub fn start_keepalive(&self, interval: Duration, timeout: Duration) -> Result<()> {
+        if interval.is_zero() || timeout.is_zero() {
+            bail!("graphical relay keepalive interval and timeout must be nonzero");
+        }
+        let state = &self.handle.state;
+        if state.version < VERSION_V2 {
+            bail!("remote graphical relay negotiated SPGR v1 and does not support keepalive");
+        }
+        if let Some(reason) = state.failure() {
+            bail!(reason);
+        }
+        {
+            let mut keepalives = state
+                .keepalives
+                .lock()
+                .map_err(|_| anyhow::anyhow!("graphical relay keepalive table is poisoned"))?;
+            if keepalives.background_started {
+                bail!("graphical relay keepalive supervisor is already running");
+            }
+            keepalives.background_started = true;
+        }
+        let task_state = state.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = task_state.cancellation.cancelled() => return,
+                    () = tokio::time::sleep(interval) => {}
+                }
+                if run_keepalive(&task_state, timeout).await.is_err() {
+                    return;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Returns whether the multiplexer session has terminated.
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.handle.state.cancellation.is_cancelled()
+    }
+
+    /// Waits until the multiplexer session terminates and returns the terminal
+    /// failure diagnostic.
+    pub async fn wait_closed(&self) -> String {
+        let state = &self.handle.state;
+        state.cancellation.cancelled().await;
+        state
+            .failure()
+            .unwrap_or_else(|| "graphical relay session closed".to_owned())
+    }
+
     /// Returns the first terminal session failure, if any.
     #[must_use]
     pub fn terminal_failure(&self) -> Option<String> {
         self.handle.state.failure()
+    }
+}
+
+fn acquire_channel_slot(
+    state: &ClientState,
+    kind: ChannelKind,
+) -> Result<(Arc<OwnedSemaphorePermit>, usize, usize)> {
+    let (slot_semaphore, limit_error, incoming_limit, incoming_frames) = match kind {
+        ChannelKind::Logical => (
+            &state.channel_slots,
+            "graphical relay logical channel limit reached",
+            MAX_INCOMING_CHANNEL_QUEUED_BYTES,
+            CHANNEL_QUEUE_FRAMES,
+        ),
+        ChannelKind::Image => (
+            &state.image_channel_slots,
+            "graphical relay image channel limit reached",
+            MAX_INCOMING_IMAGE_CHANNEL_QUEUED_BYTES,
+            IMAGE_CHANNEL_QUEUE_FRAMES,
+        ),
+    };
+    let slot = Arc::new(
+        slot_semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| anyhow::anyhow!(limit_error))?,
+    );
+    Ok((slot, incoming_limit, incoming_frames))
+}
+
+async fn run_keepalive(state: &Arc<ClientState>, timeout: Duration) -> Result<Duration> {
+    if timeout.is_zero() {
+        bail!("graphical relay keepalive timeout must be nonzero");
+    }
+    if state.version < VERSION_V2 {
+        bail!("remote graphical relay negotiated SPGR v1 and does not support keepalive");
+    }
+    if let Some(reason) = state.failure() {
+        bail!(reason);
+    }
+    let (pong_tx, pong_rx) = oneshot::channel();
+    let nonce = {
+        let mut keepalives = state
+            .keepalives
+            .lock()
+            .map_err(|_| anyhow::anyhow!("graphical relay keepalive table is poisoned"))?;
+        if keepalives.pending.len() >= MAX_IN_FLIGHT_KEEPALIVES {
+            bail!("graphical relay keepalive limit reached");
+        }
+        let nonce = keepalives
+            .next_nonce
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("graphical relay keepalive nonce space exhausted"))?;
+        keepalives.next_nonce = nonce;
+        keepalives.pending.insert(nonce, Some(pong_tx));
+        nonce
+    };
+    let sent = AtomicBool::new(false);
+    let mut guard = KeepaliveGuard {
+        state,
+        nonce,
+        sent: &sent,
+        armed: true,
+    };
+    let started = Instant::now();
+    let outcome = tokio::select! {
+        biased;
+        () = state.cancellation.cancelled() => {
+            guard.disarm();
+            bail!(state.failure().unwrap_or_else(|| "graphical relay session cancelled".to_owned()));
+        }
+        () = tokio::time::sleep(timeout) => {
+            guard.disarm();
+            let reason = "graphical relay keepalive timed out".to_owned();
+            state.fail(reason.clone());
+            bail!(reason);
+        }
+        received = async {
+            if state
+                .control_outbound
+                .send(Frame::KeepalivePing { nonce })
+                .await
+                .is_err()
+            {
+                return Err(());
+            }
+            sent.store(true, Ordering::Release);
+            pong_rx.await.map_err(|_| ())
+        } => received,
+    };
+    guard.disarm();
+    match outcome {
+        Ok(()) => Ok(started.elapsed()),
+        Err(()) => bail!(
+            "{}",
+            state
+                .failure()
+                .unwrap_or_else(|| "graphical relay session closed during keepalive".to_owned())
+        ),
     }
 }
 
@@ -404,8 +704,37 @@ fn dispatch_frame(state: &Arc<ClientState>, frame: Frame) -> std::result::Result
         Frame::CloseChannel { channel_id } => {
             close_remote_channel(state, channel_id)?;
         }
+        Frame::KeepalivePing { nonce } => {
+            if state.version < VERSION_V2 {
+                return Err("remote graphical relay sent an invalid client-side frame".to_owned());
+            }
+            state
+                .control_outbound
+                .try_send(Frame::KeepalivePong { nonce })
+                .map_err(|_| "graphical relay control output queue closed or full".to_owned())?;
+        }
+        Frame::KeepalivePong { nonce } => {
+            if state.version < VERSION_V2 {
+                return Err("remote graphical relay sent an invalid client-side frame".to_owned());
+            }
+            let waiter = state
+                .keepalives
+                .lock()
+                .map_err(|_| "graphical relay keepalive table is poisoned".to_owned())?
+                .pending
+                .remove(&nonce)
+                .ok_or_else(|| {
+                    "remote graphical relay sent an unexpected keepalive pong".to_owned()
+                })?;
+            if let Some(tx) = waiter {
+                let _ = tx.send(());
+            }
+        }
         Frame::SessionError { reason } => return Err(format!("remote graphical relay: {reason}")),
-        Frame::Hello | Frame::HelloAck | Frame::OpenChannel { .. } => {
+        Frame::Hello
+        | Frame::HelloAck
+        | Frame::OpenChannel { .. }
+        | Frame::OpenImageChannel { .. } => {
             return Err("remote graphical relay sent an invalid client-side frame".to_owned());
         }
     }
@@ -445,6 +774,19 @@ fn send_incoming_data(
         .clone()
         .try_acquire_many_owned(amount)
         .map_err(|_| "graphical relay channel queue exceeded its byte bound".to_owned())?;
+    let image_session_bytes = if route.kind == ChannelKind::Image {
+        Some(
+            state
+                .incoming_image_session_bytes
+                .clone()
+                .try_acquire_many_owned(amount)
+                .map_err(|_| {
+                    "graphical relay image session queue exceeded its byte bound".to_owned()
+                })?,
+        )
+    } else {
+        None
+    };
     let session_bytes = state
         .incoming_session_bytes
         .clone()
@@ -456,6 +798,7 @@ fn send_incoming_data(
             bytes,
             _channel_bytes: channel_bytes,
             _session_bytes: session_bytes,
+            _image_session_bytes: image_session_bytes,
         }))
         .map_err(|_| "graphical relay channel queue exceeded its frame bound".to_owned())
 }
@@ -626,6 +969,7 @@ async fn run_outgoing_channel(
 #[derive(Debug)]
 struct ChannelGuard {
     channel_id: u32,
+    kind: ChannelKind,
     handle: Arc<ClientHandle>,
     data_outbound: FairDataChannel,
     incoming_cancellation: CancellationToken,
@@ -667,6 +1011,19 @@ impl LogicalChannel {
     #[must_use]
     pub fn channel_id(&self) -> u32 {
         self.guard.channel_id
+    }
+
+    /// Returns whether this channel carries daemon control bytes or binary image
+    /// transfer bytes.
+    #[must_use]
+    pub fn kind(&self) -> ChannelKind {
+        self.guard.kind
+    }
+
+    /// Returns `true` when this channel was opened via SPGR v2 `OpenImageChannel`.
+    #[must_use]
+    pub fn is_image_channel(&self) -> bool {
+        self.guard.kind == ChannelKind::Image
     }
 }
 
@@ -710,6 +1067,11 @@ mod tests {
 
     use tokio::time;
 
+    use crate::{
+        MAX_VERSION, MIN_VERSION, read_client_hello, read_frame, write_frame,
+        write_server_hello_ack,
+    };
+
     use super::*;
 
     async fn test_client(capacity: usize) -> (ClientMultiplexer, DuplexStream) {
@@ -719,6 +1081,49 @@ mod tests {
         assert_eq!(read_frame(&mut server).await.unwrap(), Some(Frame::Hello));
         write_frame(&mut server, &Frame::HelloAck).await.unwrap();
         (negotiation.await.unwrap().unwrap(), server)
+    }
+
+    async fn test_client_v2(capacity: usize) -> (ClientMultiplexer, DuplexStream) {
+        let (transport, mut server) = tokio::io::duplex(capacity);
+        let (reader, writer) = tokio::io::split(transport);
+        let negotiation = tokio::spawn(ClientMultiplexer::negotiate_range(
+            reader,
+            writer,
+            MIN_VERSION,
+            MAX_VERSION,
+        ));
+        assert_eq!(
+            read_client_hello(&mut server).await.unwrap(),
+            Some((MIN_VERSION, MAX_VERSION))
+        );
+        write_server_hello_ack(&mut server, VERSION_V2)
+            .await
+            .unwrap();
+        let client = negotiation.await.unwrap().unwrap();
+        assert_eq!(client.protocol_version(), VERSION_V2);
+        assert!(client.supports_image_channels());
+        assert!(client.supports_keepalive());
+        (client, server)
+    }
+
+    async fn test_open_image(
+        client: &ClientMultiplexer,
+        server: &mut DuplexStream,
+    ) -> LogicalChannel {
+        let opening_client = client.clone();
+        let opening =
+            tokio::spawn(async move { opening_client.open_image_channel().await.unwrap() });
+        let channel_id = loop {
+            match read_frame_versioned(server, VERSION_V2).await.unwrap() {
+                Some(Frame::OpenImageChannel { channel_id }) => break channel_id,
+                Some(Frame::CloseChannel { .. } | Frame::HalfClose { .. }) => {}
+                other => panic!("unexpected image admission frame: {other:?}"),
+            }
+        };
+        write_frame_versioned(server, VERSION_V2, &Frame::ChannelOpened { channel_id })
+            .await
+            .unwrap();
+        opening.await.unwrap()
     }
 
     async fn test_open(client: &ClientMultiplexer, server: &mut DuplexStream) -> LogicalChannel {
@@ -916,11 +1321,17 @@ mod tests {
             let (control_outbound, _control_rx) = mpsc::channel(4);
             let (data_outbound, _data_rx) = fair_data_queue();
             let state = Arc::new(ClientState {
+                version: VERSION_V1,
                 control_outbound,
                 data_outbound,
                 incoming_session_bytes: Arc::new(Semaphore::new(MAX_SESSION_QUEUED_BYTES)),
+                incoming_image_session_bytes: Arc::new(Semaphore::new(
+                    MAX_IMAGE_SESSION_QUEUED_BYTES,
+                )),
                 channel_slots: Arc::new(Semaphore::new(MAX_LOGICAL_CHANNELS)),
+                image_channel_slots: Arc::new(Semaphore::new(MAX_IMAGE_TRANSFERS_PER_DAEMON)),
                 routes: Mutex::new(HashMap::new()),
+                keepalives: Mutex::new(KeepaliveState::default()),
                 locally_closed_through: AtomicU32::new(0),
                 allocator: Mutex::new(ChannelIdAllocator::default()),
                 failure: Mutex::new(None),
@@ -935,6 +1346,7 @@ mod tests {
             state.routes.lock().unwrap().insert(
                 1,
                 Route {
+                    kind: ChannelKind::Logical,
                     opened: None,
                     incoming: incoming.clone(),
                     incoming_bytes: incoming_bytes.clone(),
@@ -947,6 +1359,7 @@ mod tests {
             state.routes.lock().unwrap().insert(
                 2,
                 Route {
+                    kind: ChannelKind::Logical,
                     opened: None,
                     incoming: sibling,
                     outgoing_cancellation: state.cancellation.child_token(),
@@ -1390,5 +1803,378 @@ mod tests {
         .unwrap();
         assert!(client.open_channel().await.is_err());
         server_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_negotiation_routes_logical_and_image_channels_independently() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+            let open_logical = {
+                let client = client.clone();
+                tokio::spawn(async move { client.open_channel().await.unwrap() })
+            };
+            assert_eq!(
+                read_frame_versioned(&mut server, VERSION_V2).await.unwrap(),
+                Some(Frame::OpenChannel { channel_id: 1 })
+            );
+            write_frame_versioned(
+                &mut server,
+                VERSION_V2,
+                &Frame::ChannelOpened { channel_id: 1 },
+            )
+            .await
+            .unwrap();
+            let mut logical = open_logical.await.unwrap();
+            assert_eq!(logical.kind(), ChannelKind::Logical);
+            assert!(!logical.is_image_channel());
+
+            let mut image = test_open_image(&client, &mut server).await;
+            assert_eq!(image.channel_id(), 2);
+            assert_eq!(image.kind(), ChannelKind::Image);
+            assert!(image.is_image_channel());
+
+            logical.write_all(b"ctrl").await.unwrap();
+            image.write_all(b"img-token").await.unwrap();
+            let mut seen = HashMap::new();
+            while seen.len() < 2 {
+                let Some(Frame::Data { channel_id, bytes }) =
+                    read_frame_versioned(&mut server, VERSION_V2).await.unwrap()
+                else {
+                    panic!("expected channel data");
+                };
+                seen.insert(channel_id, bytes.clone());
+                write_frame_versioned(&mut server, VERSION_V2, &Frame::Data { channel_id, bytes })
+                    .await
+                    .unwrap();
+            }
+            let mut logical_buf = [0_u8; 4];
+            let mut image_buf = [0_u8; 9];
+            logical.read_exact(&mut logical_buf).await.unwrap();
+            image.read_exact(&mut image_buf).await.unwrap();
+            assert_eq!(&logical_buf, b"ctrl");
+            assert_eq!(&image_buf, b"img-token");
+            assert_eq!(client.terminal_failure(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_client_downgrades_to_v1_and_forbids_v2_operations() {
+        time::timeout(Duration::from_secs(2), async {
+            let (transport, mut server) = tokio::io::duplex(64 * 1024);
+            let (reader, writer) = tokio::io::split(transport);
+            let negotiation = tokio::spawn(ClientMultiplexer::negotiate_range(
+                reader,
+                writer,
+                MIN_VERSION,
+                MAX_VERSION,
+            ));
+            assert_eq!(
+                read_client_hello(&mut server).await.unwrap(),
+                Some((MIN_VERSION, MAX_VERSION))
+            );
+            write_server_hello_ack(&mut server, VERSION_V1)
+                .await
+                .unwrap();
+            let client = negotiation.await.unwrap().unwrap();
+            assert_eq!(client.protocol_version(), VERSION_V1);
+            assert!(!client.supports_image_channels());
+            assert!(!client.supports_keepalive());
+            assert!(client.open_image_channel().await.is_err());
+            assert!(client.keepalive(Duration::from_millis(50)).await.is_err());
+            assert!(
+                client
+                    .start_keepalive(Duration::from_millis(50), Duration::from_millis(50))
+                    .is_err()
+            );
+
+            // Standard v1 logical channels continue working cleanly.
+            let channel = test_open(&client, &mut server).await;
+            assert_eq!(channel.channel_id(), 1);
+            assert_eq!(client.terminal_failure(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn image_channel_concurrency_is_bounded_independently_and_releases_on_close() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+            let mut image_channels = Vec::new();
+            for _ in 0..MAX_IMAGE_TRANSFERS_PER_DAEMON {
+                image_channels.push(test_open_image(&client, &mut server).await);
+            }
+            assert_eq!(
+                client.handle.state.image_channel_slots.available_permits(),
+                0
+            );
+            let err = client.open_image_channel().await.unwrap_err();
+            assert!(err.to_string().contains("image channel limit"));
+
+            // Logical channels remain unaffected by the image concurrency cap.
+            let open_logical = {
+                let client = client.clone();
+                tokio::spawn(async move { client.open_channel().await.unwrap() })
+            };
+            let Some(Frame::OpenChannel {
+                channel_id: logical_id,
+            }) = read_frame_versioned(&mut server, VERSION_V2).await.unwrap()
+            else {
+                panic!("expected logical channel open");
+            };
+            write_frame_versioned(
+                &mut server,
+                VERSION_V2,
+                &Frame::ChannelOpened {
+                    channel_id: logical_id,
+                },
+            )
+            .await
+            .unwrap();
+            let logical = open_logical.await.unwrap();
+            assert_eq!(logical.kind(), ChannelKind::Logical);
+
+            // Dropping one image channel releases its slot for a fresh transfer.
+            drop(image_channels.pop());
+            while client.handle.state.image_channel_slots.available_permits() == 0 {
+                tokio::task::yield_now().await;
+            }
+            let reopened = test_open_image(&client, &mut server).await;
+            assert!(reopened.is_image_channel());
+            assert_eq!(client.terminal_failure(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn image_channel_incoming_queue_bound_is_enforced_and_reclaimed() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+            let image = test_open_image(&client, &mut server).await;
+            let state = &client.handle.state;
+            let frames_to_fill = MAX_INCOMING_IMAGE_CHANNEL_QUEUED_BYTES / MAX_DATA_BYTES;
+            for _ in 0..frames_to_fill {
+                send_incoming_data(state, image.channel_id(), vec![0xab; MAX_DATA_BYTES]).unwrap();
+            }
+            // One additional byte must exceed the per-image-channel incoming queue bound.
+            let error = send_incoming_data(state, image.channel_id(), vec![0xcd]).unwrap_err();
+            assert!(error.contains("channel queue exceeded its byte bound"));
+            drop(image);
+            while state.incoming_image_session_bytes.available_permits()
+                != MAX_IMAGE_SESSION_QUEUED_BYTES
+            {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(
+                state.incoming_session_bytes.available_permits(),
+                MAX_SESSION_QUEUED_BYTES
+            );
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn keepalive_round_trips_without_corrupting_active_channel_bytes() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+            let mut image = test_open_image(&client, &mut server).await;
+            let image_id = image.channel_id();
+
+            let ping_task = {
+                let client = client.clone();
+                tokio::spawn(async move { client.keepalive(Duration::from_secs(1)).await.unwrap() })
+            };
+            image.write_all(b"chunk-1").await.unwrap();
+
+            let mut saw_ping = false;
+            let mut saw_data = false;
+            while !(saw_ping && saw_data) {
+                match read_frame_versioned(&mut server, VERSION_V2).await.unwrap() {
+                    Some(Frame::KeepalivePing { nonce }) => {
+                        assert_ne!(nonce, 0);
+                        write_frame_versioned(
+                            &mut server,
+                            VERSION_V2,
+                            &Frame::KeepalivePong { nonce },
+                        )
+                        .await
+                        .unwrap();
+                        saw_ping = true;
+                    }
+                    Some(Frame::Data { channel_id, bytes }) => {
+                        assert_eq!(channel_id, image_id);
+                        assert_eq!(bytes, b"chunk-1");
+                        write_frame_versioned(
+                            &mut server,
+                            VERSION_V2,
+                            &Frame::Data {
+                                channel_id,
+                                bytes: b"reply-1".to_vec(),
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        saw_data = true;
+                    }
+                    other => panic!("unexpected frame: {other:?}"),
+                }
+            }
+            let _rtt = ping_task.await.unwrap();
+
+            // Server-initiated keepalive ping is answered symmetrically without touching channels.
+            write_frame_versioned(
+                &mut server,
+                VERSION_V2,
+                &Frame::KeepalivePing { nonce: 0xdead_beef },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_frame_versioned(&mut server, VERSION_V2).await.unwrap(),
+                Some(Frame::KeepalivePong { nonce: 0xdead_beef })
+            );
+
+            let mut reply = [0_u8; 7];
+            image.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"reply-1");
+            assert_eq!(client.terminal_failure(), None);
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn keepalive_timeout_detects_stalled_link_and_closes_active_channels() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+            let mut image = test_open_image(&client, &mut server).await;
+
+            let closed_waiter = {
+                let client = client.clone();
+                tokio::spawn(async move { client.wait_closed().await })
+            };
+            // Server deliberately never answers the keepalive ping.
+            let error = client
+                .keepalive(Duration::from_millis(30))
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("keepalive timed out"));
+            assert!(client.is_closed());
+            assert_eq!(
+                closed_waiter.await.unwrap(),
+                "graphical relay keepalive timed out"
+            );
+
+            // Active channels see clean EOF immediately after keepalive timeout.
+            let mut tail = Vec::new();
+            image.read_to_end(&mut tail).await.unwrap();
+            assert!(tail.is_empty());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unexpected_or_duplicate_keepalive_pong_fails_session_closed() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+            write_frame_versioned(
+                &mut server,
+                VERSION_V2,
+                &Frame::KeepalivePong { nonce: 999 },
+            )
+            .await
+            .unwrap();
+            let reason = client.wait_closed().await;
+            assert!(reason.contains("unexpected keepalive pong"));
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_keepalive_is_cancel_safe_and_background_supervisor_stops_on_drop() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+
+            // Cancel a keepalive future before the peer replies.
+            let ping = client.keepalive(Duration::from_secs(5));
+            let _ = time::timeout(Duration::from_millis(10), ping).await;
+            let Some(Frame::KeepalivePing { nonce }) =
+                read_frame_versioned(&mut server, VERSION_V2).await.unwrap()
+            else {
+                panic!("expected keepalive ping");
+            };
+            // Late pong for the cancelled probe must not fail the session.
+            write_frame_versioned(&mut server, VERSION_V2, &Frame::KeepalivePong { nonce })
+                .await
+                .unwrap();
+            time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(client.terminal_failure(), None);
+
+            // Background keepalive starts once, rejects duplicate starts, and exits on client drop.
+            client
+                .start_keepalive(Duration::from_secs(60), Duration::from_secs(5))
+                .unwrap();
+            assert!(
+                client
+                    .start_keepalive(Duration::from_secs(60), Duration::from_secs(5))
+                    .is_err()
+            );
+            let weak = Arc::downgrade(&client.handle.state);
+            drop(client);
+            while weak.strong_count() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_keepalive_supervisor_detects_stalled_peer_automatically() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, _stalled_server) = test_client_v2(64 * 1024).await;
+            client
+                .start_keepalive(Duration::from_millis(15), Duration::from_millis(25))
+                .unwrap();
+            let reason = client.wait_closed().await;
+            assert!(reason.contains("keepalive timed out"));
+            assert!(client.is_closed());
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn duplicate_keepalive_pong_for_answered_nonce_fails_session_closed() {
+        time::timeout(Duration::from_secs(2), async {
+            let (client, mut server) = test_client_v2(64 * 1024).await;
+            let ping = {
+                let client = client.clone();
+                tokio::spawn(async move { client.keepalive(Duration::from_secs(1)).await.unwrap() })
+            };
+            let Some(Frame::KeepalivePing { nonce }) =
+                read_frame_versioned(&mut server, VERSION_V2).await.unwrap()
+            else {
+                panic!("expected keepalive ping");
+            };
+            write_frame_versioned(&mut server, VERSION_V2, &Frame::KeepalivePong { nonce })
+                .await
+                .unwrap();
+            let _ = ping.await.unwrap();
+            // Replaying the same pong nonce must fail the session closed.
+            write_frame_versioned(&mut server, VERSION_V2, &Frame::KeepalivePong { nonce })
+                .await
+                .unwrap();
+            let reason = client.wait_closed().await;
+            assert!(reason.contains("unexpected keepalive pong"));
+        })
+        .await
+        .unwrap();
     }
 }
