@@ -92,7 +92,8 @@ impl<K: Eq + std::hash::Hash + Clone> GpuAtlas<K> {
         format: wgpu::TextureFormat,
         label: &'static str,
     ) -> Result<Self, GpuError> {
-        let allocator = ShelfAtlas::new(config).map_err(|err| atlas_err_to_gpu(label, err))?;
+        let allocator = ShelfAtlas::new(config)
+            .map_err(|err| atlas_err_to_gpu(label, config.bytes_per_pixel, err))?;
         let bytes_per_pixel = u32::try_from(config.bytes_per_pixel)
             .map_err(|_| GpuError::InvalidInput("atlas bytes_per_pixel exceeds u32"))?;
         let (texture, bind_group) = create_sampled_texture(
@@ -150,7 +151,7 @@ impl<K: Eq + std::hash::Hash + Clone> GpuAtlas<K> {
         let outcome = self
             .allocator
             .insert_or_get(key, width, height)
-            .map_err(|err| atlas_err_to_gpu(self.label, err))?;
+            .map_err(|err| atlas_err_to_gpu(self.label, self.bytes_per_pixel as usize, err))?;
 
         match outcome {
             AtlasInsertOutcome::Hit(_) => Ok(AtlasSyncStatus {
@@ -406,6 +407,7 @@ struct GpuRenderEngine {
     device: wgpu::Device,
     queue: wgpu::Queue,
     target_format: wgpu::TextureFormat,
+    max_texture_dimension_2d: u32,
     adapter_summary: AdapterSummary,
 
     viewport_buffer: wgpu::Buffer,
@@ -481,11 +483,23 @@ impl GpuRenderEngine {
             target_format,
         );
 
+        let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
+        let mono_config = clamp_atlas_config_to_max_dim(
+            "splinterm-mono-glyph-atlas",
+            config.mono_atlas,
+            max_texture_dimension_2d,
+        )?;
+        let color_config = clamp_atlas_config_to_max_dim(
+            "splinterm-color-glyph-atlas",
+            config.color_atlas,
+            max_texture_dimension_2d,
+        )?;
+
         let mono_atlas = GpuAtlas::new(
             &device,
             &texture_bind_group_layout,
             &nearest_sampler,
-            config.mono_atlas,
+            mono_config,
             wgpu::TextureFormat::R8Unorm,
             "splinterm-mono-glyph-atlas",
         )?;
@@ -493,7 +507,7 @@ impl GpuRenderEngine {
             &device,
             &texture_bind_group_layout,
             &nearest_sampler,
-            config.color_atlas,
+            color_config,
             wgpu::TextureFormat::Rgba8Unorm,
             "splinterm-color-glyph-atlas",
         )?;
@@ -516,6 +530,7 @@ impl GpuRenderEngine {
             device,
             queue,
             target_format,
+            max_texture_dimension_2d,
             adapter_summary,
             viewport_buffer,
             viewport_bind_group,
@@ -567,10 +582,14 @@ impl GpuRenderEngine {
     }
 
     fn ensure_image(&mut self, upload: ImageUpload<'_>) -> Result<bool, GpuError> {
-        if upload.width == 0 || upload.height == 0 {
-            return Err(GpuError::InvalidInput("image dimensions must be non-zero"));
-        }
-        let expected_bytes = checked_pixel_buffer_len(upload.width, upload.height, 4)?;
+        let expected_bytes = validate_texture_upload_bounds(
+            "image_cache",
+            upload.width,
+            upload.height,
+            4,
+            self.max_texture_dimension_2d,
+            self.image_cache.max_bytes(),
+        )?;
         if upload.pixels.len() != expected_bytes {
             return Err(GpuError::InvalidInput(
                 "image pixel buffer length does not match width * height * 4",
@@ -578,13 +597,6 @@ impl GpuRenderEngine {
         }
         if self.image_cache.get(&upload.key).is_some() {
             return Ok(false);
-        }
-        if expected_bytes > self.image_cache.max_bytes() {
-            return Err(GpuError::ResourceLimitExceeded {
-                resource: "image_cache",
-                requested_bytes: expected_bytes,
-                limit_bytes: self.image_cache.max_bytes(),
-            });
         }
 
         let rgba_cow = match upload.format {
@@ -627,12 +639,14 @@ impl GpuRenderEngine {
     }
 
     fn sync_overlay(&mut self, upload: OverlayUpload<'_>) -> Result<bool, GpuError> {
-        if upload.width == 0 || upload.height == 0 {
-            return Err(GpuError::InvalidInput(
-                "overlay dimensions must be non-zero",
-            ));
-        }
-        let expected_bytes = checked_pixel_buffer_len(upload.width, upload.height, 4)?;
+        let expected_bytes = validate_texture_upload_bounds(
+            "overlay_cache",
+            upload.width,
+            upload.height,
+            4,
+            self.max_texture_dimension_2d,
+            self.overlay_cache.max_bytes(),
+        )?;
         if upload.pixels.len() != expected_bytes {
             return Err(GpuError::InvalidInput(
                 "overlay pixel buffer length does not match width * height * 4",
@@ -645,14 +659,6 @@ impl GpuRenderEngine {
             && existing.height == upload.height
         {
             return Ok(false);
-        }
-
-        if expected_bytes > self.overlay_cache.max_bytes() {
-            return Err(GpuError::ResourceLimitExceeded {
-                resource: "overlay_cache",
-                requested_bytes: expected_bytes,
-                limit_bytes: self.overlay_cache.max_bytes(),
-            });
         }
 
         let rgba_cow = match upload.format {
@@ -703,12 +709,11 @@ impl GpuRenderEngine {
         target_view: &wgpu::TextureView,
         plan: &GpuFramePlan,
     ) -> Result<wgpu::CommandBuffer, GpuError> {
-        if plan.viewport_width == 0 || plan.viewport_height == 0 {
-            return Err(GpuError::InvalidViewport {
-                width: plan.viewport_width,
-                height: plan.viewport_height,
-            });
-        }
+        validate_viewport_dimensions(
+            plan.viewport_width,
+            plan.viewport_height,
+            self.max_texture_dimension_2d,
+        )?;
 
         let uniform = ViewportUniform::new(plan.viewport_width, plan.viewport_height);
         self.queue
@@ -1008,6 +1013,7 @@ impl GpuPresenter {
         let present_mode = choose_present_mode(&capabilities.present_modes);
 
         let engine = GpuRenderEngine::new(&adapter, summary, format, config)?;
+        validate_viewport_dimensions(width, height, engine.max_texture_dimension_2d)?;
         let surface_config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format,
@@ -1053,14 +1059,19 @@ impl GpuPresenter {
         (self.surface_config.width, self.surface_config.height)
     }
 
+    /// Returns the active device's maximum 2D texture dimension in pixels.
+    #[must_use]
+    pub const fn max_texture_dimension_2d(&self) -> u32 {
+        self.engine.max_texture_dimension_2d
+    }
+
     /// Reconfigures the Wayland swapchain for new physical pixel dimensions.
     ///
     /// # Errors
-    /// Returns [`GpuError::InvalidViewport`] if `width == 0` or `height == 0`.
+    /// Returns [`GpuError::InvalidViewport`] if `width` or `height` is zero or
+    /// exceeds the device's `max_texture_dimension_2d`.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), GpuError> {
-        if width == 0 || height == 0 {
-            return Err(GpuError::InvalidViewport { width, height });
-        }
+        validate_viewport_dimensions(width, height, self.engine.max_texture_dimension_2d)?;
         if self.surface_config.width == width && self.surface_config.height == height {
             return Ok(());
         }
@@ -1221,6 +1232,7 @@ impl GpuOffscreenRenderer {
         let (adapter, summary) = select_hardware_adapter(&instance, None)?;
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let engine = GpuRenderEngine::new(&adapter, summary, format, config)?;
+        validate_viewport_dimensions(width, height, engine.max_texture_dimension_2d)?;
         let (target_texture, target_view) = create_offscreen_target(&engine.device, width, height);
         Ok(Self {
             engine,
@@ -1261,18 +1273,23 @@ impl GpuOffscreenRenderer {
         self.engine.sync_overlay(upload)
     }
 
+    /// Returns the active device's maximum 2D texture dimension in pixels.
+    #[must_use]
+    pub const fn max_texture_dimension_2d(&self) -> u32 {
+        self.engine.max_texture_dimension_2d
+    }
+
     /// Renders `plan` into the offscreen `Rgba8Unorm` target and reads back a
     /// tightly packed premultiplied RGBA8 byte buffer (`width * height * 4`).
     ///
     /// # Errors
     /// Returns [`GpuError::InvalidViewport`] or [`GpuError::ReadbackFailed`].
     pub fn render_and_readback_rgba(&mut self, plan: &GpuFramePlan) -> Result<Vec<u8>, GpuError> {
-        if plan.viewport_width == 0 || plan.viewport_height == 0 {
-            return Err(GpuError::InvalidViewport {
-                width: plan.viewport_width,
-                height: plan.viewport_height,
-            });
-        }
+        validate_viewport_dimensions(
+            plan.viewport_width,
+            plan.viewport_height,
+            self.engine.max_texture_dimension_2d,
+        )?;
         if plan.viewport_width != self.width || plan.viewport_height != self.height {
             let (texture, view) = create_offscreen_target(
                 &self.engine.device,
@@ -1644,6 +1661,91 @@ fn push_images_for_tier(
     }
 }
 
+/// Clamps an [`AtlasConfig`]'s growth bounds to the GPU device's
+/// `max_texture_dimension_2d`, rejecting configurations whose initial dimensions
+/// already exceed the hardware limit.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidInput`] on invalid atlas config or
+/// [`GpuError::ResourceLimitExceeded`] if `initial_width > max_dim` or
+/// `initial_height > max_dim`.
+pub(crate) fn clamp_atlas_config_to_max_dim(
+    resource: &'static str,
+    mut config: AtlasConfig,
+    max_dim: u32,
+) -> Result<AtlasConfig, GpuError> {
+    config
+        .validate()
+        .map_err(|err| atlas_err_to_gpu(resource, config.bytes_per_pixel, err))?;
+    if max_dim == 0 || config.initial_width > max_dim || config.initial_height > max_dim {
+        let requested_bytes = checked_pixel_buffer_len(
+            config.initial_width,
+            config.initial_height,
+            config.bytes_per_pixel,
+        )?;
+        let max_dim_bytes = usize::try_from(max_dim)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(usize::try_from(max_dim).unwrap_or(usize::MAX))
+            .saturating_mul(config.bytes_per_pixel);
+        return Err(GpuError::ResourceLimitExceeded {
+            resource,
+            requested_bytes,
+            limit_bytes: config.max_bytes.min(max_dim_bytes),
+        });
+    }
+    config.max_width = config.max_width.min(max_dim);
+    config.max_height = config.max_height.min(max_dim);
+    Ok(config)
+}
+
+/// Validates that a 2D texture upload satisfies non-zero extents, the device's
+/// `max_texture_dimension_2d`, and the cache's hard byte cap, returning the
+/// expected tightly packed byte length.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidInput`] for zero dimensions or byte overflow, or
+/// [`GpuError::ResourceLimitExceeded`] if dimensions exceed `max_dim` or byte
+/// footprint exceeds `max_bytes`.
+pub(crate) fn validate_texture_upload_bounds(
+    resource: &'static str,
+    width: u32,
+    height: u32,
+    bytes_per_pixel: usize,
+    max_dim: u32,
+    max_bytes: usize,
+) -> Result<usize, GpuError> {
+    if width == 0 || height == 0 {
+        return Err(GpuError::InvalidInput(
+            "texture dimensions must be non-zero",
+        ));
+    }
+    let expected_bytes = checked_pixel_buffer_len(width, height, bytes_per_pixel)?;
+    if width > max_dim || height > max_dim || expected_bytes > max_bytes {
+        return Err(GpuError::ResourceLimitExceeded {
+            resource,
+            requested_bytes: expected_bytes,
+            limit_bytes: max_bytes,
+        });
+    }
+    Ok(expected_bytes)
+}
+
+/// Validates that viewport dimensions are non-zero and fit within the device's
+/// `max_texture_dimension_2d`.
+///
+/// # Errors
+/// Returns [`GpuError::InvalidViewport`] when either axis is zero or exceeds `max_dim`.
+pub(crate) fn validate_viewport_dimensions(
+    width: u32,
+    height: u32,
+    max_dim: u32,
+) -> Result<(), GpuError> {
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
+        return Err(GpuError::InvalidViewport { width, height });
+    }
+    Ok(())
+}
+
 fn checked_pixel_buffer_len(
     width: u32,
     height: u32,
@@ -1660,7 +1762,11 @@ fn vec_len_u32<T>(items: &[T]) -> u32 {
     u32::try_from(items.len()).unwrap_or(u32::MAX)
 }
 
-fn atlas_err_to_gpu(resource: &'static str, error: AtlasError) -> GpuError {
+pub(crate) fn atlas_err_to_gpu(
+    resource: &'static str,
+    bytes_per_pixel: usize,
+    error: AtlasError,
+) -> GpuError {
     match error {
         AtlasError::InvalidConfig(msg) => GpuError::InvalidInput(msg),
         AtlasError::ZeroSizedEntry => GpuError::InvalidInput("glyph dimensions must be non-zero"),
@@ -1673,7 +1779,8 @@ fn atlas_err_to_gpu(resource: &'static str, error: AtlasError) -> GpuError {
             resource,
             requested_bytes: usize::try_from(width)
                 .unwrap_or(usize::MAX)
-                .saturating_mul(usize::try_from(height).unwrap_or(usize::MAX)),
+                .saturating_mul(usize::try_from(height).unwrap_or(usize::MAX))
+                .saturating_mul(bytes_per_pixel),
             limit_bytes: max_bytes,
         },
     }

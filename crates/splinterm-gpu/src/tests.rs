@@ -548,6 +548,92 @@ fn plan_color_scissor_and_bgra_helpers_are_exact() {
     );
 }
 
+#[test]
+fn texture_dimension_and_atlas_clamping_enforce_device_limits() {
+    use crate::presenter::{
+        atlas_err_to_gpu, clamp_atlas_config_to_max_dim, validate_texture_upload_bounds,
+        validate_viewport_dimensions,
+    };
+
+    // Downlevel GLES GPU with max_texture_dimension_2d = 2048 clamps 4096 mono atlas max bounds.
+    let clamped =
+        clamp_atlas_config_to_max_dim("mono", AtlasConfig::mono_r8_default(), 2048).unwrap();
+    assert_eq!(
+        (clamped.initial_width, clamped.initial_height),
+        (1024, 1024)
+    );
+    assert_eq!((clamped.max_width, clamped.max_height), (2048, 2048));
+
+    // Atlas whose initial size exceeds device max_texture_dimension_2d is rejected cleanly.
+    assert!(matches!(
+        clamp_atlas_config_to_max_dim("mono", AtlasConfig::mono_r8_default(), 512),
+        Err(GpuError::ResourceLimitExceeded {
+            resource: "mono",
+            ..
+        })
+    ));
+
+    // A skinny 16384x1 (64 KiB) image well under the 64 MiB byte cap must still be rejected
+    // when it exceeds max_texture_dimension_2d (e.g. 8192).
+    assert!(matches!(
+        validate_texture_upload_bounds(
+            "image_cache",
+            16_384,
+            1,
+            4,
+            8_192,
+            crate::DEFAULT_IMAGE_CACHE_MAX_BYTES,
+        ),
+        Err(GpuError::ResourceLimitExceeded {
+            resource: "image_cache",
+            requested_bytes: 65_536,
+            ..
+        })
+    ));
+    assert_eq!(
+        validate_texture_upload_bounds("image_cache", 256, 128, 4, 8_192, 64 * 1024 * 1024)
+            .unwrap(),
+        256 * 128 * 4
+    );
+
+    // Viewport validation rejects zero or out-of-range dimensions before surface.configure.
+    assert!(matches!(
+        validate_viewport_dimensions(0, 100, 8192),
+        Err(GpuError::InvalidViewport {
+            width: 0,
+            height: 100
+        })
+    ));
+    assert!(matches!(
+        validate_viewport_dimensions(8193, 100, 8192),
+        Err(GpuError::InvalidViewport {
+            width: 8193,
+            height: 100
+        })
+    ));
+    assert!(validate_viewport_dimensions(1920, 1080, 8192).is_ok());
+
+    // ColorRgba8 atlas error accurately multiplies by bytes_per_pixel (4).
+    assert!(matches!(
+        atlas_err_to_gpu(
+            "color",
+            4,
+            AtlasError::EntryTooLarge {
+                width: 64,
+                height: 32,
+                max_width: 32,
+                max_height: 32,
+                max_bytes: 4096,
+            },
+        ),
+        GpuError::ResourceLimitExceeded {
+            resource: "color",
+            requested_bytes: 8192,
+            limit_bytes: 4096,
+        }
+    ));
+}
+
 fn populate_offscreen_fixtures(
     renderer: &mut GpuOffscreenRenderer,
 ) -> (GlyphKey, GlyphKey, ImageCacheKey, OverlayId) {
