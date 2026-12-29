@@ -1549,6 +1549,8 @@ fn stream_pane(
         splint_id,
         incarnation: 7,
         image_transport: ImageTransport::Unavailable,
+        factory: None,
+        notifications: None,
         image_cache: SharedImageContentCache::default(),
         cancellation: cancellation.clone(),
         detach_on_cancel: Arc::new(AtomicBool::new(false)),

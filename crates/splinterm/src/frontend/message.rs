@@ -5,7 +5,9 @@ use std::sync::Arc;
 use splinterm_automation_client::ImageContentLeaseSet;
 use splinterm_core::SplintId;
 use splinterm_protocol::{
-    ControlTransferDecision, ControlTransferOutcome, SearchPage, TerminalSnapshot, TerminalUpdate,
+    CommandOutputSpan, ControlTransferDecision, ControlTransferOutcome, PromptJumpDirection,
+    SearchMode, SearchPage, SemanticPromptEvent, TerminalNotification, TerminalSnapshot,
+    TerminalUpdate,
 };
 
 use crate::{
@@ -80,6 +82,21 @@ pub enum WindowUpdate {
     /// Deferred input stays bound to the old, closed queue. Sent before
     /// the new controller's [`WindowUpdate::Control`].
     ControlRestarted(tokio::sync::mpsc::Sender<WindowCommand>),
+    /// Result of an OSC 133 `JumpPrompt` request (`Some(row_id)` when found).
+    PromptJumped {
+        row_id: Option<u64>,
+    },
+    /// Result of an OSC 133 `LastCommandOutput` request with reconstructed text.
+    LastCommandOutput {
+        span: Option<CommandOutputSpan>,
+        text: String,
+    },
+    /// Live OSC 133 semantic prompt transition delivered on the observation stream.
+    SemanticPrompt {
+        event: SemanticPromptEvent,
+    },
+    /// Bounded, sanitized display-only OSC 9/99/777 terminal notification.
+    TerminalNotification(TerminalNotification),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -222,6 +239,24 @@ pub enum WindowCommand {
         query: String,
         case_sensitive: bool,
         cursor: Option<String>,
+    },
+    /// Scrollback search supporting explicit literal or bounded regex mode.
+    SearchWithMode {
+        terminal_revision: u64,
+        history_generation: u64,
+        query: String,
+        case_sensitive: bool,
+        mode: SearchMode,
+        cursor: Option<String>,
+    },
+    /// Jump to the previous or next retained OSC 133 prompt row.
+    JumpPrompt {
+        direction: PromptJumpDirection,
+        from_row_id: Option<u64>,
+    },
+    /// Fetch the retained OSC 133 output span for the last (or specified) command.
+    LastCommandOutput {
+        prompt_row_id: Option<u64>,
     },
     ReleaseControl,
 }

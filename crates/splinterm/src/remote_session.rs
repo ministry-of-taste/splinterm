@@ -367,6 +367,34 @@ impl RemoteSession {
         .await
     }
 
+    /// Connects non-interactively using OpenSSH `BatchMode=yes` with
+    /// `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE` stripped so background reconnect
+    /// or post-upgrade resume never spawns an unsolicited askpass prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `negotiation_timeout` is zero, OpenSSH cannot be
+    /// spawned, non-interactive authentication fails, or relay negotiation
+    /// times out or fails.
+    pub async fn connect_non_interactive(
+        profile: &RemoteProfile,
+        program: &OsStr,
+        negotiation_timeout: Duration,
+        environment: &AuthEnvironment,
+    ) -> Result<Self> {
+        Self::connect_with_mode(
+            profile,
+            program,
+            negotiation_timeout,
+            environment,
+            None,
+            true,
+            DEFAULT_KEEPALIVE_INTERVAL,
+            DEFAULT_KEEPALIVE_TIMEOUT,
+        )
+        .await
+    }
+
     #[doc(hidden)]
     #[allow(
         clippy::too_many_arguments,
@@ -378,6 +406,33 @@ impl RemoteSession {
         negotiation_timeout: Duration,
         environment: &AuthEnvironment,
         native_prompt: Option<&NativePrompt>,
+        keepalive_interval: Duration,
+        keepalive_timeout: Duration,
+    ) -> Result<Self> {
+        Self::connect_with_mode(
+            profile,
+            program,
+            negotiation_timeout,
+            environment,
+            native_prompt,
+            false,
+            keepalive_interval,
+            keepalive_timeout,
+        )
+        .await
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared transport connection helper binds explicit batch_mode and keepalive timeouts"
+    )]
+    async fn connect_with_mode(
+        profile: &RemoteProfile,
+        program: &OsStr,
+        negotiation_timeout: Duration,
+        environment: &AuthEnvironment,
+        native_prompt: Option<&NativePrompt>,
+        batch_mode: bool,
         keepalive_interval: Duration,
         keepalive_timeout: Duration,
     ) -> Result<Self> {
@@ -393,7 +448,7 @@ impl RemoteSession {
             negotiation_timeout,
             environment,
             native_prompt,
-            false,
+            batch_mode,
             keepalive_interval,
             keepalive_timeout,
             1,
@@ -2523,5 +2578,41 @@ mod tests {
         drop(session);
         tokio::time::sleep(Duration::from_millis(350)).await;
         fs::remove_dir_all(auth_dir).unwrap();
+    }
+
+    #[test]
+    fn non_interactive_batch_mode_command_strips_askpass_and_sets_batch_mode() {
+        let profile = agent_profile();
+        let env = AuthEnvironment {
+            terminal: false,
+            user_askpass: Some(OsString::from("/usr/bin/ssh-askpass")),
+            agent: AgentSetup::default(),
+        };
+        let command = ssh_command_with_batch_mode(
+            &profile,
+            OsStr::new("ssh"),
+            PromptProvider::Unavailable,
+            &env,
+            None,
+            true,
+        );
+        let std_cmd = command.as_std();
+        let args: Vec<_> = std_cmd.get_args().collect();
+        assert!(
+            args.windows(2)
+                .any(|w| w[0] == OsStr::new("-o") && w[1] == OsStr::new("BatchMode=yes")),
+            "expected -o BatchMode=yes in {args:?}"
+        );
+        let envs: Vec<_> = std_cmd.get_envs().collect();
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new("SSH_ASKPASS") && v.is_none()),
+            "expected SSH_ASKPASS to be removed in {envs:?}"
+        );
+        assert!(
+            envs.iter()
+                .any(|(k, v)| *k == OsStr::new("SSH_ASKPASS_REQUIRE") && v.is_none()),
+            "expected SSH_ASKPASS_REQUIRE to be removed in {envs:?}"
+        );
     }
 }

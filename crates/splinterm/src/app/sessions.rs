@@ -312,7 +312,7 @@ async fn resolve_recent_choice(
 }
 
 pub(in crate::app) async fn run_dojos(config: AppConfig, factory: ConnectionFactory) -> Result<()> {
-    run_dojos_from(None, None, config, factory, None).await
+    Box::pin(run_dojos_from(None, None, config, factory, None)).await
 }
 
 /// Opens the Recent Dojos picker; **New** creates its terminal in `cwd`, or in

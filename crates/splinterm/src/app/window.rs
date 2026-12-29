@@ -38,9 +38,9 @@ use super::{
         classify_subscription_event, drive_controller, handoff_refused, layout_splint_ids,
         lease_snapshot_images, lease_update_images, load_authority_status,
         optional_pane_controller, pane_access_scopes, pane_claims_initial_control,
-        prepare_live_pane_at_incarnation, refused_as_untrusted, resolve_image_contents,
-        resolve_update_images, resynchronize, terminal_grid_limits, unless_splint_gone,
-        update_advances_from, validate_attached_snapshot,
+        prepare_live_pane_at_incarnation, refused_as_untrusted,
+        resolve_image_contents_for_endpoint, resolve_update_images_for_endpoint, resynchronize,
+        terminal_grid_limits, unless_splint_gone, update_advances_from, validate_attached_snapshot,
     },
     remote_consent::spawn_remote_consent_responder,
     theme_watch::{ThemeOverrides, ThemeUpdateSink, load_startup_theme_for_watch, watch_theme},
@@ -288,8 +288,9 @@ async fn reattach_single_pane(
     else {
         return Ok(Reattach::Ended);
     };
-    resolve_image_contents(
+    resolve_image_contents_for_endpoint(
         image_transport,
+        Some(factory),
         &mut connection,
         &attachment.snapshot,
         image_cache,
@@ -559,13 +560,28 @@ pub(super) async fn run_live_multipane_window(
     run_live_multipane_window_inner(config, dojo_model, factory, None, None, true, None, None).await
 }
 
+/// One tab restored across a local ADR 0011 daemon upgrade (v2 resume record).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) enum ResumedTabSpec {
+    Local {
+        dojo_id: splinterm_core::DojoId,
+        focus: Option<SplintId>,
+    },
+    Remote {
+        profile: String,
+        lair_id: splinterm_core::LairId,
+        dojo_id: splinterm_core::DojoId,
+        focus: Option<SplintId>,
+    },
+}
+
 /// What a Window relaunched across a daemon upgrade restores after its first
-/// tab (Plan 0061 M3.15).
+/// tab (Plan 0061 M3.15; v2 mixed local+remote tabs).
 pub(super) struct WindowResume {
-    /// The other tabs, in order, with their recorded focus.
-    pub(super) tabs: Vec<(splinterm_core::DojoId, Option<SplintId>)>,
+    /// The other tabs, in order, with their recorded focus and endpoint.
+    pub(super) tabs: Vec<ResumedTabSpec>,
     /// The tab to activate once every tab is open.
-    pub(super) active: splinterm_core::DojoId,
+    pub(super) active: splinterm::tab::WindowTabKey,
 }
 
 /// Runs a Window relaunched across a daemon upgrade: `dojo_model` is its
@@ -774,6 +790,12 @@ async fn run_live_multipane_window_inner(
     )
     .map(AbortOnDropTask::new);
     let local_endpoint = factory.is_local();
+    let endpoint_id = factory.endpoint_id();
+    let osc52_policies = config.osc52_policies();
+    let effective_renderer_backend = config
+        .effective_renderer_backend()
+        .unwrap_or(config.renderer_backend);
+    let floating_splints = Vec::new();
     let handoff_status = factory.handoff_status().clone();
     let osc52 = factory.osc52().clone();
     let (layout_ledger, _window_anchor) = spawn_window_anchor(&factory, app_id.clone());
@@ -845,6 +867,15 @@ async fn run_live_multipane_window_inner(
                 remote_display_identity,
                 optimistic_remote_splits,
                 local_endpoint,
+                endpoint: endpoint_id,
+                osc52_policies,
+                floating_splints,
+                renderer_backend: effective_renderer_backend,
+                remote_images: window_config.remote_images,
+                bar: window_config.bar,
+                status_bar: window_config.status,
+                hints: window_config.hints,
+                scrollback_editor: window_config.scrollback_editor,
                 clipboard_image_directory: window_config.clipboard_image_directory,
                 middle_click_paste: window_config.middle_click_paste,
                 osc52_policy: window_config.osc52,
@@ -942,8 +973,9 @@ pub(super) async fn run_live_window(
     let image_cache =
         SharedImageContentCache::with_maximum_bytes(MAX_RENDERER_IMAGE_RESIDENT_BYTES)?;
     let image_transport = factory.capabilities().image_transport;
-    resolve_image_contents(
+    resolve_image_contents_for_endpoint(
         image_transport,
+        Some(&factory),
         &mut connection,
         &attachment.snapshot,
         &image_cache,
@@ -1009,6 +1041,11 @@ pub(super) async fn run_live_window(
     )
     .map(AbortOnDropTask::new);
     let local_endpoint = factory.is_local();
+    let endpoint_id = factory.endpoint_id();
+    let osc52_policies = config.osc52_policies();
+    let effective_renderer_backend = config
+        .effective_renderer_backend()
+        .unwrap_or(config.renderer_backend);
     let handoff_status = factory.handoff_status().clone();
     let osc52 = factory.osc52().clone();
     // Its responder keeps the opt-out it opened with, and so does Force
@@ -1032,6 +1069,14 @@ pub(super) async fn run_live_window(
             remote_display_identity,
             terminal_grid_limits,
             local_endpoint,
+            endpoint: endpoint_id,
+            osc52_policies,
+            renderer_backend: effective_renderer_backend,
+            remote_images: window_config.remote_images,
+            bar: window_config.bar,
+            status_bar: window_config.status,
+            hints: window_config.hints,
+            scrollback_editor: window_config.scrollback_editor,
             clipboard_image_directory: window_config.clipboard_image_directory,
             middle_click_paste: window_config.middle_click_paste,
             osc52_policy: window_config.osc52,
@@ -1102,8 +1147,8 @@ pub(super) async fn run_live_window(
                     splint_id,
                     incarnation,
                 ).await?;
-                resolve_image_contents(
-                    image_transport, &mut connection, &attachment.snapshot, &image_cache,
+                resolve_image_contents_for_endpoint(
+                    image_transport, Some(&factory), &mut connection, &attachment.snapshot, &image_cache,
                 ).await?;
                 let image_sources = lease_snapshot_images(&image_cache, &attachment.snapshot)?;
                 if updates
@@ -1150,11 +1195,43 @@ pub(super) async fn run_live_window(
                     ) {
                         EventAction::Ignore => {}
                         EventAction::Skip { sequence } => last_sequence = sequence,
+                        EventAction::SemanticPrompt { sequence, event } => {
+                            if updates
+                                .send(WindowUpdate::SemanticPrompt { event })
+                                .await
+                                .is_err()
+                            {
+                                let window_result =
+                                    window.await.context("Wayland window task failed")?;
+                                finish_controller(controller).await?;
+                                return window_result;
+                            }
+                            last_sequence = sequence;
+                        }
+                        EventAction::TerminalNotification {
+                            sequence,
+                            notification,
+                        } => {
+                            if let Some(sanitized) = splinterm_protocol::sanitize_terminal_notification(
+                                &notification.title,
+                                &notification.body,
+                            ) && updates
+                                .send(WindowUpdate::TerminalNotification(sanitized))
+                                .await
+                                .is_err()
+                            {
+                                let window_result =
+                                    window.await.context("Wayland window task failed")?;
+                                finish_controller(controller).await?;
+                                return window_result;
+                            }
+                            last_sequence = sequence;
+                        }
                         EventAction::Snapshot { sequence, snapshot } => {
                             validate_attached_snapshot(&snapshot, splint_id, incarnation)?;
                             last_revision = snapshot.revision;
-                            resolve_image_contents(
-                                image_transport, &mut connection, &snapshot, &image_cache,
+                            resolve_image_contents_for_endpoint(
+                                image_transport, Some(&factory), &mut connection, &snapshot, &image_cache,
                             ).await?;
                             let image_sources = lease_snapshot_images(&image_cache, &snapshot)?;
                             if updates.send(WindowUpdate::Snapshot {
@@ -1190,8 +1267,9 @@ pub(super) async fn run_live_window(
                                 );
                             }
                             last_revision = update.revision;
-                            resolve_update_images(
+                            resolve_update_images_for_endpoint(
                                 image_transport,
+                                Some(&factory),
                                 &mut connection,
                                 &update,
                                 splint_id,
@@ -1235,9 +1313,14 @@ pub(super) async fn run_live_window(
                                 splint_id,
                                 incarnation,
                             ).await?;
-                            resolve_image_contents(
-                                image_transport, &mut connection, &attachment.snapshot, &image_cache,
-                            ).await?;
+                            resolve_image_contents_for_endpoint(
+                                image_transport,
+                                Some(&factory),
+                                &mut connection,
+                                &attachment.snapshot,
+                                &image_cache,
+                            )
+                            .await?;
                             let image_sources = lease_snapshot_images(&image_cache, &attachment.snapshot)?;
                             if updates
                                 .send(WindowUpdate::Snapshot {
@@ -1267,9 +1350,14 @@ pub(super) async fn run_live_window(
                                 splint_id,
                                 incarnation,
                             ).await?;
-                            resolve_image_contents(
-                                image_transport, &mut connection, &attachment.snapshot, &image_cache,
-                            ).await?;
+                            resolve_image_contents_for_endpoint(
+                                image_transport,
+                                Some(&factory),
+                                &mut connection,
+                                &attachment.snapshot,
+                                &image_cache,
+                            )
+                            .await?;
                             let image_sources = lease_snapshot_images(&image_cache, &attachment.snapshot)?;
                             if updates
                                 .send(WindowUpdate::Snapshot {

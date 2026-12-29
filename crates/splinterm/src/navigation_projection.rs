@@ -16,6 +16,49 @@ use splinterm_protocol::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::endpoint::EndpointId;
+
+/// Resolves an explicit [`EndpointId`] from a projection's `endpoint_namespace`.
+#[must_use]
+pub fn endpoint_id_from_namespace(namespace: &str) -> EndpointId {
+    if namespace == "local" {
+        return EndpointId::Local;
+    }
+    if let Some(profile) = namespace.strip_prefix("remote-")
+        && let Ok(endpoint) = EndpointId::remote(profile)
+    {
+        return endpoint;
+    }
+    if let Some(profile) = namespace.strip_prefix("remote:")
+        && let Ok(endpoint) = EndpointId::remote(profile)
+    {
+        return endpoint;
+    }
+    EndpointId::Local
+}
+
+/// Human-facing section header label for an Explorer endpoint section.
+#[must_use]
+pub fn explorer_section_label(endpoint: &EndpointId) -> String {
+    match endpoint {
+        EndpointId::Local => "Local".to_owned(),
+        EndpointId::Remote(profile) => format!("Remote: {profile}"),
+    }
+}
+
+/// One explicit endpoint section (`Local` or `Remote: <profile>`) inside a
+/// [`NavigationExplorerView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NavigationExplorerSection {
+    pub endpoint: EndpointId,
+    pub label: String,
+    pub endpoint_namespace: String,
+    pub endpoint_generation: u64,
+    pub topology_revision: TopologyRevision,
+    pub freshness: EndpointFreshness,
+    pub lair_ids: Vec<NavigationNodeId>,
+}
+
 const MAX_LABEL_SCALARS: usize = 256;
 const MAX_LABEL_CELLS: usize = 160;
 const MAX_CWD_SCALARS: usize = 512;
@@ -464,15 +507,85 @@ impl NavigationExplorerLair {
 /// Bounded, presentation-independent policy view for the local explorer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NavigationExplorerView {
+    pub endpoint: EndpointId,
     pub endpoint_namespace: String,
     pub endpoint_generation: u64,
     pub topology_revision: TopologyRevision,
     pub freshness: EndpointFreshness,
+    pub sections: Vec<NavigationExplorerSection>,
     pub lairs: Vec<NavigationExplorerLair>,
     pub current: Option<NavigationNodeId>,
 }
 
 impl NavigationExplorerView {
+    /// Returns explicit endpoint sections (`Local`, `Remote: <profile>`).
+    /// When `sections` is empty on a single-endpoint view, synthesizes one
+    /// section covering all `lairs` under `self.endpoint`.
+    #[must_use]
+    pub fn effective_sections(&self) -> Vec<NavigationExplorerSection> {
+        if !self.sections.is_empty() {
+            return self.sections.clone();
+        }
+        vec![NavigationExplorerSection {
+            endpoint: self.endpoint.clone(),
+            label: explorer_section_label(&self.endpoint),
+            endpoint_namespace: self.endpoint_namespace.clone(),
+            endpoint_generation: self.endpoint_generation,
+            topology_revision: self.topology_revision,
+            freshness: self.freshness,
+            lair_ids: self.lairs.iter().map(|lair| lair.id).collect(),
+        }]
+    }
+
+    /// Merges multiple per-endpoint Explorer views into one unified view whose
+    /// sections are deterministically ordered (`Local` first, then `Remote: <profile>`
+    /// alphabetically).
+    #[must_use]
+    pub fn merge_endpoints(mut views: Vec<Self>) -> Option<Self> {
+        if views.is_empty() {
+            return None;
+        }
+        views.sort_by(|left, right| left.endpoint.cmp(&right.endpoint));
+        let primary = views[0].clone();
+        let mut sections = Vec::with_capacity(views.len());
+        let mut lairs = Vec::new();
+        let mut current = None;
+        for view in views {
+            if current.is_none() {
+                current = view.current;
+            }
+            let view_sections = view.effective_sections();
+            sections.extend(view_sections);
+            lairs.extend(view.lairs);
+        }
+        Some(Self {
+            endpoint: primary.endpoint,
+            endpoint_namespace: primary.endpoint_namespace,
+            endpoint_generation: primary.endpoint_generation,
+            topology_revision: primary.topology_revision,
+            freshness: primary.freshness,
+            sections,
+            lairs,
+            current,
+        })
+    }
+
+    /// Resolves the [`EndpointId`] owning `node` within this Explorer view.
+    #[must_use]
+    pub fn endpoint_for_node(&self, node: NavigationNodeId) -> EndpointId {
+        let lair_node = match node {
+            NavigationNodeId::Lair(lair_id)
+            | NavigationNodeId::Dojo { lair_id, .. }
+            | NavigationNodeId::Splint { lair_id, .. } => NavigationNodeId::Lair(lair_id),
+        };
+        for section in &self.sections {
+            if section.lair_ids.contains(&lair_node) {
+                return section.endpoint.clone();
+            }
+        }
+        self.endpoint.clone()
+    }
+
     /// Applies one `AgentStatusChanged` delivery only when the incarnation
     /// matches this view's live incarnation for that Splint. The next
     /// topology snapshot supersedes it. Returns whether anything changed.
@@ -574,11 +687,18 @@ impl std::fmt::Display for NavigationProjectionError {
 impl std::error::Error for NavigationProjectionError {}
 
 impl NavigationProjection {
+    /// Stable [`EndpointId`] derived from [`Self::endpoint_namespace`].
+    #[must_use]
+    pub fn endpoint(&self) -> EndpointId {
+        endpoint_id_from_namespace(&self.endpoint_namespace)
+    }
+
     /// Builds the persistent Lair → Dojo explorer policy without presentation state.
     #[must_use]
     pub fn explorer_view(&self) -> NavigationExplorerView {
+        let endpoint = self.endpoint();
         let mut current = None;
-        let lairs = self
+        let lairs: Vec<NavigationExplorerLair> = self
             .lairs
             .iter()
             .map(|lair| {
@@ -599,11 +719,22 @@ impl NavigationProjection {
                 }
             })
             .collect();
-        NavigationExplorerView {
+        let sections = vec![NavigationExplorerSection {
+            endpoint: endpoint.clone(),
+            label: explorer_section_label(&endpoint),
             endpoint_namespace: self.endpoint_namespace.clone(),
             endpoint_generation: self.endpoint_generation,
             topology_revision: self.topology_revision,
             freshness: self.freshness,
+            lair_ids: lairs.iter().map(|lair| lair.id).collect(),
+        }];
+        NavigationExplorerView {
+            endpoint,
+            endpoint_namespace: self.endpoint_namespace.clone(),
+            endpoint_generation: self.endpoint_generation,
+            topology_revision: self.topology_revision,
+            freshness: self.freshness,
+            sections,
             lairs,
             current,
         }

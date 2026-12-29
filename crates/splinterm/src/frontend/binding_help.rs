@@ -545,6 +545,78 @@ fn fallback_action_metadata(action: ActionId) -> (&'static str, &'static [&'stat
         ActionId::SendPrefix => ("Send prefix", &["send", "prefix", "terminal", "literal"]),
         ActionId::ClipboardCopy => ("Copy to clipboard", &["copy", "clipboard", "selection"]),
         ActionId::ClipboardPaste => ("Paste from clipboard", &["paste", "clipboard", "input"]),
+        ActionId::SwapPanePrev => (
+            "Swap pane with previous",
+            &["swap", "pane", "previous", "layout", "surgery"],
+        ),
+        ActionId::SwapPaneNext => (
+            "Swap pane with next",
+            &["swap", "pane", "next", "layout", "surgery"],
+        ),
+        ActionId::RotateDojoForward => (
+            "Rotate Dojo panes forward",
+            &["rotate", "dojo", "forward", "layout", "surgery"],
+        ),
+        ActionId::RotateDojoBackward => (
+            "Rotate Dojo panes backward",
+            &["rotate", "dojo", "backward", "layout", "surgery"],
+        ),
+        ActionId::TransposeSplit => (
+            "Transpose split orientation",
+            &["transpose", "split", "flip", "axis", "pane", "layout"],
+        ),
+        ActionId::EqualizeDojo => (
+            "Equalize Dojo splits",
+            &["equalize", "balance", "dojo", "splits", "ratio", "layout"],
+        ),
+        ActionId::BreakPaneToDojo => (
+            "Break pane into new Dojo",
+            &["break", "pane", "dojo", "detach", "tab", "layout"],
+        ),
+        ActionId::JoinPaneIntoDojo => (
+            "Join pane into another Dojo",
+            &["join", "pane", "merge", "dojo", "tab", "layout"],
+        ),
+        ActionId::ToggleScratchpad => (
+            "Toggle floating scratchpad",
+            &["toggle", "floating", "scratchpad", "overlay", "pane"],
+        ),
+        ActionId::NewFloatingPane => (
+            "New floating scratchpad pane",
+            &["new", "floating", "scratchpad", "overlay", "pane"],
+        ),
+        ActionId::CloseFloatingPane => (
+            "Close floating scratchpad pane",
+            &["close", "floating", "scratchpad", "overlay", "pane"],
+        ),
+        ActionId::ToggleSyncInput => (
+            "Toggle synchronize-panes input",
+            &["sync", "synchronize", "broadcast", "input", "panes"],
+        ),
+        ActionId::PreviousPrompt => (
+            "Jump to previous shell prompt",
+            &["previous", "prompt", "osc133", "shell", "jump", "history"],
+        ),
+        ActionId::NextPrompt => (
+            "Jump to next shell prompt",
+            &["next", "prompt", "osc133", "shell", "jump", "history"],
+        ),
+        ActionId::CopyLastCommandOutput => (
+            "Copy last command output",
+            &["copy", "last", "command", "output", "osc133", "capture"],
+        ),
+        ActionId::QuickSelectHints => (
+            "Quick-select hints",
+            &["quick", "select", "hints", "url", "path", "copy", "capture"],
+        ),
+        ActionId::EditScrollback => (
+            "Edit scrollback in $EDITOR",
+            &["edit", "scrollback", "editor", "capture", "history"],
+        ),
+        ActionId::OpenRemoteTab => (
+            "Open remote Dojo tab",
+            &["open", "remote", "tab", "ssh", "dojo", "profile"],
+        ),
         _ => (
             action.config_name(),
             &["binding", "keymap", "shortcut", "action"],

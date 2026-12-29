@@ -337,7 +337,7 @@ mod tests {
         // A near miss or a future version is an activation attempt too.
         assert_eq!(
             split(&[
-                "--splinterm-internal-window-resume-fd-v2=3",
+                "--splinterm-internal-window-resume-fd-v3=3",
                 &continuation("4")
             ]),
             Err(ActivationError::Unrecognized)
