@@ -332,6 +332,21 @@ fn premul_from_rgb_opaque(color: u32) -> PremulColor {
 }
 
 #[cfg(feature = "gpu")]
+pub(super) fn image_cache_key_from_digest(digest: &[u8; 32]) -> ImageCacheKey {
+    let image_id = u64::from_le_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    let generation = u64::from_le_bytes([
+        digest[8], digest[9], digest[10], digest[11], digest[12], digest[13], digest[14],
+        digest[15],
+    ]);
+    ImageCacheKey {
+        image_id,
+        generation,
+    }
+}
+
+#[cfg(feature = "gpu")]
 #[allow(clippy::too_many_lines)]
 fn adapt_pane_render_plan(
     presenter: &mut GpuPresenter,
@@ -386,10 +401,7 @@ fn adapt_pane_render_plan(
                 let Some(image) = pane.frame.images().get(draw.image_index) else {
                     continue;
                 };
-                let key = ImageCacheKey {
-                    image_id: draw.content_id,
-                    generation: 1,
-                };
+                let key = image_cache_key_from_digest(&image.metadata().digest);
                 if !presenter.has_image(key) {
                     presenter.ensure_image(ImageUpload {
                         key,
@@ -742,5 +754,27 @@ mod tests {
         assert!(!backend.is_gpu());
         backend.fallback_to_cpu("surface lost");
         assert!(!backend.is_gpu());
+    }
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    fn gpu_image_cache_key_distinguishes_panes_and_retransmissions_by_digest() {
+        use super::image_cache_key_from_digest;
+
+        let first_digest = [0x11_u8; 32];
+        let second_digest = [0x22_u8; 32];
+        let retransmitted_digest = {
+            let mut d = first_digest;
+            d[15] = 0x99;
+            d
+        };
+
+        let first_key = image_cache_key_from_digest(&first_digest);
+        let second_key = image_cache_key_from_digest(&second_digest);
+        let retransmitted_key = image_cache_key_from_digest(&retransmitted_digest);
+
+        assert_ne!(first_key, second_key);
+        assert_ne!(first_key, retransmitted_key);
+        assert_eq!(first_key, image_cache_key_from_digest(&first_digest));
     }
 }

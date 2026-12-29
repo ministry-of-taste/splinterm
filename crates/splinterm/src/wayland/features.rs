@@ -43,6 +43,43 @@ use super::{
 /// Maximum interval between two clicks on the same pane divider to equalize to `500/500`.
 pub(super) const DIVIDER_DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(400);
 
+/// Outcome of attempting GPU frame presentation for one `App::draw` pass.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum GpuFrameResult {
+    /// GPU swapchain presented and committed the `wl_surface`.
+    Presented,
+    /// Transient swapchain condition (`SurfaceOutdated`/`SurfaceTimeout`);
+    /// swapchain was reconfigured without committing and a redraw is queued.
+    RetryAfterReconfigure,
+    /// Caller should render and commit via CPU SHM on this frame.
+    UseCpuShm,
+}
+
+/// Resolves an ASCII alphanumeric Quick-Select hint key from Wayland XKB state.
+///
+/// Inspects `keysym` first so `Ctrl+<label>` works even when XKB translates
+/// `utf8` into a control character (`\x01`..`\x1a`), and accepts both ASCII
+/// letters and digits (`0`–`9`) for custom `[hints] alphabet` configurations.
+/// Returns `(lowercase_ascii, uppercase_shifted)`.
+pub(super) fn quick_select_char_from_key(
+    keysym: Keysym,
+    utf8: Option<&str>,
+) -> Option<(char, bool)> {
+    let raw = keysym.raw();
+    if let Ok(byte) = u8::try_from(raw) {
+        if byte.is_ascii_lowercase() || byte.is_ascii_digit() {
+            return Some((char::from(byte), false));
+        }
+        if byte.is_ascii_uppercase() {
+            return Some((char::from(byte).to_ascii_lowercase(), true));
+        }
+    }
+    utf8.and_then(|text| text.chars().next())
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| (ch.to_ascii_lowercase(), ch.is_ascii_uppercase()))
+}
+
 /// In-copy-mode `/` (forward) and `?` (backward) search input state.
 #[derive(Clone, Debug)]
 pub(super) struct CopyModeSearchState {
@@ -623,15 +660,11 @@ impl App {
         if self.input.modifiers.alt || self.input.modifiers.logo {
             return;
         }
-        let Some(ch) = event
-            .utf8
-            .as_deref()
-            .and_then(|text| text.chars().next())
-            .filter(char::is_ascii_alphabetic)
+        let Some((ch, uppercase)) = quick_select_char_from_key(event.keysym, event.utf8.as_deref())
         else {
             return;
         };
-        let paste_requested = self.input.modifiers.shift || ch.is_ascii_uppercase();
+        let paste_requested = self.input.modifiers.shift || uppercase;
         let open_requested = self.input.modifiers.ctrl;
         let outcome = self
             .modal
@@ -1211,6 +1244,10 @@ impl App {
                 cursor_presentation,
             );
             if focused {
+                let block_selection = panes
+                    .pane
+                    .selection
+                    .is_some_and(|s| s.kind == super::selection::SelectionKind::Block);
                 paint_snapshot_overlays(
                     canvas,
                     width,
@@ -1218,7 +1255,11 @@ impl App {
                     snapshot_frame,
                     &pane_geometry,
                     SnapshotOverlays {
-                        selection: resolved_selection,
+                        selection: if block_selection {
+                            None
+                        } else {
+                            resolved_selection
+                        },
                         hovered_url,
                         dirty_rows: None,
                         focused: terminal_keyboard_focused,
@@ -1232,6 +1273,16 @@ impl App {
                             .selects_current_match(panes.pane.selection),
                     },
                 );
+                if block_selection {
+                    Self::paint_block_selection_overlay_parts(
+                        panes,
+                        presentation.theme,
+                        canvas,
+                        width,
+                        height,
+                        &pane_geometry,
+                    );
+                }
             }
             if let Some(progress) = pane.snapshot.as_ref().and_then(|s| s.progress)
                 && let Some(bar_state) = tabs::progress_bar_state_from_protocol(progress, phase)
@@ -1725,12 +1776,12 @@ impl App {
         resolved_selection: Option<((usize, usize), (usize, usize))>,
         hovered_url: Option<((usize, usize), (usize, usize))>,
         overlay_bgra: Option<&[u8]>,
-    ) -> Result<bool> {
+    ) -> Result<GpuFrameResult> {
         if !self.surface.backend.is_gpu()
             || self.presentation.capture.is_some()
             || self.modal.trusted_consent.is_some()
         {
-            return Ok(false);
+            return Ok(GpuFrameResult::UseCpuShm);
         }
         let scale_120 = self.surface.scale_120;
         let selection_block = self
@@ -1840,7 +1891,7 @@ impl App {
         }
 
         if owned_entries.is_empty() {
-            return Ok(false);
+            return Ok(GpuFrameResult::UseCpuShm);
         }
 
         let gpu_panes: Vec<super::gpu::GpuPaneInput<'_>> = owned_entries
@@ -1879,19 +1930,19 @@ impl App {
                 &gpu_panes,
                 overlay_bgra,
             ),
-            super::gpu::SurfaceBackend::CpuShm => return Ok(false),
+            super::gpu::SurfaceBackend::CpuShm => return Ok(GpuFrameResult::UseCpuShm),
         };
         match outcome {
-            super::gpu::GpuPresentOutcome::Presented => Ok(true),
+            super::gpu::GpuPresentOutcome::Presented => Ok(GpuFrameResult::Presented),
             super::gpu::GpuPresentOutcome::RetryAfterReconfigure => {
                 self.scheduling.redraw_pending = true;
-                Ok(true)
+                Ok(GpuFrameResult::RetryAfterReconfigure)
             }
             super::gpu::GpuPresentOutcome::FallbackToCpu(reason) => {
                 eprintln!("splinterm gpu: falling back to CPU SHM ({reason})");
                 self.surface.backend.fallback_to_cpu(&reason);
                 self.presentation.full_redraw = true;
-                Ok(false)
+                Ok(GpuFrameResult::UseCpuShm)
             }
         }
     }
@@ -2155,5 +2206,144 @@ mod tests {
         .expect("disconnected shows reconnect banner");
         assert!(disc_msg.contains("disconnected"));
         assert_eq!(disc_profile.as_deref(), Some("wintermute"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn quick_select_key_decoding_handles_ctrl_open_url_shift_paste_and_digit_alphabet() {
+        use smithay_client_toolkit::seat::keyboard::Keysym;
+        use splinterm_protocol::{
+            CellAttributes, ColorSource, TerminalCell, TerminalInputModes, TerminalRow,
+            TerminalSnapshot, UnderlineStyle,
+        };
+
+        use super::quick_select_char_from_key;
+        use crate::{
+            hints::HintScannerConfig,
+            wayland::quick_select::{QuickSelectOutcome, QuickSelectState},
+        };
+
+        // Wayland/XKB sends control byte "\x01" for Ctrl+a alongside Keysym::a.
+        assert_eq!(
+            quick_select_char_from_key(Keysym::a, Some("\x01")),
+            Some(('a', false))
+        );
+        // Shift+A carries uppercase flag from keysym.
+        assert_eq!(
+            quick_select_char_from_key(Keysym::A, Some("A")),
+            Some(('a', true))
+        );
+        // Digit keysym and utf8 fallback both work for digit-alphabet labels.
+        assert_eq!(
+            quick_select_char_from_key(Keysym::_0, Some("0")),
+            Some(('0', false))
+        );
+        assert_eq!(
+            quick_select_char_from_key(Keysym::_7, Some("")),
+            Some(('7', false))
+        );
+        // Non-alphanumeric keysyms are ignored.
+        assert_eq!(quick_select_char_from_key(Keysym::Return, Some("\r")), None);
+
+        // End-to-end QuickSelectState with digit alphabet + Ctrl+<label> URL open.
+        let line = "open https://splinterm.dev/docs now";
+        let cells: Vec<TerminalCell> = line
+            .chars()
+            .map(|ch| TerminalCell {
+                content: ch.to_string(),
+                spacer_remaining: None,
+                attributes: CellAttributes {
+                    bold: false,
+                    dim: false,
+                    italic: false,
+                    underline: UnderlineStyle::None,
+                    underline_color_source: ColorSource::Default,
+                    underline_color: 0,
+                    strikethrough: false,
+                    blink: false,
+                    conceal: false,
+                    reverse: false,
+                    foreground_source: ColorSource::Default,
+                    foreground: 0,
+                    background_source: ColorSource::Default,
+                    background: 0,
+                },
+            })
+            .collect();
+        let snapshot = TerminalSnapshot {
+            splint_id: SplintId::new(),
+            incarnation: 1,
+            revision: 1,
+            columns: cells.len(),
+            rows: 1,
+            cursor_column: 0,
+            cursor_row: 0,
+            cursor_deferred_wrap: false,
+            title: String::new(),
+            input_modes: TerminalInputModes {
+                application_cursor: false,
+                application_keypad: false,
+                kitty_keyboard: 0,
+                focus_reporting: false,
+                bracketed_paste: false,
+                cursor_visible: true,
+                cursor_blink: true,
+                mouse_tracking: splinterm_protocol::MouseTracking::None,
+                sgr_mouse: false,
+            },
+            active_screen: ActiveScreen::Normal,
+            palette: vec![0; 256],
+            default_colors: [0x00ff_ffff, 0, 0x00ff_ffff],
+            visible_rows: vec![TerminalRow {
+                row_id: Some(1),
+                linebreak: true,
+                cells,
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
+            }],
+            history_generation: 1,
+            oldest_available_scrollback_row_id: None,
+            newest_available_scrollback_row_id: None,
+            available_scrollback_rows: 0,
+            omitted_oldest_scrollback_rows: 0,
+            scrollback_rows: Vec::new(),
+            images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
+            exited_code: None,
+            exited_signal: None,
+        };
+
+        let digit_config = HintScannerConfig::default()
+            .with_alphabet("0123456789")
+            .expect("digit alphabet");
+        let mut digit_state =
+            QuickSelectState::scan(&snapshot, &digit_config).expect("digit hint scan");
+        let digit_label = digit_state.hints[0].label.clone();
+        assert!(digit_label.chars().all(|c| c.is_ascii_digit()));
+        let first_digit = digit_label.chars().next().unwrap();
+        let digit_keysym = Keysym::new(u32::from(first_digit));
+        let (decoded, upper) =
+            quick_select_char_from_key(digit_keysym, Some("\x00")).expect("digit decoded");
+        assert!(!upper);
+        assert_eq!(
+            digit_state.push_char(decoded, false, true),
+            QuickSelectOutcome::OpenUrl("https://splinterm.dev/docs".to_owned())
+        );
+
+        // Default alphabetic label with Ctrl+<label> (control byte utf8) opens URL.
+        let mut alpha_state = QuickSelectState::scan(&snapshot, &HintScannerConfig::default())
+            .expect("alpha hint scan");
+        let alpha_char = alpha_state.hints[0].label.chars().next().unwrap();
+        let alpha_keysym = Keysym::new(u32::from(alpha_char));
+        let (decoded, upper) =
+            quick_select_char_from_key(alpha_keysym, Some("\x01")).expect("ctrl+letter decoded");
+        assert!(!upper);
+        assert_eq!(
+            alpha_state.push_char(decoded, false, true),
+            QuickSelectOutcome::OpenUrl("https://splinterm.dev/docs".to_owned())
+        );
     }
 }

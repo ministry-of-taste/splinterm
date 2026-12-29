@@ -14763,7 +14763,15 @@ impl App {
                     self.input.keyboard_focused,
                 )?;
             }
-            let gpu_handled = self.try_present_gpu_frame(
+            let requested_gpu_frame = !self.scheduling.frame_pending;
+            if requested_gpu_frame {
+                self.surface
+                    .window
+                    .wl_surface()
+                    .frame(queue_handle, self.surface.window.wl_surface().clone());
+                self.scheduling.frame_pending = true;
+            }
+            let gpu_result = self.try_present_gpu_frame(
                 width,
                 height,
                 pane_layout.as_ref(),
@@ -14776,22 +14784,43 @@ impl App {
                 Some(&gpu_overlay),
             )?;
             self.surface.gpu_overlay = gpu_overlay;
-            if gpu_handled {
-                self.modal.command_palette_layout = command_palette_layout;
-                self.modal.dojo_prompt_layout = dojo_prompt_layout;
-                self.modal.tab_context_menu_layout = tab_context_menu_layout;
-                self.presentation.full_redraw = false;
-                self.panes.pane.raster_dirty_rows.fill(false);
-                self.panes.pane.surface_dirty_rows.fill(false);
-                self.panes.pane.pending_scrolls.clear();
-                self.panes.dirty_inactive_panes.clear();
-                if let Some(diagnostics) = diagnostics() {
-                    diagnostics.mark_window_mapped();
+            match gpu_result {
+                features::GpuFrameResult::Presented => {
+                    self.modal.command_palette_layout = command_palette_layout;
+                    self.modal.dojo_prompt_layout = dojo_prompt_layout;
+                    self.modal.tab_context_menu_layout = tab_context_menu_layout;
+                    if let Some(layout) = &picker_layout {
+                        self.modal.session_picker_page_rows = layout.rows.len();
+                    }
+                    self.modal.session_picker_layout = picker_layout;
+                    self.presentation.full_redraw = false;
+                    self.panes.pane.raster_dirty_rows.fill(false);
+                    self.panes.pane.surface_dirty_rows.fill(false);
+                    self.panes.pane.pending_scrolls.clear();
+                    self.panes.dirty_inactive_panes.clear();
+                    if let Some(diagnostics) = diagnostics() {
+                        diagnostics.mark_window_mapped();
+                    }
+                    if let Some(mapped) = self.surface.mapped_notify.take() {
+                        let _ = mapped.send(());
+                    }
+                    self.complete_background_effect_draw_commit()?;
+                    return Ok(());
                 }
-                if let Some(mapped) = self.surface.mapped_notify.take() {
-                    let _ = mapped.send(());
+                features::GpuFrameResult::RetryAfterReconfigure => {
+                    if requested_gpu_frame {
+                        self.scheduling.frame_pending = false;
+                    }
+                    self.modal.command_palette_layout = command_palette_layout;
+                    self.modal.dojo_prompt_layout = dojo_prompt_layout;
+                    self.modal.tab_context_menu_layout = tab_context_menu_layout;
+                    if let Some(layout) = &picker_layout {
+                        self.modal.session_picker_page_rows = layout.rows.len();
+                    }
+                    self.modal.session_picker_layout = picker_layout;
+                    return Ok(());
                 }
-                return Ok(());
+                features::GpuFrameResult::UseCpuShm => {}
             }
         }
         let choice = choose_draw_buffer(self.surface.buffers.len(), |index| {
@@ -14999,7 +15028,16 @@ impl App {
                     }
                 }
             }
-            let selection = resolved_selection;
+            let block_selection = self
+                .panes
+                .pane
+                .selection
+                .is_some_and(|s| s.kind == crate::wayland::selection::SelectionKind::Block);
+            let selection = if block_selection {
+                None
+            } else {
+                resolved_selection
+            };
             let hovered_url = self
                 .panes
                 .pane
@@ -15022,6 +15060,7 @@ impl App {
                 hovered_url,
             );
             let full_transient_canvas_content = history_status.is_some()
+                || block_selection
                 || self.modal.trusted_consent.is_some()
                 || inline_picker_open
                 || command_palette_open
