@@ -14,9 +14,11 @@ COMMIT = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,63}")
 ARCHITECTURES = {"x86_64", "aarch64"}
 KINDS = {"local-committed-head", "release-candidate", "nix-store"}
-PRIVATE_PROTOCOL = 51
+PRIVATE_PROTOCOL_MIN = 51
+PRIVATE_PROTOCOL = 52
 HANDOFF_PROTOCOL = 1
-TERMINAL_CHECKPOINT = 2
+TERMINAL_CHECKPOINT_MIN = 2
+TERMINAL_CHECKPOINT = 3
 DESCRIPTOR_MANIFEST = 1
 # Every `integration-test` build of the daemon library carries this marker
 # before its build-identity salt (crates/splinterd/src/integration_test_seams.rs,
@@ -109,11 +111,11 @@ def pair_identity(commit: str, provenance: str, version: str) -> str:
     digest.update(b"\0")
     digest.update(version.encode("ascii"))
     for value in (
-        PRIVATE_PROTOCOL,
+        PRIVATE_PROTOCOL_MIN,
         PRIVATE_PROTOCOL,
         HANDOFF_PROTOCOL,
         HANDOFF_PROTOCOL,
-        TERMINAL_CHECKPOINT,
+        TERMINAL_CHECKPOINT_MIN,
         TERMINAL_CHECKPOINT,
         DESCRIPTOR_MANIFEST,
         DESCRIPTOR_MANIFEST,

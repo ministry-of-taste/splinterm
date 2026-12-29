@@ -70,9 +70,10 @@ MCP_REQUIRED = {
     "usr/share/licenses/splinterm-mcp/LICENSE",
     "usr/share/licenses/splinterm-mcp/THIRD_PARTY.md",
 }
-PRIVATE_PROTOCOL_VERSION = 51
+PRIVATE_PROTOCOL_MIN_VERSION = 51
+PRIVATE_PROTOCOL_VERSION = 52
 PACKAGE_PAIR_CAPABILITIES = (
-    PRIVATE_PROTOCOL_VERSION, PRIVATE_PROTOCOL_VERSION, 1, 1, 2, 2, 1, 1
+    PRIVATE_PROTOCOL_MIN_VERSION, PRIVATE_PROTOCOL_VERSION, 1, 1, 2, 3, 1, 1
 )
 PACKAGE_PROVENANCE_KEYS = {
     "schema", "package", "architecture", "provenance", "source_commit",

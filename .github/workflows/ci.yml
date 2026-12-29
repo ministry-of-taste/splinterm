@@ -168,7 +168,7 @@ jobs:
             cargo test --frozen -p splinterm-relay --test stdio -- --test-threads=1
             cargo test --frozen -p splinterm-terminal \
               --test checkpoint --test images --test iterm --test kitty --test memory_layout \
-              --test oracle_fixtures --test snapshot -- --test-threads=1
+              --test oracle_fixtures --test osc_protocols --test snapshot -- --test-threads=1
             cargo test --frozen -p splinterm \
               --test approvals_cli --test automation_cli --test diagnostics_subprocess --test keymap_cli --test mcp_setup_cli \
               --test policy_cli --test preset_schema --test remote_askpass --test remote_cli \

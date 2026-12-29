@@ -278,29 +278,44 @@ class InstallerSafetyTest(unittest.TestCase):
         protocol = (ROOT / "crates/splinterm-protocol/src/lib.rs").read_text(
             encoding="utf-8"
         )
+        rust_min_version = re.search(
+            r"^pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u16 = ([0-9]+);$",
+            protocol,
+            re.MULTILINE,
+        )
         rust_version = re.search(
             r"^pub const PROTOCOL_VERSION: u16 = ([0-9]+);$", protocol, re.MULTILINE
         )
+        self.assertIsNotNone(rust_min_version)
         self.assertIsNotNone(rust_version)
+        self.assertIn(f"PRIVATE_PROTOCOL_MIN = {rust_min_version.group(1)}", generator)
         self.assertIn(f"PRIVATE_PROTOCOL = {rust_version.group(1)}", generator)
+        self.assertIn(
+            f"PRIVATE_PROTOCOL_MIN_VERSION = {rust_min_version.group(1)}", validator
+        )
         preflight = (ROOT / "crates/splinterd/src/handoff_preflight.rs").read_text(
             encoding="utf-8"
         )
         handoff_versions = []
-        for rust_name, python_name in (
-            ("HANDOFF_PROTOCOL_VERSION", "HANDOFF_PROTOCOL"),
-            ("TERMINAL_CHECKPOINT_VERSION", "TERMINAL_CHECKPOINT"),
-            ("DESCRIPTOR_MANIFEST_VERSION", "DESCRIPTOR_MANIFEST"),
+        for rust_min, rust_max, py_min, py_max in (
+            ("HANDOFF_PROTOCOL_VERSION", "HANDOFF_PROTOCOL_VERSION", "HANDOFF_PROTOCOL", "HANDOFF_PROTOCOL"),
+            ("TERMINAL_CHECKPOINT_MIN_VERSION", "TERMINAL_CHECKPOINT_VERSION", "TERMINAL_CHECKPOINT_MIN", "TERMINAL_CHECKPOINT"),
+            ("DESCRIPTOR_MANIFEST_VERSION", "DESCRIPTOR_MANIFEST_VERSION", "DESCRIPTOR_MANIFEST", "DESCRIPTOR_MANIFEST"),
         ):
-            rust_value = re.search(
-                rf"^const {rust_name}: u16 = ([0-9]+);$", preflight, re.MULTILINE
+            min_value = re.search(
+                rf"^const {rust_min}: u16 = ([0-9]+);$", preflight, re.MULTILINE
             )
-            self.assertIsNotNone(rust_value, rust_name)
-            self.assertIn(f"{python_name} = {rust_value.group(1)}", generator)
-            handoff_versions += [rust_value.group(1)] * 2
+            max_value = re.search(
+                rf"^const {rust_max}: u16 = ([0-9]+);$", preflight, re.MULTILINE
+            )
+            self.assertIsNotNone(min_value, rust_min)
+            self.assertIsNotNone(max_value, rust_max)
+            self.assertIn(f"{py_min} = {min_value.group(1)}", generator)
+            self.assertIn(f"{py_max} = {max_value.group(1)}", generator)
+            handoff_versions += [min_value.group(1), max_value.group(1)]
         self.assertIn(
             "PACKAGE_PAIR_CAPABILITIES = (\n"
-            "    PRIVATE_PROTOCOL_VERSION, PRIVATE_PROTOCOL_VERSION, "
+            "    PRIVATE_PROTOCOL_MIN_VERSION, PRIVATE_PROTOCOL_VERSION, "
             f"{', '.join(handoff_versions)}\n)",
             validator,
         )

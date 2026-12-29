@@ -673,12 +673,11 @@ pub(super) async fn run_machine_prompt_jump(
                 "lair_id": lair_id.to_string(),
                 "dojo_id": dojo_id.to_string(),
                 "splint_id": splint_id.to_string(),
-                "incarnation": incarnation.to_string(),
+                "incarnation": incarnation,
             },
             "data": {
                 "row_id": row_id.map(|id| id.to_string()),
             },
-            "error": serde_json::Value::Null,
         }))
     }
     .await;
@@ -773,10 +772,9 @@ pub(super) async fn run_machine_last_command_output(
                 "lair_id": lair_id.to_string(),
                 "dojo_id": dojo_id.to_string(),
                 "splint_id": splint_id.to_string(),
-                "incarnation": incarnation.to_string(),
+                "incarnation": incarnation,
             },
             "data": data,
-            "error": serde_json::Value::Null,
         }))
     }
     .await;
