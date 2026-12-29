@@ -15,11 +15,12 @@ use splinterm_core::{
 };
 use splinterm_protocol::{
     AccessGrant, AccessScope, ActiveScreen, AuditPage, AutomationScope, CellAttributes,
-    ClientFrame, ClientRole, ColorSource, ControlStatus, ErrorCode, MouseTracking,
-    PROTOCOL_VERSION, PersistentAuthorizationStatus, ProcessExitStatus, ProtocolError, Response,
-    RestoreLeafResult, ScrollbackPage, ServerFrame, ServerLimits, SplintLifecycle,
-    SplintRuntimeSummary, SubscriptionEvent, TerminalCell, TerminalInputModes, TerminalProvenance,
-    TerminalRow, TerminalSnapshot, TopologySnapshot, UnderlineStyle, encode_frame,
+    ClientFrame, ClientRole, ColorSource, ControlStatus, ErrorCode,
+    MIN_COMPATIBLE_PROTOCOL_VERSION, MouseTracking, PROTOCOL_VERSION,
+    PersistentAuthorizationStatus, ProcessExitStatus, ProtocolError, Response, RestoreLeafResult,
+    ScrollbackPage, ServerFrame, ServerLimits, SplintLifecycle, SplintRuntimeSummary,
+    SubscriptionEvent, TerminalCell, TerminalInputModes, TerminalProvenance, TerminalRow,
+    TerminalSnapshot, TopologySnapshot, UnderlineStyle, encode_frame,
 };
 
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1);
@@ -760,7 +761,7 @@ fn serve_one(result: Result<Response, ProtocolError>) -> (PathBuf, thread::JoinH
         assert!(matches!(
             read_client_frame(&mut stream),
             ClientFrame::Hello {
-                minimum_version: PROTOCOL_VERSION,
+                minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                 maximum_version: PROTOCOL_VERSION,
                 role: ClientRole::Automation,
                 handoff_window: false,
@@ -1532,7 +1533,7 @@ fn output_json_ping_keeps_stdout_pristine() {
         assert!(matches!(
             read_client_frame(&mut stream),
             ClientFrame::Hello {
-                minimum_version: PROTOCOL_VERSION,
+                minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                 maximum_version: PROTOCOL_VERSION,
                 role: ClientRole::Automation,
                 handoff_window: false,

@@ -2616,11 +2616,10 @@ fn assert_refuses_another_handoff(
     };
     assert_eq!(error.code, ErrorCode::HandoffUnavailable, "{error:?}");
     assert!(
-        error
-            .message
-            .contains("another live upgrade needs a daemon restart first"),
+        error.handoff_blocking_reasons.contains(&expected),
         "{error:?}"
     );
+    assert_eq!(error.message, "daemon handoff is unavailable", "{error:?}");
     answers
 }
 
