@@ -14,20 +14,22 @@ use std::{
 
 use serde_json::{Value, json};
 use splinterm_core::{
-    Dojo, DojoId, Lair, LairId, LayoutNode, Splint, SplintId, SplintState, Topology,
-    TopologyRevision,
+    Axis, Dojo, DojoId, FloatingRect, Lair, LairId, LayoutNode, RotateDirection, Splint, SplintId,
+    SplintState, SplitRatio, SplitSide, Topology, TopologyRevision,
 };
 use splinterm_mcp::MAXIMUM_LINE_BYTES;
 use splinterm_protocol::{
     AccessGrant, AccessGrantSource, AccessScope, ActiveScreen, AuditPage, AutomationScope,
-    CellAttributes, ClientFrame, ClientRole, ColorSource, ControlMode, ControlStatus,
-    ControlTransferDecision, ControlTransferOutcome, ErrorCode, LairAccessGrant, MouseTracking,
-    MutationPreflight, MutationPreparation, MutationTarget, PersistentAuthorizationStatus,
-    ProtocolError, Request, Response, RestoreLeafResult, ScrollbackPage, SearchMatch, SearchPage,
-    ServerFrame, ServerLimits, SplintLifecycle, SplintRuntimeSummary, SubscriptionEvent,
-    TerminalCell, TerminalInputModes, TerminalProvenance, TerminalRow, TerminalRowPatch,
-    TerminalSnapshot, TerminalUpdate, TopologyChange, TopologyChangeKind, TopologySnapshot,
-    UnderlineStyle, encode_frame,
+    CellAttributes, ClientFrame, ClientRole, ColorSource, CommandOutputSpan, ControlMode,
+    ControlStatus, ControlTransferDecision, ControlTransferOutcome, ErrorCode,
+    FloatingSplintMetadata, LairAccessGrant, MouseTracking, MutationPreflight, MutationPreparation,
+    MutationTarget, PersistentAuthorizationStatus, PromptJumpDirection, ProtocolError, Request,
+    Response, RestoreLeafResult, ScrollbackPage, SearchMatch, SearchMode, SearchPage,
+    SemanticPromptMark, ServerFrame, ServerLimits, SplintLifecycle, SplintRuntimeSummary,
+    SubscriptionEvent, TerminalCell, TerminalInputModes, TerminalProgress, TerminalProgressState,
+    TerminalProvenance, TerminalRow, TerminalRowPatch, TerminalSnapshot, TerminalUpdate,
+    TerminalWorkingDirectory, TopologyChange, TopologyChangeKind, TopologySnapshot, UnderlineStyle,
+    encode_frame,
 };
 
 const SERVER: &str = env!("CARGO_BIN_EXE_splinterm-mcp");
@@ -2131,7 +2133,7 @@ fn prompt_injection_values_remain_inert_untrusted_data() {
 
     server.send(&request(204, "tools/list", json!({})));
     let catalog = server.receive_id(204);
-    assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(), 34);
+    assert_eq!(catalog["result"]["tools"].as_array().unwrap().len(), 46);
     for tool in catalog["result"]["tools"].as_array().unwrap() {
         assert!(
             !PAYLOADS
@@ -2149,7 +2151,7 @@ fn prompt_injection_values_remain_inert_untrusted_data() {
 #[test]
 #[allow(
     clippy::too_many_lines,
-    reason = "the frozen 34-tool and three-resource adversarial inventory stays contiguous for review"
+    reason = "the frozen 46-tool and three-resource adversarial inventory stays contiguous for review"
 )]
 fn every_frozen_tool_is_routed_and_capability_surface_stays_closed() {
     let mut server = Harness::spawn();
@@ -2181,14 +2183,14 @@ fn every_frozen_tool_is_routed_and_capability_surface_stays_closed() {
     server.send(&request(300, "tools/list", json!({})));
     let listed = server.receive_id(300);
     let tools = listed["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 34);
+    assert_eq!(tools.len(), 46);
     let mut names = tools
         .iter()
         .map(|tool| tool["name"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
     names.sort();
     names.dedup();
-    assert_eq!(names.len(), 34);
+    assert_eq!(names.len(), 46);
     assert!(
         tools
             .iter()
@@ -3556,7 +3558,7 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
     server.send(&request(3, "tools/list", json!({})));
     // Budget the entire JSON-RPC line on the wire, excluding its newline.
     let (listing, bytes) = server.receive_id_with_size(3);
-    assert!(bytes <= 32 * 1024, "tools/list grew to {bytes} bytes");
+    assert!(bytes <= 48 * 1024, "tools/list grew to {bytes} bytes");
     let tools = listing["result"]["tools"].as_array().unwrap();
     let expected_names = [
         "ping",
@@ -3566,6 +3568,8 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
         "read_terminal",
         "read_scrollback",
         "search_scrollback",
+        "jump_prompt",
+        "last_command_output",
         "request_access",
         "request_lair_access",
         "authorization_status",
@@ -3586,6 +3590,16 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
         "rename_dojo",
         "rename_splint",
         "set_dojo_default_focus",
+        "swap_splints",
+        "rotate_dojo",
+        "transpose_split",
+        "equalize_dojo",
+        "break_splint_to_dojo",
+        "join_splint_into_dojo",
+        "add_floating_splint",
+        "toggle_floating_splint",
+        "set_floating_splint_rect",
+        "close_floating_splint",
         "acquire_control",
         "request_control_transfer",
         "decide_control_transfer",
@@ -3616,7 +3630,8 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
             "splinterm.revoke_access",
             "splinterm.close_splint",
             "splinterm.close_dojo",
-            "splinterm.kill_splint"
+            "splinterm.kill_splint",
+            "splinterm.close_floating_splint",
         ]
     );
     let read_only = tools
@@ -3634,6 +3649,8 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
             "splinterm.read_terminal",
             "splinterm.read_scrollback",
             "splinterm.search_scrollback",
+            "splinterm.jump_prompt",
+            "splinterm.last_command_output",
             "splinterm.authorization_status",
             "splinterm.inspect_audit"
         ]
@@ -3654,6 +3671,8 @@ fn exact_capabilities_tools_schemas_annotations_and_resources_fail_closed() {
             "splinterm.rename_dojo",
             "splinterm.rename_splint",
             "splinterm.set_dojo_default_focus",
+            "splinterm.equalize_dojo",
+            "splinterm.set_floating_splint_rect",
             "splinterm.resize",
         ]
     );
@@ -3802,7 +3821,7 @@ fn duplicate_initialize_is_rejected_without_disrupting_the_session() {
             .as_array()
             .unwrap()
             .len(),
-        34
+        46
     );
     server.close_input();
     assert!(server.wait().success());
@@ -3832,7 +3851,7 @@ fn protocol_versions_are_negotiated_and_capabilities_do_not_enable_requests() {
                 .as_array()
                 .unwrap()
                 .len(),
-            34
+            46
         );
         assert!(
             server
@@ -5026,7 +5045,7 @@ fn notifications_cancellation_response_ids_and_eof_are_protocol_clean() {
         response["id"] == "string-response-id"
             && response["result"]["tools"]
                 .as_array()
-                .is_some_and(|tools| tools.len() == 34)
+                .is_some_and(|tools| tools.len() == 46)
     }));
     assert!(
         responses.iter().any(|response| {
@@ -7335,7 +7354,7 @@ fn code_catalog_is_default_bounded_and_exclusive() {
         let (response, size) = server.receive_id_with_size(2);
         let tools = response["result"]["tools"].as_array().unwrap();
         let hidden = if mode == Some("classic") {
-            assert_eq!(tools.len(), 34);
+            assert_eq!(tools.len(), 46);
             "splinterm.run"
         } else {
             assert!(size < 8192, "discovery was {size} bytes");
@@ -7673,5 +7692,1122 @@ fn code_run_capacity_cancellation_and_resources_are_independent() {
     assert_eq!(again["structuredContent"]["result"], 42, "{again}");
     server.close_input();
     assert!(server.wait().success());
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies classic and Code Mode search modes, OSC 133 helpers, and terminal metadata projections in one ordered mock session"
+)]
+fn regex_search_osc133_helpers_and_terminal_metadata_work_across_surfaces() {
+    let (directory, socket) = isolated_socket("v52-search-osc");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lair_id: LairId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77101".parse().unwrap();
+    let dojo_id: DojoId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77102".parse().unwrap();
+    let splint_id: SplintId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77103".parse().unwrap();
+
+    let fake = thread::spawn(move || {
+        let provenance = reviewed_terminal_provenance(9, 3);
+        let mut snapshot = reviewed_terminal_snapshot();
+        snapshot.cwd = Some(TerminalWorkingDirectory {
+            host: Some("workstation".to_owned()),
+            path: "/srv/project".to_owned(),
+        });
+        snapshot.progress = Some(TerminalProgress {
+            state: TerminalProgressState::Normal,
+            progress: Some(75),
+        });
+        snapshot.visible_rows[0].prompt_mark = Some(SemanticPromptMark {
+            prompt_start: true,
+            command_finished: true,
+            exit_code: Some(0),
+            ..SemanticPromptMark::default()
+        });
+        let scrollback_page = ScrollbackPage {
+            splint_id,
+            incarnation: 2,
+            terminal_revision: 9,
+            history_generation: 3,
+            oldest_available_row_id: Some(1),
+            newest_available_row_id: Some(1),
+            rows: vec![TerminalRow {
+                row_id: Some(1),
+                linebreak: true,
+                cells: vec![TerminalCell {
+                    content: "ok".to_owned(),
+                    spacer_remaining: None,
+                    attributes: terminal_attributes(),
+                }],
+                prompt_mark: Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+                hyperlinks: Vec::new(),
+            }],
+            has_older: false,
+            hyperlinks: Vec::new(),
+        };
+
+        // Classic surface calls (each classic call opens one connection):
+        // 0: StartSearchScrollback(Regex, case_sensitive=true)
+        // 1: SearchScrollback(Regex, case_sensitive=true, cursor)
+        // 2: JumpPrompt(Previous, from_row_id=Some(40))
+        // 3: LastCommandOutput(prompt_row_id=Some(10))
+        // 4: Attach + Detach (read_terminal format=cells with cwd/progress/prompt_mark)
+        // 5: StartScrollbackPage (read_scrollback format=cells with prompt_mark)
+        // 6: Attach + Detach (resources/read terminal with cwd/progress/prompt_mark)
+        for index in 0..7 {
+            let mut stream = accept_automation(&listener);
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected classic request {index}");
+            };
+            match (index, request) {
+                (
+                    0,
+                    Request::StartSearchScrollback {
+                        splint_id: requested,
+                        incarnation: None,
+                        query,
+                        case_sensitive: true,
+                        mode: SearchMode::Regex,
+                        max_results: 64,
+                    },
+                ) if requested == splint_id && query == "ERR_[0-9]+" => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::SearchResults {
+                                provenance: provenance.clone(),
+                                page: SearchPage {
+                                    splint_id,
+                                    incarnation: 2,
+                                    terminal_revision: 9,
+                                    history_generation: 3,
+                                    matches: vec![SearchMatch {
+                                        row_id: 12,
+                                        start_column: 0,
+                                        end_column: 6,
+                                        preview: "ERR_42".to_owned(),
+                                    }],
+                                    next_cursor: Some("daemon-regex-cur".to_owned()),
+                                    timed_out: false,
+                                },
+                            },
+                        },
+                    );
+                }
+                (
+                    1,
+                    Request::SearchScrollback {
+                        splint_id: requested,
+                        incarnation: 2,
+                        terminal_revision: 9,
+                        history_generation: 3,
+                        query,
+                        case_sensitive: true,
+                        mode: SearchMode::Regex,
+                        cursor: Some(cursor),
+                        max_results: 64,
+                    },
+                ) if requested == splint_id
+                    && query == "ERR_[0-9]+"
+                    && cursor == "daemon-regex-cur" =>
+                {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::SearchResults {
+                                provenance: provenance.clone(),
+                                page: SearchPage {
+                                    splint_id,
+                                    incarnation: 2,
+                                    terminal_revision: 9,
+                                    history_generation: 3,
+                                    matches: vec![SearchMatch {
+                                        row_id: 5,
+                                        start_column: 0,
+                                        end_column: 5,
+                                        preview: "ERR_7".to_owned(),
+                                    }],
+                                    next_cursor: None,
+                                    timed_out: false,
+                                },
+                            },
+                        },
+                    );
+                }
+                (
+                    2,
+                    Request::JumpPrompt {
+                        splint_id: requested,
+                        incarnation: None,
+                        from_row_id: Some(40),
+                        direction: PromptJumpDirection::Previous,
+                    },
+                ) if requested == splint_id => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::PromptJump {
+                                provenance: provenance.clone(),
+                                row_id: Some(10),
+                            },
+                        },
+                    );
+                }
+                (
+                    3,
+                    Request::LastCommandOutput {
+                        splint_id: requested,
+                        incarnation: None,
+                        prompt_row_id: Some(10),
+                    },
+                ) if requested == splint_id => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::CommandOutput {
+                                provenance: provenance.clone(),
+                                span: Some(CommandOutputSpan {
+                                    start_row_id: 11,
+                                    end_row_id: 14,
+                                    row_count: 4,
+                                    exit_code: Some(0),
+                                    finished: true,
+                                    truncated: true,
+                                }),
+                            },
+                        },
+                    );
+                }
+                (
+                    4 | 6,
+                    Request::Attach {
+                        splint_id: requested,
+                        incarnation: None,
+                        scrollback_rows: 0,
+                    },
+                ) if requested == splint_id => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::Attached {
+                                subscription_id: 11,
+                                provenance: provenance.clone(),
+                                snapshot: snapshot.clone(),
+                            },
+                        },
+                    );
+                    let ClientFrame::Request {
+                        request_id: detach_id,
+                        request:
+                            Request::Detach {
+                                subscription_id: 11,
+                            },
+                        ..
+                    } = read_private_frame(&mut stream)
+                    else {
+                        panic!("expected detach after attach {index}");
+                    };
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id: detach_id,
+                            result: Response::Acknowledged,
+                        },
+                    );
+                }
+                (
+                    5,
+                    Request::StartScrollbackPage {
+                        splint_id: requested,
+                        incarnation: None,
+                        max_rows: 16,
+                    },
+                ) if requested == splint_id => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::ScrollbackPage {
+                                provenance: provenance.clone(),
+                                page: scrollback_page.clone(),
+                            },
+                        },
+                    );
+                }
+                other => panic!("unexpected classic request: {other:?}"),
+            }
+        }
+
+        // Code Mode run (single shared daemon connection):
+        // 0: StartSearchScrollback(incarnation=Some(2), mode=Regex, case_sensitive=true)
+        // 1: JumpPrompt(incarnation=Some(2), direction=Next, from_row_id=None)
+        // 2: LastCommandOutput(incarnation=Some(2), prompt_row_id=None)
+        // 3: Attach + Detach (sp.screen with cells:true)
+        let mut stream = accept_automation(&listener);
+        for step in 0..4 {
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected code mode request {step}");
+            };
+            match (step, request) {
+                (
+                    0,
+                    Request::StartSearchScrollback {
+                        splint_id: requested,
+                        incarnation: Some(2),
+                        query,
+                        case_sensitive: true,
+                        mode: SearchMode::Regex,
+                        ..
+                    },
+                ) if requested == splint_id && query == "^ok$" => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::SearchResults {
+                                provenance: provenance.clone(),
+                                page: SearchPage {
+                                    splint_id,
+                                    incarnation: 2,
+                                    terminal_revision: 9,
+                                    history_generation: 3,
+                                    matches: vec![SearchMatch {
+                                        row_id: 1,
+                                        start_column: 0,
+                                        end_column: 2,
+                                        preview: "ok".to_owned(),
+                                    }],
+                                    next_cursor: None,
+                                    timed_out: false,
+                                },
+                            },
+                        },
+                    );
+                }
+                (
+                    1,
+                    Request::JumpPrompt {
+                        splint_id: requested,
+                        incarnation: Some(2),
+                        from_row_id: None,
+                        direction: PromptJumpDirection::Next,
+                    },
+                ) if requested == splint_id => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::PromptJump {
+                                provenance: provenance.clone(),
+                                row_id: Some(20),
+                            },
+                        },
+                    );
+                }
+                (
+                    2,
+                    Request::LastCommandOutput {
+                        splint_id: requested,
+                        incarnation: Some(2),
+                        prompt_row_id: None,
+                    },
+                ) if requested == splint_id => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::CommandOutput {
+                                provenance: provenance.clone(),
+                                span: Some(CommandOutputSpan {
+                                    start_row_id: 21,
+                                    end_row_id: 22,
+                                    row_count: 2,
+                                    exit_code: Some(1),
+                                    finished: true,
+                                    truncated: false,
+                                }),
+                            },
+                        },
+                    );
+                }
+                (
+                    3,
+                    Request::Attach {
+                        splint_id: requested,
+                        incarnation: Some(2),
+                        scrollback_rows: 0,
+                    },
+                ) if requested == splint_id => {
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id,
+                            result: Response::Attached {
+                                subscription_id: 12,
+                                provenance: provenance.clone(),
+                                snapshot: snapshot.clone(),
+                            },
+                        },
+                    );
+                    let ClientFrame::Request {
+                        request_id: detach_id,
+                        request:
+                            Request::Detach {
+                                subscription_id: 12,
+                            },
+                        ..
+                    } = read_private_frame(&mut stream)
+                    else {
+                        panic!("expected code mode detach");
+                    };
+                    write_private_frame(
+                        &mut stream,
+                        &ServerFrame::Response {
+                            request_id: detach_id,
+                            result: Response::Acknowledged,
+                        },
+                    );
+                }
+                other => panic!("unexpected code mode request: {other:?}"),
+            }
+        }
+        let _ = (lair_id, dojo_id);
+    });
+
+    // Classic surface verification
+    let mut classic = Harness::spawn_with_socket(&socket, None);
+    classic.initialize();
+    classic.initialized();
+
+    let first_search = call_tool(
+        &mut classic,
+        2,
+        "splinterm.search_scrollback",
+        json!({
+            "splint_id": splint_id.to_string(),
+            "query": "ERR_[0-9]+",
+            "case_sensitive": true,
+            "mode": "regex"
+        }),
+    );
+    assert_eq!(first_search["isError"], false, "{first_search}");
+    let cursor = first_search["structuredContent"]["data"]["continuation_cursor"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Switching mode with the same cursor must fail locally without hitting the daemon.
+    let wrong_mode = call_tool(
+        &mut classic,
+        3,
+        "splinterm.search_scrollback",
+        json!({
+            "splint_id": splint_id.to_string(),
+            "query": "ERR_[0-9]+",
+            "case_sensitive": true,
+            "mode": "literal",
+            "cursor": cursor
+        }),
+    );
+    assert_eq!(
+        wrong_mode["structuredContent"]["error"]["code"],
+        "invalid_argument"
+    );
+
+    let second_search = call_tool(
+        &mut classic,
+        4,
+        "splinterm.search_scrollback",
+        json!({
+            "splint_id": splint_id.to_string(),
+            "query": "ERR_[0-9]+",
+            "case_sensitive": true,
+            "mode": "regex",
+            "cursor": cursor
+        }),
+    );
+    assert_eq!(
+        second_search["structuredContent"]["data"]["matches"][0]["preview"],
+        "ERR_7"
+    );
+
+    let jumped = call_tool(
+        &mut classic,
+        5,
+        "splinterm.jump_prompt",
+        json!({
+            "splint_id": splint_id.to_string(),
+            "direction": "previous",
+            "from_row_id": 40
+        }),
+    );
+    assert_eq!(jumped["structuredContent"]["data"]["row_id"], 10);
+    assert_eq!(
+        jumped["structuredContent"]["content_trust"],
+        "untrusted_terminal_data"
+    );
+
+    let output = call_tool(
+        &mut classic,
+        6,
+        "splinterm.last_command_output",
+        json!({
+            "splint_id": splint_id.to_string(),
+            "prompt_row_id": 10
+        }),
+    );
+    assert_eq!(output["structuredContent"]["truncated"], true);
+    assert_eq!(
+        output["structuredContent"]["content_trust"],
+        "untrusted_terminal_data"
+    );
+    assert_eq!(
+        output["structuredContent"]["data"]["span"],
+        json!({
+            "start_row_id": 11,
+            "end_row_id": 14,
+            "row_count": 4,
+            "exit_code": 0,
+            "finished": true,
+            "truncated": true
+        })
+    );
+
+    let screen = call_tool(
+        &mut classic,
+        7,
+        "splinterm.read_terminal",
+        json!({"splint_id": splint_id.to_string(), "format": "cells"}),
+    );
+    assert_eq!(
+        screen["structuredContent"]["data"]["cwd"],
+        json!({"host": "workstation", "path": "/srv/project"})
+    );
+    assert_eq!(
+        screen["structuredContent"]["data"]["progress"],
+        json!({"state": "normal", "progress": 75})
+    );
+    assert_eq!(
+        screen["structuredContent"]["data"]["rows"][0]["prompt_mark"],
+        json!({"prompt_start": true, "command_finished": true, "exit_code": 0})
+    );
+
+    let scrollback = call_tool(
+        &mut classic,
+        8,
+        "splinterm.read_scrollback",
+        json!({"splint_id": splint_id.to_string(), "format": "cells"}),
+    );
+    assert_eq!(
+        scrollback["structuredContent"]["data"]["rows"][0]["prompt_mark"],
+        json!({"output_row": true})
+    );
+
+    classic.send(&request(
+        9,
+        "resources/read",
+        json!({"uri": format!("splinterm://splints/{splint_id}/terminal")}),
+    ));
+    let resource_reply = classic.receive_id(9);
+    let resource_doc: Value = serde_json::from_str(
+        resource_reply["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        resource_doc["data"]["cwd"],
+        json!({"host": "workstation", "path": "/srv/project"})
+    );
+    assert_eq!(
+        resource_doc["data"]["progress"],
+        json!({"state": "normal", "progress": 75})
+    );
+    assert_eq!(
+        resource_doc["data"]["rows"][0]["prompt_mark"],
+        json!({"prompt_start": true, "command_finished": true, "exit_code": 0})
+    );
+    classic.close_input();
+    assert!(classic.wait().success());
+
+    // Code Mode verification
+    let mut code = Harness::configured(&socket, None, &[], None);
+    code.initialize();
+    code.initialized();
+    let run = call_tool(
+        &mut code,
+        2,
+        "splinterm.run",
+        json!({
+            "code": r#"
+                const s = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103", incarnation:2}
+                const found = await sp.search(s, "^ok$", {mode:"regex", caseSensitive:true})
+                const prompt = await sp.jumpPrompt(s, "next")
+                const span = await sp.lastCommandOutput(s)
+                const page = await sp.screen(s, {cells:true})
+                return {found, prompt, span, cwd:page.cwd, progress:page.progress, mark:page.rows[0].prompt_mark}
+            "#
+        }),
+    );
+    let report = &run["structuredContent"];
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["content_trust"], "untrusted_terminal_data");
+    assert_eq!(report["result"]["found"]["matches"][0]["preview"], "ok");
+    assert_eq!(report["result"]["prompt"]["rowId"], 20);
+    assert_eq!(report["result"]["span"]["exitCode"], 1);
+    assert_eq!(report["result"]["cwd"]["path"], "/srv/project");
+    assert_eq!(report["result"]["progress"]["progress"], 75);
+    assert_eq!(report["result"]["mark"]["prompt_start"], true);
+    code.close_input();
+    assert!(code.wait().success());
+
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies all 10 layout surgery and floating Splint operations across classic and Code Mode with incarnation guards"
+)]
+fn layout_surgery_and_floating_splints_preserve_preflight_and_incarnation_guards() {
+    let (directory, socket) = isolated_socket("v52-surgery");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lair_id: LairId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77101".parse().unwrap();
+    let dojo_id: DojoId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77102".parse().unwrap();
+    let second_dojo_id: DojoId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77109".parse().unwrap();
+    let first_splint: SplintId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77103".parse().unwrap();
+    let second_splint: SplintId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77104".parse().unwrap();
+    let floating_splint: SplintId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77105".parse().unwrap();
+    let floating_rect = FloatingRect::new(100, 150, 800, 700).unwrap();
+    let updated_rect = FloatingRect::new(50, 100, 600, 500).unwrap();
+
+    let fake = thread::spawn(move || {
+        // Build topology with a floating Splint attached to dojo_id.
+        let mut snapshot = reviewed_topology();
+        let mut float_entry = Splint::shell("/tmp".into());
+        float_entry.id = floating_splint;
+        "scratchpad".clone_into(&mut float_entry.title);
+        float_entry.last_incarnation = Some(4);
+        float_entry.state = SplintState::Running;
+        snapshot
+            .topology
+            .add_floating_splint_at(snapshot.revision, dojo_id, float_entry, true, floating_rect)
+            .unwrap();
+        snapshot.revision = snapshot.topology.revision();
+        snapshot.runtimes.push(SplintRuntimeSummary {
+            splint_id: floating_splint,
+            live_incarnation: Some(4),
+            last_incarnation: Some(4),
+            restorable: false,
+            lifecycle: SplintLifecycle::Running,
+            exit_status: None,
+            agent_status: None,
+            foreground_app: None,
+        });
+
+        let dojo_prep = |rev| MutationPreparation {
+            topology_revision: TopologyRevision::new(rev),
+            lair_id: Some(lair_id),
+            dojo_id: Some(dojo_id),
+            splint_id: None,
+            incarnation: None,
+            targets: Vec::new(),
+        };
+        let splint_prep = |rev, id, inc| MutationPreparation {
+            topology_revision: TopologyRevision::new(rev),
+            lair_id: Some(lair_id),
+            dojo_id: Some(dojo_id),
+            splint_id: Some(id),
+            incarnation: Some(inc),
+            targets: Vec::new(),
+        };
+
+        // Classic checks:
+        // 0: InspectTopology (surfaces floating metadata)
+        // 1: InspectSplint (surfaces floating metadata)
+        for step in 0..2 {
+            let mut stream = accept_automation(&listener);
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected inspect request {step}");
+            };
+            let result = match (step, request) {
+                (0, Request::InspectTopology) => Response::Topology {
+                    snapshot: snapshot.clone(),
+                },
+                (
+                    1,
+                    Request::InspectSplint {
+                        splint_id: requested,
+                    },
+                ) if requested == floating_splint => Response::Splint {
+                    lair_id,
+                    dojo_id,
+                    title: "scratchpad".to_owned(),
+                    topology_revision: snapshot.revision,
+                    runtime: snapshot.runtimes[1].clone(),
+                    resolved_cwd: None,
+                    floating: Some(FloatingSplintMetadata {
+                        visible: true,
+                        rect: floating_rect,
+                    }),
+                },
+                other => panic!("unexpected inspect request: {other:?}"),
+            };
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        }
+
+        // Code Mode run exercising all 10 surgery + floating operations on one connection
+        // plus one stale-incarnation rejection on swapSplints.
+        let mut stream = accept_automation(&listener);
+        for step in 0..21 {
+            let ClientFrame::Request {
+                request_id,
+                request,
+                ..
+            } = read_private_frame(&mut stream)
+            else {
+                panic!("expected surgery step {step}");
+            };
+            let result = match (step, request) {
+                // 0-1: SwapSplints
+                (
+                    0,
+                    Request::PrepareMutation {
+                        mutation:
+                            MutationPreflight::SwapSplints {
+                                first_splint_id,
+                                second_splint_id,
+                            },
+                    },
+                ) if first_splint_id == first_splint && second_splint_id == second_splint => {
+                    Response::MutationPrepared {
+                        preparation: MutationPreparation {
+                            topology_revision: TopologyRevision::new(10),
+                            lair_id: Some(lair_id),
+                            dojo_id: Some(dojo_id),
+                            splint_id: None,
+                            incarnation: None,
+                            targets: vec![
+                                MutationTarget {
+                                    lair_id,
+                                    dojo_id,
+                                    splint_id: first_splint,
+                                    incarnation: 2,
+                                },
+                                MutationTarget {
+                                    lair_id,
+                                    dojo_id,
+                                    splint_id: second_splint,
+                                    incarnation: 3,
+                                },
+                            ],
+                        },
+                    }
+                }
+                (
+                    1,
+                    Request::SwapSplints {
+                        expected_topology_revision,
+                        first_splint_id,
+                        second_splint_id,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(10)
+                    && first_splint_id == first_splint
+                    && second_splint_id == second_splint =>
+                {
+                    Response::TopologyCommitted {
+                        topology_revision: TopologyRevision::new(11),
+                    }
+                }
+                // 2-3: RotateDojo
+                (
+                    2,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::RotateDojo { dojo_id: requested },
+                    },
+                ) if requested == dojo_id => Response::MutationPrepared {
+                    preparation: dojo_prep(11),
+                },
+                (
+                    3,
+                    Request::RotateDojo {
+                        expected_topology_revision,
+                        dojo_id: requested,
+                        direction: RotateDirection::Backward,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(11)
+                    && requested == dojo_id =>
+                {
+                    Response::TopologyCommitted {
+                        topology_revision: TopologyRevision::new(12),
+                    }
+                }
+                // 4-5: TransposeSplit
+                (
+                    4,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::TransposeSplit { splint_id },
+                    },
+                ) if splint_id == first_splint => Response::MutationPrepared {
+                    preparation: splint_prep(12, first_splint, 2),
+                },
+                (
+                    5,
+                    Request::TransposeSplit {
+                        expected_incarnation: Some(2),
+                        expected_topology_revision,
+                        target_splint_id,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(12)
+                    && target_splint_id == first_splint =>
+                {
+                    Response::TopologyCommitted {
+                        topology_revision: TopologyRevision::new(13),
+                    }
+                }
+                // 6-7: EqualizeDojo
+                (
+                    6,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::EqualizeDojo { dojo_id: requested },
+                    },
+                ) if requested == dojo_id => Response::MutationPrepared {
+                    preparation: dojo_prep(13),
+                },
+                (
+                    7,
+                    Request::EqualizeDojo {
+                        expected_topology_revision,
+                        dojo_id: requested,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(13)
+                    && requested == dojo_id =>
+                {
+                    Response::TopologyCommitted {
+                        topology_revision: TopologyRevision::new(14),
+                    }
+                }
+                // 8-9: BreakSplintToDojo
+                (
+                    8,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::BreakSplintToDojo { splint_id },
+                    },
+                ) if splint_id == first_splint => Response::MutationPrepared {
+                    preparation: splint_prep(14, first_splint, 2),
+                },
+                (
+                    9,
+                    Request::BreakSplintToDojo {
+                        expected_incarnation: Some(2),
+                        expected_topology_revision,
+                        splint_id,
+                        dojo_name,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(14)
+                    && splint_id == first_splint
+                    && dojo_name.as_deref() == Some("solo") =>
+                {
+                    Response::SplintBrokenToDojo {
+                        dojo_id: second_dojo_id,
+                        splint_id: first_splint,
+                        topology_revision: TopologyRevision::new(15),
+                    }
+                }
+                // 10-11: JoinSplintIntoDojo
+                (
+                    10,
+                    Request::PrepareMutation {
+                        mutation:
+                            MutationPreflight::JoinSplintIntoDojo {
+                                source_splint_id,
+                                target_splint_id,
+                            },
+                    },
+                ) if source_splint_id == first_splint && target_splint_id == second_splint => {
+                    Response::MutationPrepared {
+                        preparation: MutationPreparation {
+                            topology_revision: TopologyRevision::new(15),
+                            lair_id: Some(lair_id),
+                            dojo_id: Some(dojo_id),
+                            splint_id: None,
+                            incarnation: None,
+                            targets: vec![
+                                MutationTarget {
+                                    lair_id,
+                                    dojo_id: second_dojo_id,
+                                    splint_id: first_splint,
+                                    incarnation: 2,
+                                },
+                                MutationTarget {
+                                    lair_id,
+                                    dojo_id,
+                                    splint_id: second_splint,
+                                    incarnation: 3,
+                                },
+                            ],
+                        },
+                    }
+                }
+                (
+                    11,
+                    Request::JoinSplintIntoDojo {
+                        expected_incarnation: Some(2),
+                        expected_topology_revision,
+                        source_splint_id,
+                        target_splint_id,
+                        axis: Axis::Vertical,
+                        side: SplitSide::First,
+                        ratio,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(15)
+                    && source_splint_id == first_splint
+                    && target_splint_id == second_splint
+                    && ratio == SplitRatio::new(400).unwrap() =>
+                {
+                    Response::TopologyCommitted {
+                        topology_revision: TopologyRevision::new(16),
+                    }
+                }
+                // 12-13: AddFloatingSplint
+                (
+                    12,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::AddFloatingSplint { dojo_id: requested },
+                    },
+                ) if requested == dojo_id => Response::MutationPrepared {
+                    preparation: dojo_prep(16),
+                },
+                (
+                    13,
+                    Request::AddFloatingSplint {
+                        expected_topology_revision,
+                        dojo_id: requested,
+                        visible: true,
+                        rect,
+                        title,
+                        ..
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(16)
+                    && requested == dojo_id
+                    && rect == floating_rect
+                    && title.as_deref() == Some("scratch") =>
+                {
+                    Response::SplintStarted {
+                        splint_id: floating_splint,
+                        incarnation: 4,
+                        topology_revision: TopologyRevision::new(17),
+                    }
+                }
+                // 14-15: ToggleFloatingSplint
+                (
+                    14,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::ToggleFloatingSplint { splint_id },
+                    },
+                ) if splint_id == floating_splint => Response::MutationPrepared {
+                    preparation: splint_prep(17, floating_splint, 4),
+                },
+                (
+                    15,
+                    Request::ToggleFloatingSplint {
+                        expected_incarnation: Some(4),
+                        expected_topology_revision,
+                        splint_id,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(17)
+                    && splint_id == floating_splint =>
+                {
+                    Response::FloatingSplintToggled {
+                        splint_id: floating_splint,
+                        visible: false,
+                        topology_revision: TopologyRevision::new(18),
+                    }
+                }
+                // 16-17: SetFloatingSplintRect
+                (
+                    16,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::SetFloatingSplintRect { splint_id },
+                    },
+                ) if splint_id == floating_splint => Response::MutationPrepared {
+                    preparation: splint_prep(18, floating_splint, 4),
+                },
+                (
+                    17,
+                    Request::SetFloatingSplintRect {
+                        expected_incarnation: Some(4),
+                        expected_topology_revision,
+                        splint_id,
+                        rect,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(18)
+                    && splint_id == floating_splint
+                    && rect == updated_rect =>
+                {
+                    Response::TopologyCommitted {
+                        topology_revision: TopologyRevision::new(19),
+                    }
+                }
+                // 18-19: CloseFloatingSplint
+                (
+                    18,
+                    Request::PrepareMutation {
+                        mutation: MutationPreflight::CloseFloatingSplint { splint_id },
+                    },
+                ) if splint_id == floating_splint => Response::MutationPrepared {
+                    preparation: splint_prep(19, floating_splint, 4),
+                },
+                (
+                    19,
+                    Request::CloseFloatingSplint {
+                        expected_incarnation: Some(4),
+                        expected_topology_revision,
+                        splint_id,
+                    },
+                ) if expected_topology_revision == TopologyRevision::new(19)
+                    && splint_id == floating_splint =>
+                {
+                    Response::TopologyCommitted {
+                        topology_revision: TopologyRevision::new(20),
+                    }
+                }
+                // 20: Stale incarnation check on SwapSplints (preflight returns inc=99 vs expected 3)
+                (
+                    20,
+                    Request::PrepareMutation {
+                        mutation:
+                            MutationPreflight::SwapSplints {
+                                first_splint_id,
+                                second_splint_id,
+                            },
+                    },
+                ) if first_splint_id == first_splint && second_splint_id == second_splint => {
+                    Response::MutationPrepared {
+                        preparation: MutationPreparation {
+                            topology_revision: TopologyRevision::new(20),
+                            lair_id: Some(lair_id),
+                            dojo_id: Some(dojo_id),
+                            splint_id: None,
+                            incarnation: None,
+                            targets: vec![
+                                MutationTarget {
+                                    lair_id,
+                                    dojo_id,
+                                    splint_id: first_splint,
+                                    incarnation: 2,
+                                },
+                                MutationTarget {
+                                    lair_id,
+                                    dojo_id,
+                                    splint_id: second_splint,
+                                    incarnation: 99,
+                                },
+                            ],
+                        },
+                    }
+                }
+                other => panic!("unexpected surgery step {step}: {other:?}"),
+            };
+            write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+        }
+    });
+
+    // Classic floating projection checks
+    let mut classic = Harness::spawn_with_socket(&socket, None);
+    classic.initialize();
+    classic.initialized();
+    let topology = call_tool(&mut classic, 2, "splinterm.inspect_topology", json!({}));
+    let splints = topology["structuredContent"]["data"]["lairs"][0]["dojos"][0]["splints"]
+        .as_array()
+        .unwrap();
+    assert_eq!(splints.len(), 2);
+    assert!(splints[0].get("floating").is_none());
+    assert_eq!(
+        splints[1]["floating"],
+        json!({"visible": true, "rect": {"x": 100, "y": 150, "width": 800, "height": 700}})
+    );
+    let inspected = call_tool(
+        &mut classic,
+        3,
+        "splinterm.inspect_splint",
+        json!({"splint_id": floating_splint.to_string()}),
+    );
+    assert_eq!(
+        inspected["structuredContent"]["data"]["floating"],
+        json!({"visible": true, "rect": {"x": 100, "y": 150, "width": 800, "height": 700}})
+    );
+    classic.close_input();
+    assert!(classic.wait().success());
+
+    // Code Mode full surgery + floating flow
+    let mut code = Harness::configured(&socket, None, &[], None);
+    code.initialize();
+    code.initialized();
+    let run = call_tool(
+        &mut code,
+        2,
+        "splinterm.run",
+        json!({
+            "code": r#"
+                const dojo = "018f4d8c-2a18-4b31-8c2f-9e7c5de77102"
+                const a = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77103", incarnation:2}
+                const b = {id:"018f4d8c-2a18-4b31-8c2f-9e7c5de77104", incarnation:3}
+                await sp.swapSplints(a, b)
+                await sp.rotateDojo(dojo, "backward")
+                await sp.transposeSplit(a)
+                await sp.equalizeDojo(dojo)
+                const broken = await sp.breakSplintToDojo(a, {name:"solo"})
+                const joined = await sp.joinSplintIntoDojo(broken, b, {axis:"vertical", side:"before", ratio:0.4})
+                const floated = await sp.addFloatingSplint(dojo, {visible:true, rect:{x:100,y:150,width:800,height:700}, title:"scratch"})
+                const toggled = await sp.toggleFloatingSplint(floated)
+                await sp.setFloatingSplintRect(floated, {x:50,y:100,width:600,height:500})
+                await sp.closeFloatingSplint(floated, {confirm:true})
+                let stale = null
+                try { await sp.swapSplints(a, b) } catch (e) { stale = e.code }
+                return {brokenDojo:broken.dojo, joinedDojo:joined.dojo, floated, toggled, stale}
+            "#
+        }),
+    );
+    let report = &run["structuredContent"];
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(report["content_trust"], "trusted_metadata");
+    assert_eq!(report["result"]["brokenDojo"], second_dojo_id.to_string());
+    assert_eq!(report["result"]["joinedDojo"], dojo_id.to_string());
+    assert_eq!(
+        report["result"]["floated"]["id"],
+        floating_splint.to_string()
+    );
+    assert_eq!(report["result"]["floated"]["floating"]["visible"], true);
+    assert_eq!(report["result"]["toggled"]["visible"], false);
+    assert_eq!(report["result"]["stale"], "stale_incarnation");
+    code.close_input();
+    assert!(code.wait().success());
+
+    fake.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

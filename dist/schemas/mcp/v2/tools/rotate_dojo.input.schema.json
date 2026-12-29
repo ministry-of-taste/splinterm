@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://splinterm.oldjobobo.com/schemas/mcp/v2/tools/rotate_dojo.input.schema.json",
+  "title": "splinterm.rotate_dojo input",
+  "allOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dojo_id",
+        "direction"
+      ],
+      "properties": {
+        "dojo_id": {
+          "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/uuid"
+        },
+        "direction": {
+          "enum": [
+            "forward",
+            "backward"
+          ]
+        }
+      }
+    }
+  ]
+}

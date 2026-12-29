@@ -38,6 +38,9 @@
             },
             "foreground_app": {
               "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/foreground_app"
+            },
+            "floating": {
+              "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/floating_splint"
             }
           }
         },

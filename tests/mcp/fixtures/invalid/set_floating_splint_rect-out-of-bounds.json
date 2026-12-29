@@ -1,0 +1,12 @@
+{
+  "$schema_file": "tools/set_floating_splint_rect.input.schema.json",
+  "document": {
+    "splint_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77103",
+    "rect": {
+      "x": 500,
+      "y": 100,
+      "width": 501,
+      "height": 400
+    }
+  }
+}
