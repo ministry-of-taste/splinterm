@@ -78,6 +78,7 @@ PACKAGE_PROVENANCE_KEYS = {
     "schema", "package", "architecture", "provenance", "source_commit",
     "build_version", "pair_build_identity", "daemon_sha256", "client_sha256",
 }
+SUPPORTED_ARCHITECTURES = {"x86_64", "aarch64"}
 
 # The provenance generator owns the test-only build markers (Plan 0061 D9
 # and M3.17); validation searches the packaged binaries for the same bytes.
@@ -437,7 +438,9 @@ def sealed_preflight_report(binary: Path, role: int) -> bytes:
         os.close(target)
 
 
-def validate_package_provenance(root: Path) -> None:
+def validate_package_provenance(
+    root: Path, expected_architecture: str | None = None
+) -> None:
     path = root / "usr/share/splinterm/package-provenance-v1.json"
     assert path.is_file() and not path.is_symlink()
     assert path.stat().st_size <= 4096
@@ -446,7 +449,10 @@ def validate_package_provenance(root: Path) -> None:
     assert isinstance(record, dict) and set(record) == PACKAGE_PROVENANCE_KEYS
     assert record["schema"] == 1
     assert record["package"] == "splinterm"
-    assert record["architecture"] == "x86_64"
+    assert record["architecture"] in SUPPORTED_ARCHITECTURES
+    if expected_architecture is not None:
+        assert expected_architecture in SUPPORTED_ARCHITECTURES
+        assert record["architecture"] == expected_architecture
     assert record["provenance"] in {"local-committed-head", "release-candidate"}
     assert re.fullmatch(r"[0-9a-f]{40}", record["source_commit"])
     assert record["source_commit"] != "0" * 40
@@ -1406,6 +1412,13 @@ def main() -> int:
         )
 
         pkginfo = package_metadata(package)
+        package_arches = [
+            line.split(" = ", 1)[1]
+            for line in pkginfo.splitlines() if line.startswith("arch = ")
+        ]
+        assert len(package_arches) == 1 and package_arches[0] in SUPPORTED_ARCHITECTURES, (
+            f"unsupported package architecture in .PKGINFO: {package_arches}"
+        )
         dependencies = {
             line.split(" = ", 1)[1].split(">", 1)[0].split("<", 1)[0].split("=", 1)[0]
             for line in pkginfo.splitlines() if line.startswith("depend = ")
@@ -1418,7 +1431,7 @@ def main() -> int:
             for line in mcp_pkginfo.splitlines()
         ), "MCP split package must depend on the exact main package version"
         validate_systemd_unit(root)
-        validate_package_provenance(root)
+        validate_package_provenance(root, expected_architecture=package_arches[0])
         vm_acceptance = validate_test_only_builds(
             root, args.allow_vm_acceptance_live_handoff
         )

@@ -7,10 +7,12 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import platform
 import re
 
 COMMIT = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9A-Za-z][0-9A-Za-z.+-]{0,63}")
+ARCHITECTURES = {"x86_64", "aarch64"}
 KINDS = {"local-committed-head", "release-candidate", "nix-store"}
 PRIVATE_PROTOCOL = 51
 HANDOFF_PROTOCOL = 1
@@ -120,6 +122,11 @@ def pair_identity(commit: str, provenance: str, version: str) -> str:
     return digest.hexdigest()
 
 
+def default_architecture() -> str:
+    machine = platform.machine()
+    return machine if machine in ARCHITECTURES else "x86_64"
+
+
 def generate(
     commit: str,
     provenance: str,
@@ -127,7 +134,13 @@ def generate(
     daemon: Path,
     client: Path,
     allow_vm_acceptance: bool = False,
+    architecture: str | None = None,
 ) -> dict[str, object]:
+    resolved_architecture = (
+        default_architecture() if architecture is None else architecture
+    )
+    if resolved_architecture not in ARCHITECTURES:
+        raise ValueError(f"package architecture is unsupported: {resolved_architecture}")
     if not daemon.is_file() or not client.is_file():
         raise ValueError("daemon and client must be regular files")
     for binary in (daemon, client):
@@ -138,7 +151,7 @@ def generate(
             )
     check_vm_acceptance(provenance, daemon, client, allow_vm_acceptance)
     return {
-        "architecture": "x86_64",
+        "architecture": resolved_architecture,
         "build_version": version,
         "client_sha256": sha256(client),
         "daemon_sha256": sha256(daemon),
@@ -155,6 +168,7 @@ def parser() -> argparse.ArgumentParser:
     result.add_argument("--commit", required=True)
     result.add_argument("--provenance", required=True)
     result.add_argument("--version", required=True)
+    result.add_argument("--architecture", default=default_architecture())
     result.add_argument("--daemon", required=True, type=Path)
     result.add_argument("--client", required=True, type=Path)
     result.add_argument("--output", required=True, type=Path)
@@ -179,6 +193,7 @@ def main() -> int:
             arguments.daemon,
             arguments.client,
             arguments.allow_vm_acceptance_live_handoff,
+            architecture=arguments.architecture,
         )
     except (OSError, ValueError) as error:
         print(error, file=__import__("sys").stderr)

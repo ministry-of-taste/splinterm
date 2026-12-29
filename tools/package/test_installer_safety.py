@@ -134,6 +134,8 @@ class InstallerSafetyTest(unittest.TestCase):
             ROOT / "packaging/PKGBUILD",
             ROOT / "packaging/aur/PKGBUILD",
             ROOT / "packaging/aur-bin/PKGBUILD",
+            ROOT / "packaging/rpm/splinterm.spec",
+            ROOT / "packaging/debian/rules",
             ROOT / "nix/package.nix",
             ROOT / "nix/module.nix",
             ROOT / "flake.nix",

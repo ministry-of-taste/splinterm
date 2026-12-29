@@ -27,10 +27,10 @@ BRANCH = "main"
 class CandidateFixture:
     def __init__(
         self, root: Path, previous_version_tag: str = "v0.3.0",
-        version: str = VERSION,
+        version: str = VERSION, architecture: str = "x86_64",
     ) -> None:
         self.root = root
-        self.assets = MODULE.expected_assets(COMMIT, version)
+        self.assets = MODULE.expected_assets(COMMIT, version, architecture)
         records = []
         for relative, kind in self.assets.items():
             path = root / relative
@@ -49,7 +49,7 @@ class CandidateFixture:
             "version": version,
             "package_version": version.replace("-", ""),
             "tag": f"v{version}",
-            "architecture": "x86_64",
+            "architecture": architecture,
             "previous_version_tag": previous_version_tag,
             "workflow_run": f"https://github.com/{REPOSITORY}/actions/runs/{RUN_ID}",
             "ci": {
@@ -152,6 +152,28 @@ class PromoteReleaseTests(unittest.TestCase):
             self.assertIn("candidate-manifest.json", promotion["public_assets"])
             self.assertIn("SHA256SUMS", promotion["public_assets"])
             self.assertNotIn("aur-source/PKGBUILD", promotion["public_assets"])
+
+    def test_aarch64_candidate_verifies_and_unsupported_arch_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="splinterm-promotion-arm-") as value:
+            fixture = CandidateFixture(Path(value), architecture="aarch64")
+            promotion = MODULE.verify_candidate(
+                fixture.root,
+                REPOSITORY,
+                RUN_ID,
+                COMMIT,
+                BRANCH,
+                fixture.manifest_sha256,
+            )
+            self.assertIn(
+                f"splinterm-{COMMIT}-aarch64.pkg.tar.zst",
+                promotion["public_assets"],
+            )
+            self.assertIn(
+                f"splinterm-mcp-{COMMIT}-aarch64.pkg.tar.zst",
+                promotion["public_assets"],
+            )
+        with self.assertRaisesRegex(ValueError, "architecture is unsupported"):
+            MODULE.expected_assets(COMMIT, VERSION, "riscv64")
 
     def test_release_classification_rejects_malformed_versions(self) -> None:
         for version in (None, "", "v0.1.0", "0.1", "0.1.0\n"):

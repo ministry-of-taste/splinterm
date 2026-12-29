@@ -1,0 +1,6 @@
+splinterm (0.3.0-1) unstable; urgency=medium
+
+  * Add Debian/Ubuntu packaging for splinterm and optional splinterm-mcp
+    on amd64 and arm64.
+
+ -- OldJobobo <maintainers@splinterm.invalid>  Mon, 28 Dec 2026 00:00:00 +0000

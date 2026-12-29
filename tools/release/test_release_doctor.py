@@ -35,6 +35,32 @@ class ReleaseDoctorTests(unittest.TestCase):
                 path.write_text(f"pkgver={version}\n", encoding="utf-8")
             self.assertTrue(any("aur-bin" in error for error in MODULE.check_versions(root)))
 
+    def test_versions_detect_rpm_and_debian_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as value:
+            root = Path(value)
+            (root / "Cargo.toml").write_text(
+                '[workspace.package]\nversion = "0.4.0-rc.1"\n', encoding="utf-8"
+            )
+            for relative, version in (
+                ("packaging/PKGBUILD", "0.4.0rc.1"),
+                ("packaging/aur/PKGBUILD", "0.4.0rc.1\n_upstream_ver=0.4.0-rc.1"),
+                ("packaging/aur-bin/PKGBUILD", "0.4.0rc.1"),
+            ):
+                path = root / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(f"pkgver={version}\n", encoding="utf-8")
+            (root / "packaging/rpm").mkdir(parents=True)
+            (root / "packaging/rpm/splinterm.spec").write_text(
+                "Name: splinterm\nVersion: 0.3.0\n", encoding="utf-8"
+            )
+            (root / "packaging/debian").mkdir(parents=True)
+            (root / "packaging/debian/changelog").write_text(
+                "splinterm (0.3.0-1) unstable; urgency=medium\n", encoding="utf-8"
+            )
+            errors = MODULE.check_versions(root)
+            self.assertTrue(any("splinterm.spec" in error for error in errors), errors)
+            self.assertTrue(any("debian/changelog" in error for error in errors), errors)
+
     def test_release_doctor_has_no_external_oracle_gate(self) -> None:
         source = SCRIPT.read_text(encoding="utf-8")
         self.assertNotIn("def check_provenance", source)

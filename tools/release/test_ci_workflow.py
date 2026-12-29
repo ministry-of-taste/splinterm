@@ -16,6 +16,7 @@ MANDATORY = (
     "mcp-tests",
     "package-automation",
     "renderer-contracts",
+    "packaging-lint",
     "nix",
     "arch-warning-check",
 )
