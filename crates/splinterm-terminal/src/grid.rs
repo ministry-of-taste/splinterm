@@ -790,6 +790,16 @@ impl Grid {
         })
     }
 
+    pub(crate) fn clear_all_semantic_prompts(&mut self) {
+        for row in self.rows.iter_mut().flatten() {
+            row.clear_semantic_prompt();
+        }
+    }
+
+    pub(crate) fn has_v3_extensions(&self) -> bool {
+        self.rows.iter().flatten().any(Row::has_v3_extensions)
+    }
+
     pub(crate) fn clear_all_hyperlinks(&mut self) {
         for row in self.rows.iter_mut().flatten() {
             row.clear_hyperlinks();

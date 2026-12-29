@@ -10,6 +10,42 @@ use crate::{
     UnderlineStyle, WorkingDirectory, hyperlink::HyperlinkTable,
 };
 
+/// Maximum compiled NFA/bytecode size for a regex scrollback search (256 KiB).
+pub const MAX_SEARCH_REGEX_SIZE_BYTES: usize = 256 * 1024;
+
+/// Maximum UTF-8 byte length of a scrollback search query.
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
+
+/// Maximum results returned in one scrollback search page.
+pub const MAX_SEARCH_RESULTS: usize = 64;
+
+/// Maximum UTF-8 byte length of a search match preview.
+pub const MAX_SEARCH_PREVIEW_BYTES: usize = 256;
+
+/// How a scrollback search interprets its query string.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum SearchMode {
+    /// Literal substring matching.
+    #[default]
+    Literal,
+    /// Linear-time regular expression matching bounded by [`MAX_SEARCH_REGEX_SIZE_BYTES`].
+    Regex,
+}
+
+/// Validation or compilation error for a bounded scrollback search.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SearchError {
+    /// The query string is empty.
+    #[error("search query must not be empty")]
+    EmptyQuery,
+    /// The query string exceeds [`MAX_SEARCH_QUERY_BYTES`].
+    #[error("search query exceeds {MAX_SEARCH_QUERY_BYTES} bytes")]
+    QueryTooLong,
+    /// The regular expression is malformed or exceeds [`MAX_SEARCH_REGEX_SIZE_BYTES`].
+    #[error("invalid regular expression: {0}")]
+    InvalidRegex(String),
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SnapshotRequest {
     pub max_scrollback_rows: usize,
