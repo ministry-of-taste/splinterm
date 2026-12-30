@@ -136,7 +136,7 @@ rustPlatform.buildRustPackage {
     # of trusted UI authentication and PTY/relay discovery.
     substituteInPlace crates/splinterm/src/renderer/fonts.rs \
       --replace-fail 'Command::new("fc-match")' 'Command::new("${fontconfig}/bin/fc-match")'
-    substituteInPlace crates/splinterm/src/wayland.rs \
+    substituteInPlace crates/splinterm/src/wayland/features.rs \
       --replace-fail 'Command::new("xdg-open")' 'Command::new("${xdg-utils}/bin/xdg-open")'
     substituteInPlace crates/splinterm/src/app/local_service.rs \
       --replace-fail 'ProcessCommand::new("systemctl")' 'ProcessCommand::new("${systemd}/bin/systemctl")'

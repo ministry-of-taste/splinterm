@@ -77,7 +77,7 @@ jobs:
           # --no-renames lists both sides of a move; a failed diff fails closed.
           git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" >changed-paths.txt
           cat changed-paths.txt
-          if grep -Eq '^(nix/|packaging/|dist/|config/|tools/automation/|tools/package/)|^(flake\.nix|flake\.lock|Cargo\.lock|rust-toolchain.*|\.github/workflows/ci\.yml|crates/splinterm/src/(app/local_service|remote|renderer/fonts|wayland)\.rs)$|(^|/)Cargo\.toml$' changed-paths.txt; then
+          if grep -Eq '^(nix/|packaging/|dist/|config/|tools/automation/|tools/package/)|^(flake\.nix|flake\.lock|Cargo\.lock|rust-toolchain.*|\.github/workflows/ci\.yml|crates/splinterm/src/(app/local_service|remote|renderer/fonts|wayland/features)\.rs)$|(^|/)Cargo\.toml$' changed-paths.txt; then
             echo 'nix=true' >>"$GITHUB_OUTPUT"
           else
             echo 'nix=false' >>"$GITHUB_OUTPUT"
@@ -95,7 +95,7 @@ jobs:
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - run: cargo fmt --all --check
@@ -111,7 +111,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y dbus fonts-noto-cjk libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y dbus fonts-noto-cjk libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Install pinned renderer test fonts
@@ -193,7 +193,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Build the PTY child helper and relay required by daemon integration tests
@@ -223,7 +223,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Run MCP integration targets without retry
@@ -445,7 +445,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install current Arch compiler and native dependencies
-        run: pacman -Syu --noconfirm --needed git rust fontconfig freetype2 pixman libxkbcommon pkgconf
+        run: pacman -Syu --noconfirm --needed git rust fontconfig freetype2 pixman libxkbcommon wayland pkgconf
       - uses: actions/checkout@v5
         with:
           persist-credentials: false

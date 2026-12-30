@@ -151,7 +151,7 @@ The `nix` job takes the longest. On a pull request it runs only when the
 `tools/automation/`, `tools/package/`, `Cargo.lock`, any
 `Cargo.toml`, `rust-toolchain*`, `.github/workflows/ci.yml`, or one of the
 sources `nix/package.nix` patches (`crates/splinterm/src/app/local_service.rs`,
-`remote.rs`, `renderer/fonts.rs`, `wayland.rs`). It always runs
+`remote.rs`, `renderer/fonts.rs`, `wayland/features.rs`). It always runs
 in the merge queue and on pushes to `main` and `maint/0.1`, so a change that
 breaks the Nix build is still caught before it lands on `main`.
 
