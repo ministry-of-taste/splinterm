@@ -33,6 +33,7 @@ impl Request {
                     | Self::BreakSplintToDojo { .. }
                     | Self::JoinSplintIntoDojo { .. }
                     | Self::AddFloatingSplint { .. }
+                    | Self::AddFloatingSplintAutomation { .. }
                     | Self::ToggleFloatingSplint { .. }
                     | Self::SetFloatingSplintRect { .. }
                     | Self::CloseFloatingSplint { .. }

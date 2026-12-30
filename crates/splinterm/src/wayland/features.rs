@@ -570,9 +570,61 @@ impl App {
         }
     }
 
+    /// Sends synthetic Kitty key-up events to controlled background tiled panes
+    /// before synchronize-panes mode disengages so none remain stuck with held keys.
+    fn settle_sync_input_receivers(&mut self) {
+        if !self.input.sync_input.is_active() || self.pty_input_blocked() {
+            return;
+        }
+        let targets: Vec<_> = self
+            .panes
+            .inactive_panes
+            .iter()
+            .filter_map(|pane| {
+                if !pane.controller_active {
+                    return None;
+                }
+                let commands = pane
+                    .commands
+                    .as_ref()
+                    .filter(|commands| !commands.is_closed())?
+                    .clone();
+                let modes = pane.snapshot.as_ref()?.input_modes;
+                Some((commands, modes))
+            })
+            .collect();
+        let mut delivered = true;
+        for (commands, modes) in targets {
+            delivered &= self.input.terminal_keys.settle_receiver(
+                self.input.modifiers,
+                &super::input::terminal_keys::Target {
+                    commands: &commands,
+                    generation: self.input.input_generation,
+                    modes,
+                },
+            );
+        }
+        if !delivered {
+            self.window_notice(super::INPUT_DROPPED_NOTICE);
+        }
+    }
+
+    /// Disengages synchronize-panes mode, settling any held Kitty keys on
+    /// background receivers first while PTY input is still permitted.
+    pub(super) fn disengage_sync_input(&mut self) -> bool {
+        if !self.input.sync_input.is_active() {
+            return false;
+        }
+        self.settle_sync_input_receivers();
+        self.input.sync_input.disengage()
+    }
+
     /// Reconciles synchronize-panes mode against all auto-disengage invariants.
     pub(super) fn reconcile_sync_input(&mut self) -> bool {
         let guard = self.sync_input_guard();
+        if self.input.sync_input.is_active() && !guard.allows_sync() {
+            self.settle_sync_input_receivers();
+        }
         if self.input.sync_input.reconcile(guard) {
             self.presentation.full_redraw = true;
             return true;
@@ -583,24 +635,8 @@ impl App {
     /// Toggles synchronize-panes mode for the active Dojo tab.
     pub(super) fn toggle_sync_input(&mut self) -> bool {
         let guard = self.sync_input_guard();
-        if self.input.sync_input.is_active() && guard.allows_sync() && !self.pty_input_blocked() {
-            let focused = self.panes.focused_splint();
-            let mut delivered = true;
-            for (id, commands, modes) in self.sync_broadcast_targets() {
-                if Some(id) != focused {
-                    delivered &= self.input.terminal_keys.settle_receiver(
-                        self.input.modifiers,
-                        &super::input::terminal_keys::Target {
-                            commands: &commands,
-                            generation: self.input.input_generation,
-                            modes,
-                        },
-                    );
-                }
-            }
-            if !delivered {
-                self.window_notice(super::INPUT_DROPPED_NOTICE);
-            }
+        if self.input.sync_input.is_active() {
+            self.settle_sync_input_receivers();
         }
         let _ = self.input.sync_input.toggle(guard);
         self.presentation.full_redraw = true;
@@ -675,7 +711,7 @@ impl App {
         else {
             return false;
         };
-        self.input.sync_input.disengage();
+        self.disengage_sync_input();
         self.input.prefix_state.clear();
         self.modal.quick_select = Some(state);
         self.presentation.full_redraw = true;
@@ -829,7 +865,7 @@ impl App {
         if self.modal.input_modal_open() || self.modal.trusted_consent.is_some() {
             return Ok(());
         }
-        self.input.sync_input.disengage();
+        self.disengage_sync_input();
         self.show_remote_profiles()?;
         self.modal.remote_profile_open_in_tab = true;
         Ok(())

@@ -605,7 +605,7 @@ impl KeyboardHandler for App {
                         if !self.admit_split(target, axis) {
                             return;
                         }
-                        let pending = if self.input.optimistic_remote_splits {
+                        let pending = if self.uses_optimistic_remote_splits() {
                             match self.begin_pending_remote_split(target, axis) {
                                 Ok(Some(pending)) => {
                                     pending_started = true;

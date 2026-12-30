@@ -20,6 +20,7 @@ const PROMPT_BASH: &str = r#"# shellcheck shell=bash
 
 if [[ $- == *i* ]]; then
     __splinterm_prompt_in_cmd=0
+    __splinterm_at_prompt=0
 
     __splinterm_osc7() {
         local pwd_enc=""
@@ -36,20 +37,32 @@ if [[ $- == *i* ]]; then
     }
 
     __splinterm_preexec() {
-        if (( __splinterm_prompt_in_cmd == 0 )); then
-            __splinterm_prompt_in_cmd=1
-            printf '\033]133;C\033\\'
-        fi
+        [[ -n "${COMP_LINE:-}" ]] && return
+        (( __splinterm_at_prompt == 1 )) || return
+        case "${BASH_COMMAND:-}" in
+            __splinterm_precmd|__splinterm_precmd\ *|__splinterm_prompt_ready|__splinterm_prompt_ready\ *)
+                return
+                ;;
+        esac
+        __splinterm_at_prompt=0
+        __splinterm_prompt_in_cmd=1
+        printf '\033]133;C\033\\'
     }
 
     __splinterm_precmd() {
         local last_status=$?
+        __splinterm_at_prompt=0
         if (( __splinterm_prompt_in_cmd == 1 )); then
             printf '\033]133;D;%d\033\\' "$last_status"
             __splinterm_prompt_in_cmd=0
         fi
+        return "$last_status"
+    }
+
+    __splinterm_prompt_ready() {
         __splinterm_osc7
         printf '\033]133;A\033\\'
+        __splinterm_at_prompt=1
     }
 
     if [[ "${PS1:-}" != *'133;B'* ]]; then
@@ -61,8 +74,16 @@ if [[ $- == *i* ]]; then
         fi
     fi
     trap '__splinterm_preexec' DEBUG
-    if [[ "${PROMPT_COMMAND:-}" != *'__splinterm_precmd'* ]]; then
-        PROMPT_COMMAND="__splinterm_precmd${PROMPT_COMMAND:+; $PROMPT_COMMAND}"
+    if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
+        if [[ " ${PROMPT_COMMAND[*]} " != *' __splinterm_precmd '* ]]; then
+            PROMPT_COMMAND=(__splinterm_precmd "${PROMPT_COMMAND[@]}" __splinterm_prompt_ready)
+        fi
+    elif [[ "${PROMPT_COMMAND:-}" != *'__splinterm_precmd'* ]]; then
+        if [[ -n "${PROMPT_COMMAND:-}" ]]; then
+            PROMPT_COMMAND=$'__splinterm_precmd\n'"${PROMPT_COMMAND}"$'\n__splinterm_prompt_ready'
+        else
+            PROMPT_COMMAND=$'__splinterm_precmd\n__splinterm_prompt_ready'
+        fi
     fi
 fi
 "#;
@@ -310,6 +331,94 @@ mod tests {
                     "{shell:?} snippet must not touch rc file {rc:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn bash_prompt_integration_skips_prompt_command_and_empty_lines() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+
+        let Some(bash) = ["/run/current-system/sw/bin/bash", "/bin/bash", "bash"]
+            .into_iter()
+            .find(|candidate| {
+                Command::new(candidate)
+                    .arg("--version")
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .is_ok_and(|s| s.success())
+            })
+        else {
+            return;
+        };
+
+        let extract_osc133 = |bytes: &[u8]| -> Vec<String> {
+            let text = String::from_utf8_lossy(bytes);
+            let mut marks = Vec::new();
+            let mut rest = text.as_ref();
+            while let Some(pos) = rest.find("\x1b]133;") {
+                let after = &rest[pos + 6..];
+                if let Some(end) = after.find("\x1b\\") {
+                    marks.push(after[..end].to_owned());
+                    rest = &after[end + 2..];
+                } else {
+                    break;
+                }
+            }
+            marks
+        };
+
+        for setup in [
+            "__user_hook() { printf 'HOOK_STATUS=%d\\n' \"$?\"; }; PROMPT_COMMAND='__user_hook'",
+            "__user_hook() { printf 'HOOK_STATUS=%d\\n' \"$?\"; }; PROMPT_COMMAND=(__user_hook)",
+        ] {
+            let mut child = Command::new(bash)
+                .args(["--noprofile", "--norc", "-i"])
+                .env("PS1", "P> ")
+                .env("TERM", "dumb")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn interactive bash");
+            {
+                let stdin = child.stdin.as_mut().unwrap();
+                writeln!(stdin, "{setup}").unwrap();
+                writeln!(stdin, "eval \"$(cat <<'__EOF__'\n{PROMPT_BASH}\n__EOF__)\"").unwrap();
+                // Empty line must not emit 133;C or 133;D.
+                writeln!(stdin).unwrap();
+                // Failing command emits 133;C then 133;D;1 and preserves $?=1 for PROMPT_COMMAND.
+                writeln!(stdin, "false").unwrap();
+                // Succeeding command emits 133;C then 133;D;0 and preserves $?=0 for PROMPT_COMMAND.
+                writeln!(stdin, "true").unwrap();
+                writeln!(stdin, "exit 0").unwrap();
+            }
+            let output = child.wait_with_output().unwrap();
+            let mut combined = output.stdout;
+            combined.extend_from_slice(&output.stderr);
+            let combined_text = String::from_utf8_lossy(&combined);
+            assert!(
+                combined_text.contains("HOOK_STATUS=1"),
+                "setup={setup:?} clobbered $? before user PROMPT_COMMAND hook: {combined_text:?}"
+            );
+            assert!(
+                combined_text.contains("HOOK_STATUS=0"),
+                "setup={setup:?} failed to report $?=0 to user PROMPT_COMMAND hook: {combined_text:?}"
+            );
+            let marks = extract_osc133(&combined);
+            let cd_marks: Vec<&str> = marks
+                .iter()
+                .map(String::as_str)
+                .filter(|mark| mark.starts_with('C') || mark.starts_with("D;"))
+                .collect();
+            // Expect exactly: false -> C, D;1; true -> C, D;0; exit 0 -> C.
+            // Never a C/D from PROMPT_COMMAND or the empty line!
+            assert_eq!(
+                cd_marks,
+                vec!["C", "D;1", "C", "D;0", "C"],
+                "setup={setup:?} produced marks={marks:?}"
+            );
         }
     }
 }

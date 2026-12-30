@@ -596,7 +596,7 @@ impl ServerLimits {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationLaunch {
     pub cwd: Option<PathBuf>,
     /// Direct executable plus argv. Empty runs the daemon-owned default shell
@@ -1189,6 +1189,19 @@ pub enum Request {
         visible: bool,
         rect: FloatingRect,
         launch: LaunchParameters,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Launches a floating Splint using daemon-resolved defaults (`owner_home`,
+    /// shell, and scrollback) when omitted by automation or remote interactive
+    /// callers.
+    AddFloatingSplintAutomation {
+        expected_topology_revision: TopologyRevision,
+        dojo_id: DojoId,
+        visible: bool,
+        rect: FloatingRect,
+        #[serde(default)]
+        launch: AutomationLaunch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },

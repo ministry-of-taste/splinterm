@@ -185,6 +185,7 @@ pub const fn for_request(request: &Request) -> RequestAuthorization {
         | Request::NewDojo { .. }
         | Request::NewDojoAutomation { .. }
         | Request::AddFloatingSplint { .. }
+        | Request::AddFloatingSplintAutomation { .. }
         // Resolving prepares a creation, and its answer reveals whether
         // daemon-host paths exist and are usable.
         | Request::ResolveLaunchDirectory { .. } => {

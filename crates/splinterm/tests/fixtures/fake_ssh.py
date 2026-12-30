@@ -465,6 +465,16 @@ while True:
                     result = {'type': 'consent_offers_subscribed', 'subscription_id': 5}
                 elif request['type'] == 'answer_consent_offer':
                     result = {'type': 'consent_offer_answered'}
+                elif request['type'] == 'list_access' and mode == 'window-recovery':
+                    result = {
+                        'type': 'access_inventory',
+                        'authorization_revision': 1,
+                        'policy_generation': 1,
+                        'remembered_store': {'status': 'available'},
+                        'total_entries': 0,
+                        'entries': [],
+                        'next_after': None,
+                    }
                 else:
                     raise SystemExit(7)
                 private_write(channel, {

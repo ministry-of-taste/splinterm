@@ -808,31 +808,49 @@ impl SparsePublicationFrame {
             clone_sparse_rows_from_snapshot(&mut self.visible_rows, &snapshot.visible_rows);
         }
 
-        match capture.history {
-            SparseHistoryCapture::None => {}
+        let carried_len = match capture.history {
+            SparseHistoryCapture::None => match &self.history {
+                SparseHistoryDelta::Append { rows, .. } | SparseHistoryDelta::Replace(rows) => {
+                    rows.len()
+                }
+                SparseHistoryDelta::None => 0,
+            },
             SparseHistoryCapture::Append { final_rows, .. } => {
                 let replace = matches!(self.history, SparseHistoryDelta::Replace(_));
                 let mut rows = take_sparse_history_rows(&mut self.history);
-                append_bounded_sparse_rows(&mut rows, history_source?, final_rows);
+                let prev_len = rows.len();
+                let source = history_source?;
+                let dropped = prev_len
+                    .saturating_add(source.len())
+                    .saturating_sub(final_rows);
+                append_bounded_sparse_rows(&mut rows, source, final_rows);
+                let carried = prev_len.saturating_sub(dropped).min(rows.len());
                 self.history = if replace {
                     SparseHistoryDelta::Replace(rows)
                 } else {
                     SparseHistoryDelta::Append { rows, final_rows }
                 };
+                carried
             }
             SparseHistoryCapture::Replace => {
                 let mut rows = take_sparse_history_rows(&mut self.history);
                 clone_compact_rows_from_slice(&mut rows, history_source?);
                 self.history = SparseHistoryDelta::Replace(rows);
+                0
             }
-        }
+        };
         self.updates.push(capture.update);
         self.final_revision = capture.final_revision;
         let previous = std::mem::replace(&mut self.metadata, capture.metadata);
-        if let SparseHistoryDelta::Append { rows, .. } | SparseHistoryDelta::Replace(rows) =
-            &mut self.history
+        if carried_len > 0
+            && let SparseHistoryDelta::Append { rows, .. } | SparseHistoryDelta::Replace(rows) =
+                &mut self.history
         {
-            retain_history_links(previous.hyperlinks, &mut self.metadata.hyperlinks, rows);
+            retain_history_links(
+                previous.hyperlinks,
+                &mut self.metadata.hyperlinks,
+                &mut rows[..carried_len],
+            );
         }
         self.history_policy = self.history_policy.merge(capture.history_policy);
         self.semantic_bytes = sparse_frame_semantic_bytes(
@@ -1353,30 +1371,36 @@ fn merge_materialized_snapshots(
 ) {
     let history_policy = current.history_policy.merge(next.history_policy);
     let mut history_rows = std::mem::take(&mut current.scrollback_rows);
-    match next.history_policy {
+    let carried_len = match next.history_policy {
         CompactHistoryPolicy::FullHistory => {
             history_rows = std::mem::take(&mut next.scrollback_rows);
+            0
         }
         CompactHistoryPolicy::AppendTail(_) => {
+            let prev_len = history_rows.len();
             history_rows.append(&mut next.scrollback_rows);
             let final_rows = next.metadata.scrollback.available_rows.min(history_limit);
-            if history_rows.len() > final_rows {
-                history_rows.drain(..history_rows.len() - final_rows);
+            let dropped = history_rows.len().saturating_sub(final_rows);
+            if dropped > 0 {
+                history_rows.drain(..dropped);
             }
+            prev_len.saturating_sub(dropped).min(history_rows.len())
         }
-        CompactHistoryPolicy::NoHistory => {}
-    }
+        CompactHistoryPolicy::NoHistory => history_rows.len(),
+    };
     next.metadata.scrollback.returned_rows = history_rows.len();
     next.metadata.scrollback.omitted_oldest_rows = next
         .metadata
         .scrollback
         .available_rows
         .saturating_sub(history_rows.len());
-    retain_history_links(
-        std::mem::take(&mut current.metadata.hyperlinks),
-        &mut next.metadata.hyperlinks,
-        &mut history_rows,
-    );
+    if carried_len > 0 {
+        retain_history_links(
+            std::mem::take(&mut current.metadata.hyperlinks),
+            &mut next.metadata.hyperlinks,
+            &mut history_rows[..carried_len],
+        );
+    }
     next.scrollback_rows = history_rows;
     next.history_policy = history_policy;
     *current = next;
@@ -1551,23 +1575,31 @@ impl PendingCompactUpdates {
             }
             materialized_rows = visible_rows.into_iter().collect::<Option<Vec<_>>>()?;
             materialized_revision = frame.final_revision;
-            match frame.history {
-                SparseHistoryDelta::None => {}
+            let carried_len = match frame.history {
+                SparseHistoryDelta::None => history_rows.len(),
                 SparseHistoryDelta::Append { rows, final_rows } => {
+                    let prev_len = history_rows.len();
                     history_rows.extend(rows);
-                    if history_rows.len() > final_rows {
-                        history_rows.drain(..history_rows.len() - final_rows);
+                    let dropped = history_rows.len().saturating_sub(final_rows);
+                    if dropped > 0 {
+                        history_rows.drain(..dropped);
                     }
+                    prev_len.saturating_sub(dropped).min(history_rows.len())
                 }
-                SparseHistoryDelta::Replace(rows) => history_rows = rows,
-            }
+                SparseHistoryDelta::Replace(rows) => {
+                    history_rows = rows;
+                    0
+                }
+            };
             updates.extend(frame.updates);
             let mut metadata = frame.metadata;
-            if let Some(previous) = final_metadata {
+            if carried_len > 0
+                && let Some(previous) = final_metadata
+            {
                 retain_history_links(
                     previous.hyperlinks,
                     &mut metadata.hyperlinks,
-                    &mut history_rows,
+                    &mut history_rows[..carried_len],
                 );
             }
             final_metadata = Some(metadata);
@@ -2922,8 +2954,13 @@ impl Drop for CheckpointReservation {
 /// created. Later actor commands and PTY reads remain fenced while the matching
 /// [`PreparedPtyHandoff`] is held.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "captures independent boolean PTY, sync-publication, and workload-scope handoff facts"
+)]
 pub struct ActorHandoffEvidence {
     pub workload_dojo_id: Option<DojoId>,
+    pub has_verified_workload_scope: bool,
     pub splint_id: SplintId,
     pub incarnation: ProcessIncarnation,
     pub pty_identity: LinuxPtyIdentity,
@@ -3738,6 +3775,7 @@ impl UseLatch {
 #[derive(Clone, Debug)]
 pub struct LiveSplintHandle {
     workload_dojo_id: Option<DojoId>,
+    has_verified_workload_scope: bool,
     pub splint_id: SplintId,
     pub incarnation: ProcessIncarnation,
     child_pid: u32,
@@ -3761,6 +3799,12 @@ impl LiveSplintHandle {
     #[must_use]
     pub const fn workload_dojo_id(&self) -> Option<DojoId> {
         self.workload_dojo_id
+    }
+
+    /// Whether this incarnation holds a live, verified systemd workload scope.
+    #[must_use]
+    pub const fn has_verified_workload_scope(&self) -> bool {
+        self.has_verified_workload_scope
     }
 
     #[must_use]
@@ -4141,6 +4185,11 @@ pub trait ProcessPlacement: Send + 'static {
     /// The original systemd slice follows the process across layout moves.
     fn workload_dojo_id(&self) -> Option<DojoId> {
         None
+    }
+
+    /// Whether this placement holds an active, verified systemd workload scope.
+    fn has_verified_workload_scope(&self) -> bool {
+        self.workload_dojo_id().is_some()
     }
 
     /// Releases the external placement after the Splint's process ended.
@@ -4698,6 +4747,7 @@ impl<P: ProcessPlacement> ActorStart<P> {
         let clipboard = ClipboardOutlet::default();
         let handle = LiveSplintHandle {
             workload_dojo_id: placement.workload_dojo_id(),
+            has_verified_workload_scope: placement.has_verified_workload_scope(),
             splint_id,
             incarnation,
             child_pid: session.child_id(),
@@ -4748,6 +4798,7 @@ impl<P: ProcessPlacement> ActorStart<P> {
         tokio::spawn(async move {
             let result = Box::pin(run_actor(
                 placement.workload_dojo_id(),
+                placement.has_verified_workload_scope(),
                 splint_id,
                 incarnation,
                 session,
@@ -5054,6 +5105,7 @@ fn restore_actor_io(session: &LinuxPtySession) -> Result<AsyncFd<std::fs::File>,
 )]
 async fn run_actor(
     workload_dojo_id: Option<DojoId>,
+    has_verified_workload_scope: bool,
     splint_id: SplintId,
     incarnation: ProcessIncarnation,
     session: LinuxPtySession,
@@ -5070,6 +5122,7 @@ async fn run_actor(
     let mut session = Some(session);
     let result = run_actor_body(
         workload_dojo_id,
+        has_verified_workload_scope,
         splint_id,
         incarnation,
         &mut session,
@@ -5124,6 +5177,7 @@ enum ActorEnd {
 )]
 async fn run_actor_body(
     workload_dojo_id: Option<DojoId>,
+    has_verified_workload_scope: bool,
     splint_id: SplintId,
     incarnation: ProcessIncarnation,
     session: &mut Option<LinuxPtySession>,
@@ -5288,6 +5342,7 @@ async fn run_actor_body(
             }
             let evidence = ActorHandoffEvidence {
                 workload_dojo_id,
+                has_verified_workload_scope,
                 splint_id,
                 incarnation,
                 pty_identity,
@@ -9624,6 +9679,40 @@ mod tests {
                 .available_rows
                 .saturating_sub(merged.scrollback_rows.len())
         );
+    }
+
+    #[test]
+    fn merge_materialized_snapshots_drops_pre_reset_hyperlinks_across_ris() {
+        let splint_id = SplintId::new();
+        let incarnation = ProcessIncarnation::carried_for_test(1).unwrap();
+        let mut terminal = Terminal::new(12, 2, TerminalConfig::default());
+        terminal.advance(b"\x1b]8;;https://old.example\x07old\x1b]8;;\x07\r\ntwo\r\nthree");
+        let first = compact_snapshot_with_history(
+            splint_id,
+            incarnation,
+            &terminal,
+            4,
+            None,
+            CompactHistoryPolicy::AppendTail(1),
+        );
+        assert_eq!(first.metadata.hyperlinks.len(), 1);
+        assert_eq!(first.metadata.hyperlinks[0].uri, "https://old.example");
+
+        // RIS resets history generation and allocates strictly newer link IDs.
+        terminal.advance(b"\x1bc\x1b]8;;https://new.example\x07new\x1b]8;;\x07\r\nnext\r\nmore");
+        let second = compact_snapshot_with_history(
+            splint_id,
+            incarnation,
+            &terminal,
+            4,
+            None,
+            CompactHistoryPolicy::FullHistory,
+        );
+        let mut merged = Box::new(first);
+        merge_materialized_snapshots(&mut merged, Box::new(second), 4);
+        assert_eq!(merged.history_policy, CompactHistoryPolicy::FullHistory);
+        assert_eq!(merged.metadata.hyperlinks.len(), 1);
+        assert_eq!(merged.metadata.hyperlinks[0].uri, "https://new.example");
     }
 
     #[test]

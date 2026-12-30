@@ -3671,6 +3671,7 @@ impl Terminal {
         let config = self.config.clone();
         let normal_history_namespace = self.normal.history_namespace();
         let alternate_history_namespace = self.alternate.history_namespace();
+        let hyperlink_next_id = self.hyperlinks.next_id();
         let cell_pixels = self.cell_pixels;
         let events = std::mem::take(&mut self.events);
         let event_overflowed = self.event_overflowed;
@@ -3682,6 +3683,7 @@ impl Terminal {
             .continue_history_namespace(normal_history_namespace);
         self.alternate
             .continue_history_namespace(alternate_history_namespace);
+        self.hyperlinks.continue_id_namespace(hyperlink_next_id);
         self.cell_pixels = cell_pixels;
         self.events = events;
         self.event_overflowed = event_overflowed;
@@ -5578,5 +5580,45 @@ mod tests {
             assert!(cursor.column >= 0 && usize::try_from(cursor.column).unwrap() < 8);
             assert!(cursor.row >= 0 && usize::try_from(cursor.row).unwrap() < 2);
         }
+    }
+
+    #[test]
+    fn osc8_ids_do_not_collide_across_ris_terminal_reset() {
+        let mut terminal = terminal(20, 2);
+        terminal.advance(b"\x1b]8;;https://old.example\x07old\x1b]8;;\x07\r\nline2\r\nline3");
+        let old_id = {
+            let snap = terminal.snapshot(SnapshotRequest {
+                max_scrollback_rows: 10,
+            });
+            snap.scrollback_rows()
+                .next()
+                .expect("old link scrolled into scrollback")
+                .cells()
+                .next()
+                .unwrap()
+                .hyperlink_id()
+                .expect("old cell has hyperlink id")
+        };
+        assert_eq!(
+            terminal.hyperlink(old_id).map(|link| link.uri.as_str()),
+            Some("https://old.example")
+        );
+
+        // Full terminal reset (RIS) clears the table and scrollback, then a
+        // new hyperlink must allocate a strictly newer ID so stale clients or
+        // retained history rows never alias old IDs onto new URIs.
+        terminal.advance(b"\x1bc\x1b]8;;https://new.example\x07new\x1b]8;;\x07");
+        let new_id = terminal.grid().row(0).unwrap()[0]
+            .hyperlink()
+            .expect("new cell has hyperlink id");
+        assert!(
+            new_id > old_id,
+            "post-RIS hyperlink id {new_id:?} must exceed pre-RIS id {old_id:?}"
+        );
+        assert_eq!(terminal.hyperlink(old_id), None);
+        assert_eq!(
+            terminal.hyperlink(new_id).map(|link| link.uri.as_str()),
+            Some("https://new.example")
+        );
     }
 }

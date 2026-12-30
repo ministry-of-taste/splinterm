@@ -304,6 +304,7 @@ struct KeptWindow {
     clipboard_offer: Option<SelectionOffer>,
     primary_offer: Option<PrimarySelectionOffer>,
     frame_pending: bool,
+    frame_callback_attached: bool,
 }
 
 /// How a parked Window stopped waiting.
@@ -376,12 +377,17 @@ impl App {
             clipboard_offer: clipboard.clipboard_offer,
             primary_offer: clipboard.primary_offer,
             frame_pending: scheduling.frame_pending,
+            frame_callback_attached: scheduling.frame_callback_attached,
         }
     }
 }
 
 impl WaylandSession {
     /// Builds the next phase's content on the kept Window.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "transfers kept Wayland surface, seat, and frame-callback state into the next phase"
+    )]
     fn switch_app(&self, kept: KeptWindow, mut options: WindowOptions) -> Result<App> {
         note_window_diagnostics(&options);
         let prepared = prepare_window(&mut options)?;
@@ -405,6 +411,7 @@ impl WaylandSession {
             clipboard_offer,
             primary_offer,
             frame_pending,
+            frame_callback_attached,
         } = kept;
         anyhow::ensure!(
             options.input_method || platform.text_input_manager.is_none(),
@@ -434,6 +441,7 @@ impl WaylandSession {
         surface.backing.clear();
         let mut app = assemble_app(platform, surface, options, prepared, &self.update_waker)?;
         app.scheduling.frame_pending = frame_pending;
+        app.scheduling.frame_callback_attached = frame_callback_attached;
         app.input.keyboard = keyboard;
         app.input.keyboard_seat = keyboard_seat;
         app.input.pointer = pointer;
@@ -615,6 +623,7 @@ mod tests {
             exit: false,
             failure: None,
             frame_pending: false,
+            frame_callback_attached: false,
             redraw_pending: false,
             terminal_redraw_pending: false,
             next_commit_sequence: 0,

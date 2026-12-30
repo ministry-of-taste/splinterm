@@ -3924,6 +3924,12 @@ impl Connection {
                     self.mark_unusable();
                     return Err(anyhow::Error::new(DaemonProtocolFailure(error)));
                 }
+                ServerFrame::Event {
+                    subscription_id, ..
+                } if detached == Some(subscription_id) => {
+                    // Discard in-flight events for the subscription being
+                    // detached so a busy pane cannot exhaust the shared budget.
+                }
                 event @ ServerFrame::Event { .. } => {
                     if let Err(error) = self.queue_event(event) {
                         self.mark_unusable();
@@ -7304,5 +7310,327 @@ mod tests {
         );
         assert_eq!(event_json["data"]["kind"], "floating_splint_added");
         assert_eq!(event_json["data"]["splint_count"], 2);
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "drives a mock server and concurrent busy detach to verify event queue budget isolation"
+    )]
+    async fn busy_detach_discards_detaching_subscription_events_without_exhausting_budget() {
+        let (server, client) = tokio::net::UnixStream::pair().unwrap();
+        let lair_id = LairId::new();
+        let dojo_id = DojoId::new();
+        let splint_a = SplintId::new();
+        let splint_b = SplintId::new();
+        let make_snapshot = |splint_id: SplintId, title: String| TerminalSnapshot {
+            splint_id,
+            incarnation: 1,
+            revision: 1,
+            columns: 8,
+            rows: 1,
+            cursor_column: 0,
+            cursor_row: 0,
+            cursor_deferred_wrap: false,
+            active_screen: ActiveScreen::Normal,
+            input_modes: TerminalInputModes {
+                application_cursor: false,
+                application_keypad: false,
+                kitty_keyboard: 0,
+                focus_reporting: false,
+                bracketed_paste: false,
+                cursor_visible: true,
+                cursor_blink: false,
+                mouse_tracking: MouseTracking::None,
+                sgr_mouse: false,
+            },
+            palette: vec![0; 256],
+            default_colors: [0; 3],
+            title,
+            visible_rows: vec![TerminalRow::new(Some(1), true, Vec::new())],
+            history_generation: 1,
+            oldest_available_scrollback_row_id: None,
+            newest_available_scrollback_row_id: None,
+            scrollback_rows: Vec::new(),
+            available_scrollback_rows: 0,
+            omitted_oldest_scrollback_rows: 0,
+            images: None,
+            exited_code: None,
+            exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
+        };
+        let make_prov = move |splint_id: SplintId| splinterm_protocol::TerminalProvenance {
+            lair_id,
+            dojo_id,
+            splint_id,
+            incarnation: 1,
+            topology_revision: TopologyRevision::new(1),
+            terminal_revision: 1,
+            history_generation: 1,
+            title: "pane".to_owned(),
+        };
+        let server_task = tokio::spawn(async move {
+            let mut server = server;
+            let ClientFrame::Hello { .. } = read_client_frame(&mut server).await else {
+                panic!("expected Hello");
+            };
+            let limits = ServerLimits {
+                maximum_subscriptions: 4,
+                ..ServerLimits::default()
+            };
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Hello {
+                        version: PROTOCOL_VERSION,
+                        limits,
+                        development_terminal_access: false,
+                        daemon_hostname: None,
+                        daemon_generation: 1,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+
+            // Attach A -> sub 10, Attach B -> sub 20.
+            for (expected_splint, sub_id) in [(splint_a, 10_u64), (splint_b, 20_u64)] {
+                let ClientFrame::Request {
+                    request_id,
+                    request: Request::Attach { splint_id, .. },
+                    ..
+                } = read_client_frame(&mut server).await
+                else {
+                    panic!("expected Attach");
+                };
+                assert_eq!(splint_id, expected_splint);
+                server
+                    .write_all(
+                        &encode_frame(&ServerFrame::Response {
+                            request_id,
+                            result: Response::Attached {
+                                subscription_id: sub_id,
+                                provenance: make_prov(splint_id),
+                                snapshot: make_snapshot(splint_id, "pane".to_owned()),
+                            },
+                        })
+                        .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            // Receive Detach for sub 10, then flood > MAX_QUEUED_EVENT_BYTES of
+            // events for sub 10 plus one real event for sibling sub 20 before
+            // sending the Detach acknowledgement.
+            let ClientFrame::Request {
+                request_id,
+                request: Request::Detach { subscription_id },
+                ..
+            } = read_client_frame(&mut server).await
+            else {
+                panic!("expected Detach");
+            };
+            assert_eq!(subscription_id, 10);
+            let filler_snapshot = make_snapshot(splint_a, "x".repeat(4000));
+            let frame_size = encode_frame(&ServerFrame::Event {
+                subscription_id: 10,
+                sequence: 1,
+                event: SubscriptionEvent::Snapshot {
+                    snapshot: filler_snapshot.clone(),
+                },
+            })
+            .unwrap()
+            .len();
+            let flood_count = (MAX_QUEUED_EVENT_BYTES / frame_size) + 8;
+            for seq in 1..=flood_count {
+                let frame = ServerFrame::Event {
+                    subscription_id: 10,
+                    sequence: u64::try_from(seq).unwrap(),
+                    event: SubscriptionEvent::Snapshot {
+                        snapshot: filler_snapshot.clone(),
+                    },
+                };
+                server
+                    .write_all(&encode_frame(&frame).unwrap())
+                    .await
+                    .unwrap();
+            }
+            // Sibling event for sub 20 must be preserved.
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Event {
+                        subscription_id: 20,
+                        sequence: 1,
+                        event: SubscriptionEvent::TerminalNotification {
+                            splint_id: splint_b,
+                            incarnation: 1,
+                            notification: splinterm_protocol::TerminalNotification {
+                                title: "sibling".to_owned(),
+                                body: "ok".to_owned(),
+                            },
+                        },
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            server
+                .write_all(
+                    &encode_frame(&ServerFrame::Response {
+                        request_id,
+                        result: Response::Acknowledged,
+                    })
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+        });
+
+        let mut connection = Connection::connect_stream(client, ClientRole::TrustedUi)
+            .await
+            .unwrap();
+        let mut pool = PooledObservation::new();
+        let (sub_a, _, _) = pool
+            .attach(&mut connection, splint_a, None, 0)
+            .await
+            .unwrap();
+        let (sub_b, _, _) = pool
+            .attach(&mut connection, splint_b, None, 0)
+            .await
+            .unwrap();
+        pool.detach(&mut connection, sub_a).await.unwrap();
+        assert!(connection.is_usable());
+        assert_eq!(pool.len(), 1);
+        let sibling = pool.next_event(&mut connection).await.unwrap();
+        assert_eq!(sibling.subscription_id, sub_b);
+        assert_eq!(sibling.splint_id, splint_b);
+        assert_eq!(sibling.sequence, 1);
+        server_task.await.unwrap();
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "builds a snapshot with hyperlink runs and verifies both RIS Replace rejection and hyperlink pruning"
+    )]
+    fn apply_terminal_update_rejects_ris_replace_and_prunes_dropped_hyperlinks() {
+        let mut snapshot = TerminalSnapshot {
+            splint_id: SplintId::new(),
+            incarnation: 1,
+            revision: 1,
+            columns: 8,
+            rows: 1,
+            cursor_column: 0,
+            cursor_row: 0,
+            cursor_deferred_wrap: false,
+            active_screen: ActiveScreen::Normal,
+            input_modes: TerminalInputModes {
+                application_cursor: false,
+                application_keypad: false,
+                kitty_keyboard: 0,
+                focus_reporting: false,
+                bracketed_paste: false,
+                cursor_visible: true,
+                cursor_blink: false,
+                mouse_tracking: MouseTracking::None,
+                sgr_mouse: false,
+            },
+            palette: vec![0; 256],
+            default_colors: [0; 3],
+            title: "pane".to_owned(),
+            visible_rows: vec![TerminalRow {
+                row_id: Some(1),
+                linebreak: true,
+                cells: vec![TerminalCell {
+                    content: "a".to_owned(),
+                    spacer_remaining: None,
+                    attributes: splinterm_protocol::CellAttributes::default(),
+                }],
+                prompt_mark: None,
+                hyperlinks: vec![splinterm_protocol::TerminalHyperlinkRun {
+                    start_column: 0,
+                    length: 1,
+                    hyperlink_id: 1,
+                }],
+            }],
+            history_generation: 1,
+            oldest_available_scrollback_row_id: None,
+            newest_available_scrollback_row_id: None,
+            scrollback_rows: Vec::new(),
+            available_scrollback_rows: 0,
+            omitted_oldest_scrollback_rows: 0,
+            images: None,
+            exited_code: None,
+            exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: vec![splinterm_protocol::TerminalHyperlink {
+                hyperlink_id: 1,
+                id: None,
+                uri: "https://old.example".to_owned(),
+            }],
+        };
+
+        // RIS / Replace scrollback transition must force resynchronization.
+        let ris_replace = TerminalUpdate {
+            base_revision: 1,
+            revision: 2,
+            rows: Vec::new(),
+            scrolls: Vec::new(),
+            cursor: None,
+            title: None,
+            input_modes: None,
+            active_screen: None,
+            palette: None,
+            default_colors: None,
+            columns: None,
+            row_count: None,
+            scrollback: Some(splinterm_protocol::TerminalScrollbackUpdate {
+                transition: splinterm_protocol::HistoryTransition::Replace,
+                history_generation: 2,
+                oldest_available_row_id: None,
+                newest_available_row_id: None,
+                available_rows: 0,
+                omitted_oldest_rows: 0,
+                rows: Vec::new(),
+            }),
+            images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
+        };
+        assert!(apply_terminal_update(&mut snapshot, ris_replace).is_err());
+
+        // Same-generation row replacement prunes no-longer-referenced hyperlinks.
+        let clear_row = TerminalUpdate {
+            base_revision: 1,
+            revision: 2,
+            rows: vec![splinterm_protocol::TerminalRowPatch {
+                index: 0,
+                row: TerminalRow::new(Some(2), true, Vec::new()),
+            }],
+            scrolls: Vec::new(),
+            cursor: None,
+            title: None,
+            input_modes: None,
+            active_screen: None,
+            palette: None,
+            default_colors: None,
+            columns: None,
+            row_count: None,
+            scrollback: None,
+            images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
+        };
+        apply_terminal_update(&mut snapshot, clear_row).unwrap();
+        assert!(snapshot.hyperlinks.is_empty());
     }
 }

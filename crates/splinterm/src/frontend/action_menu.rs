@@ -1613,6 +1613,7 @@ impl CommandTabMoveAvailability {
     reason = "independent captured availability flags and the explicit identity suffixes keep domain identifiers and captured destinations unambiguous"
 )]
 pub(crate) struct CommandPaletteContext {
+    pub(crate) endpoint: EndpointId,
     pub(crate) lair_id: LairId,
     pub(crate) lair_retention: LairRetention,
     pub(crate) dojo_id: DojoId,
@@ -1687,6 +1688,7 @@ pub(crate) enum BuiltInCommandDispatch {
     SaveClipboardImage,
     ToggleFocusedPaneZoom,
     MoveDojo {
+        endpoint: EndpointId,
         dojo_id: DojoId,
         delta: isize,
     },
@@ -2790,10 +2792,12 @@ pub(crate) fn command_dispatch(
             )
         }
         BuiltInCommandId::MoveDojoLeft => BuiltInCommandDispatch::MoveDojo {
+            endpoint: context.endpoint.clone(),
             dojo_id: context.dojo_id,
             delta: -1,
         },
         BuiltInCommandId::MoveDojoRight => BuiltInCommandDispatch::MoveDojo {
+            endpoint: context.endpoint.clone(),
             dojo_id: context.dojo_id,
             delta: 1,
         },
@@ -2999,6 +3003,7 @@ mod tests {
     fn palette() -> CommandPaletteUi {
         let splint_id = SplintId::new();
         CommandPaletteUi::new(CommandPaletteContext {
+            endpoint: EndpointId::Local,
             lair_id: LairId::new(),
             lair_retention: LairRetention::Disposable,
             dojo_id: DojoId::new(),
@@ -4259,8 +4264,21 @@ mod tests {
         assert_eq!(
             command_dispatch(BuiltInCommandId::MoveDojoLeft, &context),
             Some(BuiltInCommandDispatch::MoveDojo {
+                endpoint: context.endpoint.clone(),
                 dojo_id: context.dojo_id,
                 delta: -1,
+            })
+        );
+        let remote_context = CommandPaletteContext {
+            endpoint: EndpointId::remote("alpha").unwrap(),
+            ..context.clone()
+        };
+        assert_eq!(
+            command_dispatch(BuiltInCommandId::MoveDojoRight, &remote_context),
+            Some(BuiltInCommandDispatch::MoveDojo {
+                endpoint: EndpointId::remote("alpha").unwrap(),
+                dojo_id: remote_context.dojo_id,
+                delta: 1,
             })
         );
         assert_eq!(
@@ -4583,6 +4601,7 @@ mod agent_access_palette_tests {
     fn tests_context() -> CommandPaletteContext {
         let splint_id = SplintId::new();
         CommandPaletteContext {
+            endpoint: EndpointId::Local,
             lair_id: LairId::new(),
             lair_retention: LairRetention::Disposable,
             dojo_id: DojoId::new(),

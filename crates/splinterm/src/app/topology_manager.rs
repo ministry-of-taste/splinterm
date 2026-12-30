@@ -43,7 +43,7 @@ mod presentation;
 #[path = "topology_reconnect.rs"]
 mod reconnect;
 
-use endpoint_registry::{EndpointRegistry, EndpointSlot, PendingRemoteTab, endpoint_update_sender};
+use endpoint_registry::{EndpointRegistry, EndpointSlot, PendingRemoteTab};
 use presentation::{PresentationOfferTracker, claim_presentation_offers};
 use reconnect::{ManagedReconnect, reconnect_managed_window};
 
@@ -736,18 +736,38 @@ async fn apply_topology_command(
             );
             let mut ids = Vec::new();
             layout_splint_ids(root, &mut ids);
-            let resolved_cwd = if let Some(first) = ids.first().copied() {
-                creation_directory(connection, first, &config.new_splint_directory).await?
-            } else {
-                env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
-            };
-            Request::AddFloatingSplint {
-                expected_topology_revision,
-                dojo_id,
-                visible: true,
-                rect: rect.unwrap_or_default(),
-                launch: launch_parameters(resolved_cwd, command, config),
-                title,
+            match factory.capabilities().launch_semantics {
+                LaunchSemantics::LocalTrusted => {
+                    let resolved_cwd = if let Some(first) = ids.first().copied() {
+                        creation_directory(connection, first, &config.new_splint_directory).await?
+                    } else {
+                        env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+                    };
+                    Request::AddFloatingSplint {
+                        expected_topology_revision,
+                        dojo_id,
+                        visible: true,
+                        rect: rect.unwrap_or_default(),
+                        launch: launch_parameters(resolved_cwd, command, config),
+                        title,
+                    }
+                }
+                LaunchSemantics::RemoteInteractive => {
+                    let resolved_cwd = match (&config.new_splint_directory, ids.first().copied()) {
+                        (LaunchDirectory::Inherit, _) | (_, None) => None,
+                        (directory, Some(first)) => {
+                            Some(creation_directory(connection, first, directory).await?)
+                        }
+                    };
+                    Request::AddFloatingSplintAutomation {
+                        expected_topology_revision,
+                        dojo_id,
+                        visible: true,
+                        rect: rect.unwrap_or_default(),
+                        launch: automation_launch(resolved_cwd, command),
+                        title,
+                    }
+                }
             }
         }
         WindowTopologyCommand::ToggleFloatingSplint {
@@ -4766,7 +4786,7 @@ pub(in crate::app) async fn run_topology_manager(
         }
 
         // Use one mutation, validation and rollback path for every endpoint.
-        let updates = endpoint_update_sender(&updates, &registry.primary, &endpoint);
+        let updates = registry.update_sender_for(&endpoint, &updates);
         if let Some(WindowTopologyCommand::ActivateTab { dojo_id }) = &command {
             if let Some(update) = registry.activate_tab(&endpoint, *dojo_id)
                 && updates.send(update).await.is_err()

@@ -20,11 +20,10 @@ use splinterm_core::{
 use splinterm_protocol::{
     AccessGrant, AccessGrantSource, AccessScope, ActiveScreen, AgentState, AgentStatusReport,
     AuditDecision, AuditOutcome, AutomationLaunch, ErrorCode, FloatingSplintMetadata,
-    LaunchParameters, MAX_SCROLLBACK_PAGE_ROWS, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS,
-    MutationPreflight, MutationPreparation, PromptJumpDirection, Request, Response,
-    RestoreLeafResult, ScrollbackPage, SearchMode, SearchPage, SplintLifecycle,
-    SplintRuntimeSummary, TerminalProgress, TerminalProvenance, TerminalRow, TerminalSnapshot,
-    TerminalWorkingDirectory, TopologySnapshot,
+    MAX_SCROLLBACK_PAGE_ROWS, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS, MutationPreflight,
+    MutationPreparation, PromptJumpDirection, Request, Response, RestoreLeafResult, ScrollbackPage,
+    SearchMode, SearchPage, SplintLifecycle, SplintRuntimeSummary, TerminalProgress,
+    TerminalProvenance, TerminalRow, TerminalSnapshot, TerminalWorkingDirectory, TopologySnapshot,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -1837,30 +1836,6 @@ fn optional_floating_rect(arguments: &Value) -> Result<FloatingRect, DispatchFai
     }
 }
 
-fn floating_launch_parameters(arguments: &Value) -> Result<LaunchParameters, DispatchFailure> {
-    let launch = automation_launch(arguments)?;
-    let default_cwd = env::var_os("HOME")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| PathBuf::from("/"));
-    let login_shell = launch.argv.is_empty();
-    let parameters = LaunchParameters {
-        cwd: launch.cwd.unwrap_or(default_cwd),
-        command: launch.argv,
-        shell: None,
-        login_shell,
-        scrollback_lines: 10_000,
-    };
-    parameters.validate().map_err(|_| {
-        DispatchFailure::new(
-            "invalid_argument",
-            "the structured launch parameters exceed bounds",
-            false,
-        )
-    })?;
-    Ok(parameters)
-}
-
 fn parse_lair(arguments: &Value) -> Result<LairId, DispatchFailure> {
     arguments["lair_id"]
         .as_str()
@@ -2126,20 +2101,27 @@ fn aggregate_restore_output(
     let expected = preparation
         .targets
         .iter()
-        .map(|target| target.splint_id)
-        .collect::<HashSet<_>>();
+        .map(|target| (target.splint_id, target.incarnation))
+        .collect::<std::collections::HashMap<_, _>>();
     let actual = results
         .iter()
         .map(|result| result.splint_id)
         .collect::<HashSet<_>>();
-    if actual.len() != results.len() || actual != expected {
+    if actual.len() != results.len()
+        || actual.len() != expected.len()
+        || !actual.iter().all(|id| expected.contains_key(id))
+    {
         return Err(DispatchFailure::internal());
     }
     let mut restored_count = 0_usize;
     let mut failed_count = 0_usize;
     for result in results {
+        let prepared_incarnation = expected
+            .get(&result.splint_id)
+            .copied()
+            .ok_or_else(DispatchFailure::internal)?;
         match (&result.error, result.incarnation) {
-            (None, Some(incarnation)) if incarnation > 0 => restored_count += 1,
+            (None, Some(incarnation)) if incarnation > prepared_incarnation => restored_count += 1,
             // Already running: nothing to restore, and nothing failed.
             (Some(error), None) if already_running(error) => {}
             (Some(_), None) => failed_count += 1,
@@ -2351,7 +2333,6 @@ async fn dispatch_mutation(
     }
     if tool == "splinterm.add_floating_splint" {
         let _ = optional_floating_rect(arguments)?;
-        let _ = floating_launch_parameters(arguments)?;
     }
     if tool == "splinterm.set_floating_splint_rect" {
         let _ = parse_floating_rect(&arguments["rect"])?;
@@ -2510,7 +2491,8 @@ async fn dispatch_mutation(
             let preparation =
                 mutation_preflight(session, MutationPreflight::RelaunchSplint { splint_id })
                     .await?;
-            let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
+            let (lair_id, dojo_id, prepared_incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RelaunchSplintAutomation {
                     expected_incarnation: session.expected,
@@ -2524,7 +2506,7 @@ async fn dispatch_mutation(
                     splint_id: response_id,
                     incarnation,
                     topology_revision,
-                } if response_id == splint_id => {
+                } if response_id == splint_id && incarnation > prepared_incarnation => {
                     let revision = unchanged_topology_revision(&preparation, topology_revision)?;
                     Ok(success(
                         tool,
@@ -2541,7 +2523,8 @@ async fn dispatch_mutation(
             let splint_id = parse_splint(arguments)?;
             let preparation =
                 mutation_preflight(session, MutationPreflight::RestoreSplint { splint_id }).await?;
-            let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
+            let (lair_id, dojo_id, prepared_incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RestoreSplint {
                     expected_incarnation: session.expected,
@@ -2565,7 +2548,7 @@ async fn dispatch_mutation(
                     }
                     let incarnation = result
                         .incarnation
-                        .filter(|value| *value > 0)
+                        .filter(|value| *value > prepared_incarnation)
                         .ok_or_else(DispatchFailure::internal)?;
                     Ok(success(
                         tool,
@@ -3139,7 +3122,7 @@ async fn dispatch_mutation(
                 .and_then(Value::as_bool)
                 .unwrap_or(true);
             let rect = optional_floating_rect(arguments)?;
-            let launch = floating_launch_parameters(arguments)?;
+            let launch = automation_launch(arguments)?;
             let title = match arguments.get("title").map(Value::as_str) {
                 None => None,
                 Some(Some(title)) => Some(title.to_owned()),
@@ -3150,7 +3133,7 @@ async fn dispatch_mutation(
                     .await?;
             let lair_id = exact_dojo_preparation(&preparation, dojo_id)?;
             match session
-                .request(Request::AddFloatingSplint {
+                .request(Request::AddFloatingSplintAutomation {
                     expected_topology_revision: preparation.topology_revision,
                     dojo_id,
                     visible,

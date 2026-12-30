@@ -56,9 +56,11 @@ impl KeyboardInput<'_> {
         }
     }
 
-    pub(in crate::wayland) fn forget(self, keys: &mut TerminalKeys) {
+    /// Drops held-key ownership after a failed terminal-input delivery without
+    /// forgetting the key's physical modifier bit while the key remains pressed.
+    pub(in crate::wayland) fn forget_held(self, keys: &mut TerminalKeys) {
         if let Self::Key(event, ..) = self {
-            keys.forget(event.raw_code);
+            keys.forget_held(event.raw_code);
         }
     }
 
@@ -74,7 +76,7 @@ impl KeyboardInput<'_> {
         for target in targets {
             if let Some(bytes) = self.encode(keys, mods, target) {
                 let Ok(permit) = target.commands.try_reserve() else {
-                    self.forget(keys);
+                    self.forget_held(keys);
                     return false;
                 };
                 pending.push((permit, bytes));
@@ -107,6 +109,12 @@ impl TerminalKeys {
     pub(in crate::wayland) fn forget(&mut self, raw: u32) {
         self.held.remove(&raw);
         self.modifiers.remove(&raw);
+    }
+
+    /// Drops held press records for `raw` without forgetting physical modifier
+    /// state that remains active until Wayland reports key release.
+    pub(in crate::wayland) fn forget_held(&mut self, raw: u32) {
+        self.held.remove(&raw);
     }
 
     /// End key ownership on a background tile before the user switches
@@ -495,5 +503,61 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn failed_broadcast_drops_held_press_without_forgetting_physical_modifiers() {
+        let (first_tx, _first_rx) = channel(4);
+        let (second_tx, _second_rx) = channel(1);
+        // Fill second_tx so broadcast reservation fails on the second target.
+        second_tx
+            .try_send(WindowCommand::SynchronizedInput(vec![b'z']))
+            .unwrap();
+        let targets = [
+            Target {
+                commands: &first_tx,
+                generation: 1,
+                modes: modes(31),
+            },
+            Target {
+                commands: &second_tx,
+                generation: 1,
+                modes: modes(31),
+            },
+        ];
+        let mut keys = TerminalKeys::default();
+        let plain = Modifiers::default();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..plain
+        };
+        let left_ctrl = event(29, Keysym::Control_L);
+        let b = event(48, Keysym::b);
+        keys.press(left_ctrl.raw_code, left_ctrl.keysym);
+        // Failed broadcast of Left Control must not wipe its physical modifier bit.
+        assert!(
+            !KeyboardInput::Key(&left_ctrl, Kind::Press, None)
+                .broadcast(&mut keys, plain, &targets,)
+        );
+        // Encoding `b` with `plain` modifiers relies solely on `keys.modifiers`
+        // having retained raw=29 across the failed broadcast (`forget` would
+        // drop raw=29 and emit `\x1b[98;;98u` instead of `\x1b[98;5u`).
+        let encoded_with_plain = keys
+            .encode(&b, Kind::Press, Some("b"), plain, &targets[0])
+            .unwrap();
+        assert_eq!(
+            encoded_with_plain, b"\x1b[98;5u",
+            "physical Ctrl modifier bit must remain tracked in keys.modifiers after failed broadcast"
+        );
+        assert!(
+            keys.encode(&left_ctrl, Kind::Release, None, ctrl, &targets[0])
+                .is_none(),
+            "held press for failed broadcast was dropped"
+        );
+        // After physical release of Left Control, `plain` encoding no longer has Ctrl.
+        let encoded_after_release = keys
+            .encode(&b, Kind::Press, Some("b"), plain, &targets[0])
+            .unwrap();
+        assert_eq!(encoded_after_release, b"\x1b[98;;98u");
     }
 }

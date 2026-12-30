@@ -451,8 +451,16 @@ async fn run_observation_pool(
                                 Ok(PooledEventOutcome::DetachHandle(handle_id)) => {
                                     if let Some((sub_id, _)) = table.remove_by_handle(handle_id)
                                         && pool.contains_subscription(sub_id)
+                                        && pool.detach(conn, sub_id).await.is_err()
                                     {
-                                        let _ = pool.detach(conn, sub_id).await;
+                                        reset_pool_on_loss(
+                                            &mut connection,
+                                            &mut pool,
+                                            &mut table,
+                                            factory.handoff_status(),
+                                            &mut handoff,
+                                            &lost,
+                                        );
                                     }
                                 }
                                 Err(_) => {
@@ -521,6 +529,7 @@ async fn handle_pool_command(
             updates,
             reply,
         } => {
+            let mut reset_required = false;
             let result = attach_into_pool(
                 factory,
                 image_cache,
@@ -530,13 +539,20 @@ async fn handle_pool_command(
                 splint_id,
                 expected_incarnation,
                 updates,
+                &mut reset_required,
             )
             .await;
+            let connection_lost =
+                reset_required || connection.as_ref().is_some_and(|conn| !conn.is_usable());
             if let Err(Ok(attachment)) = reply.send(result)
                 && let Some((sub_id, _)) = table.remove_by_handle(attachment.handle_id)
                 && let Some(conn) = connection.as_mut()
+                && conn.is_usable()
             {
                 pool.detach(conn, sub_id).await?;
+            }
+            if connection_lost {
+                bail!("observation pool connection became unusable during attach");
             }
             Ok(())
         }
@@ -648,6 +664,7 @@ async fn attach_into_pool(
     splint_id: SplintId,
     expected_incarnation: Option<u64>,
     updates: mpsc::Sender<WindowUpdate>,
+    reset_required: &mut bool,
 ) -> Result<PooledPaneAttachment> {
     let final_notice = updates
         .clone()
@@ -707,13 +724,17 @@ async fn attach_into_pool(
     )
     .await
     {
-        let _ = pool.detach(conn, subscription_id).await;
+        if pool.detach(conn, subscription_id).await.is_err() {
+            *reset_required = true;
+        }
         return Err(error);
     }
     let image_sources = match lease_snapshot_images(image_cache, &snapshot) {
         Ok(sources) => sources,
         Err(error) => {
-            let _ = pool.detach(conn, subscription_id).await;
+            if pool.detach(conn, subscription_id).await.is_err() {
+                *reset_required = true;
+            }
             return Err(error);
         }
     };

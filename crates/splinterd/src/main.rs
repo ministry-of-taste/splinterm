@@ -962,7 +962,10 @@ impl RuntimeRegistry {
 #[derive(Debug)]
 enum TopologyHubEvent {
     Change(Arc<TopologyChange>),
-    Status(Arc<SubscriptionEvent>),
+    Status {
+        event: Arc<SubscriptionEvent>,
+        floating_splint: bool,
+    },
 }
 
 /// Runtimes removed from the registry whose processes are still shutting down.
@@ -1151,10 +1154,12 @@ impl TopologyHub {
         &mut self,
         event: SubscriptionEvent,
         current_revision: splinterm_core::TopologyRevision,
+        floating_splint: bool,
     ) {
         let event = Arc::new(event);
-        self.broadcast(current_revision, || {
-            TopologyHubEvent::Status(Arc::clone(&event))
+        self.broadcast(current_revision, || TopologyHubEvent::Status {
+            event: Arc::clone(&event),
+            floating_splint,
         });
     }
 
@@ -2405,6 +2410,7 @@ async fn start_adopted(startup: AdoptedStartup) -> Result<StartedDaemon, Box<Can
     let rollback_handoff = Arc::new(handoff_requests::RollbackAuthority::from_adopted(
         retained_rollback,
         &install_prefix,
+        rollback,
     ));
     let install_prefix = Arc::new(install_prefix);
     let daemon_audit_peer = adopted_daemon_audit_peer(&install_prefix, daemon_image);
@@ -5179,14 +5185,10 @@ async fn serve_authenticated(
                 };
                 match handled {
                     Ok(Handled {
-                        mut response,
+                        response,
                         subscription,
                         ..
                     }) => {
-                        if let Err(error) = response.project_for_version(negotiated_version) {
-                            send_response(outbound, state, request_id, Err(error)).await?;
-                            continue;
-                        }
                         if let (Some(correlation), Some(event)) =
                             (diagnostic_correlation, diagnostic_event)
                             && !dojo_kept_in_use(&response)
@@ -7077,6 +7079,97 @@ fn tighter_byte_limit(first: Option<usize>, second: Option<usize>) -> Option<usi
 }
 
 impl RequestAuthorizationContext {
+    fn check_splint_target(
+        &self,
+        topology: &Topology,
+        splint_id: SplintId,
+    ) -> Result<(), ProtocolError> {
+        if self.tiled_only && topology.find_floating_splint(splint_id).is_some() {
+            return Err(ProtocolError::new(
+                ErrorCode::UnsupportedOperation,
+                "floating Splints require Splinterm protocol v52 or newer",
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_request_splint_targets(
+        &self,
+        topology: &Topology,
+        request: &Request,
+    ) -> Result<(), ProtocolError> {
+        use splinterm_protocol::MutationPreflight as M;
+        if !self.tiled_only {
+            return Ok(());
+        }
+        let target = match request {
+            Request::InspectSplint { splint_id }
+            | Request::ReportAgentStatus { splint_id, .. }
+            | Request::ResolveLaunchDirectory {
+                source_splint_id: splint_id,
+                ..
+            }
+            | Request::RelaunchSplint { splint_id, .. }
+            | Request::RelaunchSplintAutomation { splint_id, .. }
+            | Request::RestoreSplint { splint_id, .. }
+            | Request::CloseSplint { splint_id, .. }
+            | Request::RenameSplint { splint_id, .. }
+            | Request::ResetSplintTitle { splint_id, .. }
+            | Request::SetSplitRatio {
+                target_splint_id: splint_id,
+                ..
+            }
+            | Request::SplitSplint {
+                target_splint_id: splint_id,
+                ..
+            }
+            | Request::SplitSplintAutomation {
+                target_splint_id: splint_id,
+                ..
+            }
+            | Request::SetDojoDefaultFocus { splint_id, .. }
+            | Request::RequestAccess { splint_id, .. }
+            | Request::RequestImageContent {
+                request: splinterm_protocol::ImageContentRequest { splint_id, .. },
+            }
+            | Request::Attach { splint_id, .. }
+            | Request::StartScrollbackPage { splint_id, .. }
+            | Request::ScrollbackPage { splint_id, .. }
+            | Request::StartSearchScrollback { splint_id, .. }
+            | Request::SearchScrollback { splint_id, .. }
+            | Request::AuthorizationStatus { splint_id, .. }
+            | Request::AcquireControl { splint_id, .. }
+            | Request::ForceControlTransfer { splint_id, .. }
+            | Request::ReclaimControl { splint_id, .. }
+            | Request::SubscribeControl { splint_id, .. }
+            | Request::RequestControlTransfer { splint_id, .. }
+            | Request::Input { splint_id, .. }
+            | Request::Resize { splint_id, .. }
+            | Request::KillSplint { splint_id, .. }
+            | Request::ClaimHandoffControl {
+                splint: Some(splinterm_protocol::HandoffClaimTarget { splint_id, .. }),
+                ..
+            }
+            | Request::PrepareMutation {
+                mutation:
+                    M::SplitSplint { splint_id }
+                    | M::RelaunchSplint { splint_id }
+                    | M::RestoreSplint { splint_id }
+                    | M::CloseSplint { splint_id }
+                    | M::SetSplitRatio { splint_id }
+                    | M::RenameSplint { splint_id }
+                    | M::KillSplint { splint_id, .. }
+                    | M::SetDojoDefaultFocus { splint_id, .. },
+            } => Some(*splint_id),
+            Request::PublishGraphicalFocus { focused_splint_id } => *focused_splint_id,
+            _ => None,
+        };
+        if let Some(splint_id) = target {
+            self.check_splint_target(topology, splint_id)?;
+        }
+        Ok(())
+    }
+
     fn check_dojo_members(
         &self,
         topology: &Topology,
@@ -7229,6 +7322,7 @@ fn trusted_ui_request(request: &Request) -> bool {
             | Request::BreakSplintToDojo { .. }
             | Request::JoinSplintIntoDojo { .. }
             | Request::AddFloatingSplint { .. }
+            | Request::AddFloatingSplintAutomation { .. }
             | Request::ToggleFloatingSplint { .. }
             | Request::SetFloatingSplintRect { .. }
             | Request::CloseFloatingSplint { .. }
@@ -7479,7 +7573,8 @@ fn requested_limits(request: &Request, active_subscriptions: usize) -> policy::R
         | Request::SplitSplintAutomation { .. }
         | Request::NewDojo { .. }
         | Request::NewDojoAutomation { .. }
-        | Request::AddFloatingSplint { .. } => {
+        | Request::AddFloatingSplint { .. }
+        | Request::AddFloatingSplintAutomation { .. } => {
             limits.spawn_count = Some(1);
         }
         _ => {}
@@ -8895,7 +8990,8 @@ async fn request_policy_resources(
         Request::RenameDojo { dojo_id, .. }
         | Request::RotateDojo { dojo_id, .. }
         | Request::EqualizeDojo { dojo_id, .. }
-        | Request::AddFloatingSplint { dojo_id, .. } => dojo(*dojo_id, false)?,
+        | Request::AddFloatingSplint { dojo_id, .. }
+        | Request::AddFloatingSplintAutomation { dojo_id, .. } => dojo(*dojo_id, false)?,
         Request::SetDojoDefaultFocus {
             dojo_id, splint_id, ..
         } => {
@@ -9557,7 +9653,8 @@ fn spawn_audit_metadata(request: &Request) -> (Option<usize>, Option<String>) {
     if let Request::CreateLairAutomation { launch, .. }
     | Request::SplitSplintAutomation { launch, .. }
     | Request::RelaunchSplintAutomation { launch, .. }
-    | Request::NewDojoAutomation { launch, .. } = request
+    | Request::NewDojoAutomation { launch, .. }
+    | Request::AddFloatingSplintAutomation { launch, .. } = request
     {
         return (Some(launch.argv.len().saturating_sub(1)), None);
     }
@@ -10024,6 +10121,10 @@ fn resolved_automation_launch(
     Ok(launch)
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "resolves each automation launch variant into its daemon request"
+)]
 async fn resolve_automation_mutation(
     request: Request,
     state: &DaemonState,
@@ -10123,7 +10224,64 @@ async fn resolve_automation_mutation(
                 generated_name,
             }
         }
+        Request::AddFloatingSplintAutomation {
+            expected_topology_revision,
+            dojo_id,
+            visible,
+            rect,
+            launch,
+            title,
+        } => {
+            resolve_add_floating_splint_automation(
+                state,
+                expected_topology_revision,
+                dojo_id,
+                visible,
+                rect,
+                launch,
+                title,
+            )
+            .await?
+        }
         request => request,
+    })
+}
+
+async fn resolve_add_floating_splint_automation(
+    state: &DaemonState,
+    expected_topology_revision: TopologyRevision,
+    dojo_id: DojoId,
+    visible: bool,
+    rect: splinterm_core::FloatingRect,
+    launch: splinterm_protocol::AutomationLaunch,
+    title: Option<String>,
+) -> Result<Request, ProtocolError> {
+    let default_focus = state
+        .topology
+        .read()
+        .await
+        .find_dojo(dojo_id)
+        .ok_or_else(not_found)?
+        .default_focus;
+    let cwd = match launch.cwd.clone() {
+        Some(cwd) => cwd,
+        None => match resolve_splint_cwd(state, default_focus).await? {
+            Some(cwd) => cwd,
+            None => state.owner_home.clone().ok_or_else(|| {
+                ProtocolError::new(
+                    ErrorCode::InvalidArgument,
+                    "working directory is unavailable",
+                )
+            })?,
+        },
+    };
+    Ok(Request::AddFloatingSplint {
+        expected_topology_revision,
+        dojo_id,
+        visible,
+        rect,
+        launch: resolved_automation_launch(launch, cwd)?,
+        title,
     })
 }
 
@@ -10178,6 +10336,9 @@ async fn handle_session_request(
     let request = bind_current_terminal_incarnation(request, state, peer).await?;
     // Self-reports from inside the Splint need no grant and are not audited
     // per update; any other peer takes the ordinary authorized path below.
+    // Intentionally runs before `tiled_only` so an older CLI running inside a
+    // floating Splint can still report its own status for v52 Windows while
+    // v51 `TopologyHub` subscribers filter out floating status events.
     if let Some(result) = agent_status::handle_self_report(state, peer, &request).await {
         return result.map(|response| Handled {
             response,
@@ -10232,7 +10393,7 @@ async fn handle_session_request(
     // gate reads `Fenced`, and capture never sees one change state. The
     // admission is released before the response is checked, audited, and
     // written, and before any subscription it returns starts streaming.
-    let mut result = match HandoffAdmission::for_request(&request, state).await {
+    let result = match HandoffAdmission::for_request(&request, state).await {
         Err(refused) => Err(refused),
         Ok(mut admission) => {
             let handled = handle_authorized_request(
@@ -10250,17 +10411,11 @@ async fn handle_session_request(
             handled
         }
     };
-    if let (Ok(handled), Some(maximum)) = (&result, authorization.maximum_returned_bytes()) {
-        let encoded_bytes = serde_json::to_vec(&handled.response)
-            .map_err(|_| internal())?
-            .len();
-        if encoded_bytes > maximum {
-            result = Err(ProtocolError::new(
-                ErrorCode::ResourceLimit,
-                "response exceeds persistent policy byte limit",
-            ));
-        }
-    }
+    let result = finalize_session_response(
+        result,
+        negotiated_version,
+        authorization.maximum_returned_bytes(),
+    )?;
     let refusal_reason = remote_force_refusal_reason(
         &request,
         remote_forcing_window(trusted_ui_client, remote_interactive_client, peer),
@@ -10277,6 +10432,30 @@ async fn handle_session_request(
     )
     .await;
     result
+}
+
+fn finalize_session_response(
+    mut result: Result<Handled, ProtocolError>,
+    negotiated_version: u16,
+    maximum_returned_bytes: Option<usize>,
+) -> Result<Result<Handled, ProtocolError>, ProtocolError> {
+    if let Ok(handled) = &mut result
+        && let Err(error) = handled.response.project_for_version(negotiated_version)
+    {
+        result = Err(error);
+    }
+    if let (Ok(handled), Some(maximum)) = (&result, maximum_returned_bytes) {
+        let encoded_bytes = serde_json::to_vec(&handled.response)
+            .map_err(|_| internal())?
+            .len();
+        if encoded_bytes > maximum {
+            result = Err(ProtocolError::new(
+                ErrorCode::ResourceLimit,
+                "response exceeds persistent policy byte limit",
+            ));
+        }
+    }
+    Ok(result)
 }
 
 /// Whether a `ForceControlTransfer` from this connection is a remote
@@ -10401,6 +10580,7 @@ fn primary_mutation_target(request: &Request) -> Option<(SplintId, Option<u64>)>
 async fn splint_mutation_transaction<'a>(
     state: &'a DaemonState,
     request: &Request,
+    authorization: &RequestAuthorizationContext,
 ) -> Result<Option<tokio::sync::SemaphorePermit<'a>>, ProtocolError> {
     let Some((splint_id, expected)) = primary_mutation_target(request) else {
         return Ok(None);
@@ -10410,6 +10590,8 @@ async fn splint_mutation_transaction<'a>(
         .acquire()
         .await
         .map_err(|_| internal())?;
+    let topology = state.topology.read().await;
+    authorization.check_request_splint_targets(&topology, request)?;
     let second = match request {
         Request::SwapSplints {
             second_splint_id,
@@ -10427,7 +10609,6 @@ async fn splint_mutation_transaction<'a>(
         let Some(expected) = expected else {
             continue;
         };
-        let topology = state.topology.read().await;
         let splint = topology.find_splint(id).ok_or_else(not_found)?;
         if expected == 0 || splint.last_incarnation != Some(expected) {
             return Err(ProtocolError::new(
@@ -10436,6 +10617,7 @@ async fn splint_mutation_transaction<'a>(
             ));
         }
     }
+    drop(topology);
     Ok(Some(transaction))
 }
 
@@ -10460,12 +10642,16 @@ async fn handle_authorized_request(
     authorization: &RequestAuthorizationContext,
     admission: &mut HandoffAdmission<'_>,
 ) -> Result<Handled, ProtocolError> {
-    let transaction = splint_mutation_transaction(state, &request).await?;
+    let transaction = splint_mutation_transaction(state, &request, authorization).await?;
+    if transaction.is_none() {
+        authorization.check_request_splint_targets(&*state.topology.read().await, &request)?;
+    }
     let request = resolve_automation_mutation(request, state).await?;
     let response = match request {
         Request::Ping => Response::Pong,
         Request::ReadGraphicalFocus => {
-            let (focused_splint_id, cwd) = read_graphical_focus(state).await;
+            let (focused_splint_id, cwd) =
+                read_graphical_focus(state, authorization.tiled_only).await;
             Response::GraphicalFocus {
                 focused_splint_id,
                 cwd,
@@ -12836,7 +13022,8 @@ async fn handle_authorized_request(
         Request::CreateLairAutomation { .. }
         | Request::SplitSplintAutomation { .. }
         | Request::RelaunchSplintAutomation { .. }
-        | Request::NewDojoAutomation { .. } => {
+        | Request::NewDojoAutomation { .. }
+        | Request::AddFloatingSplintAutomation { .. } => {
             unreachable!("automation launch requests are resolved before dispatch")
         }
         request @ Request::ReportAgentStatus { .. } => {
@@ -14000,13 +14187,21 @@ fn window_client_sources(
 async fn daemon_handoff_report(
     state: &DaemonState,
 ) -> Result<splinterm_protocol::HandoffReport, ProtocolError> {
-    let live_splints = state.runtimes.lock().await.live_count();
+    let (live_splints, unverified_workload_scopes) = {
+        let runtimes = state.runtimes.lock().await;
+        let unverified = state.workload_cgroups_required
+            && runtimes.handles().iter().any(|(_, handle)| {
+                handle.exit_status().is_none() && !handle.has_verified_workload_scope()
+            });
+        (runtimes.live_count(), unverified)
+    };
     let topology = state.topology.read().await;
     handoff_requests::handoff_report(
         state.daemon_generation,
         &topology,
         live_splints,
         &state.rollback_handoff,
+        unverified_workload_scopes,
     )
 }
 
@@ -14319,6 +14514,7 @@ const fn handoff_fenced(request: &Request) -> bool {
         | Request::BreakSplintToDojo { .. }
         | Request::JoinSplintIntoDojo { .. }
         | Request::AddFloatingSplint { .. }
+        | Request::AddFloatingSplintAutomation { .. }
         | Request::ToggleFloatingSplint { .. }
         | Request::SetFloatingSplintRect { .. }
         | Request::CloseFloatingSplint { .. } => true,
@@ -14703,6 +14899,7 @@ async fn publish_handoff_status(state: &DaemonState, phase: HandoffStatusPhase) 
             phase,
         },
         revision,
+        false,
     );
     publish_control_handoff_status(state, phase);
 }
@@ -14737,6 +14934,7 @@ async fn release_handoff(hold: HandoffHold, reason: HandoffCancelReason) {
             phase,
         },
         revision,
+        false,
     );
     publish_control_handoff_status(&state, phase);
 }
@@ -16168,7 +16366,7 @@ async fn build_fenced_manifests<F: ForwardPreparation>(
         && captures
             .captured()
             .iter()
-            .any(|capture| capture.evidence().workload_dojo_id.is_none())
+            .any(|capture| !capture.evidence().has_verified_workload_scope)
     {
         warn!("handoff blocked by an unverified required workload scope");
         return Err(HandoffCancelReason::Failed);
@@ -16613,7 +16811,10 @@ async fn usable_launch_cwd(path: PathBuf) -> Option<PathBuf> {
     Some(path)
 }
 
-async fn read_graphical_focus(state: &DaemonState) -> (Option<SplintId>, Option<PathBuf>) {
+async fn read_graphical_focus(
+    state: &DaemonState,
+    tiled_only: bool,
+) -> (Option<SplintId>, Option<PathBuf>) {
     let claim = {
         let focus = state.graphical_focus.lock().await;
         let Some(claim) = *focus else {
@@ -16621,6 +16822,16 @@ async fn read_graphical_focus(state: &DaemonState) -> (Option<SplintId>, Option<
         };
         claim
     };
+    if tiled_only
+        && state
+            .topology
+            .read()
+            .await
+            .find_floating_splint(claim.splint_id)
+            .is_some()
+    {
+        return (None, None);
+    }
     let runtime = state
         .runtimes
         .lock()
@@ -17020,7 +17231,11 @@ fn spawn_topology_subscription(
                         TopologyHubEvent::Change(change) => SubscriptionEvent::TopologyChanged {
                             change: (*change).clone(),
                         },
-                        TopologyHubEvent::Status(event) => (*event).clone(),
+                        TopologyHubEvent::Status {
+                            floating_splint: true,
+                            ..
+                        } if version < 52 => continue,
+                        TopologyHubEvent::Status { event, .. } => (*event).clone(),
                     };
                     (event, false)
                 }
@@ -23575,7 +23790,7 @@ mod tests {
     fn handoff_status_phases(subscription: &mut TopologySubscription) -> Vec<HandoffStatusPhase> {
         let mut phases = Vec::new();
         while let Ok(event) = subscription.changes.try_recv() {
-            if let TopologyHubEvent::Status(event) = event
+            if let TopologyHubEvent::Status { event, .. } = event
                 && let SubscriptionEvent::HandoffStatus {
                     daemon_generation,
                     phase,
@@ -28136,7 +28351,10 @@ mod tests {
         publish_graphical_focus(&state, 41, Some(splint_id))
             .await
             .unwrap();
-        assert_eq!(read_graphical_focus(&state).await, (Some(splint_id), None));
+        assert_eq!(
+            read_graphical_focus(&state, false).await,
+            (Some(splint_id), None)
+        );
 
         publish_graphical_focus(&state, 42, None).await.unwrap();
         assert_eq!(
@@ -28150,7 +28368,7 @@ mod tests {
         assert!(state.graphical_focus.lock().await.is_some());
         cleanup_connection(&state, 41).await;
         assert!(state.graphical_focus.lock().await.is_none());
-        assert_eq!(read_graphical_focus(&state).await, (None, None));
+        assert_eq!(read_graphical_focus(&state, false).await, (None, None));
     }
 
     #[tokio::test]
@@ -37906,6 +38124,314 @@ mod tests {
             let now = start + Duration::from_millis(u64::try_from(index).unwrap());
             let _ = limiter.admit(id, now);
             assert!(limiter.per_splint.len() <= MAX_LIVE_SPLINTS);
+        }
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies v51 floating Splint gating, focus hiding, status filtering, and pre-limit projection"
+    )]
+    async fn v51_blocks_floating_targets_hides_floating_focus_and_filters_floating_status() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let pinned = Arc::new(consent::PinnedClientSnapshot::own_executable_for_test());
+        let peer = pinned_window_peer(&pinned);
+
+        // Create a Lair with one tiled Splint and one floating Splint.
+        let Response::LairCreated {
+            lair,
+            topology_revision: rev,
+            ..
+        } = handle_request(
+            Request::CreateLair {
+                expected_topology_revision: TopologyRevision::new(0),
+                name: "v51-gate".to_owned(),
+                generated_name: false,
+                launch: splinterm_protocol::LaunchParameters {
+                    cwd: PathBuf::from("/tmp"),
+                    command: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+                    shell: None,
+                    login_shell: false,
+                    scrollback_lines: 100,
+                },
+            },
+            &state,
+            &peer,
+            950,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected LairCreated");
+        };
+        let dojo_id = lair.dojos[0].id;
+        let tiled_id = lair.dojos[0].default_focus;
+
+        let Response::SplintStarted {
+            splint_id: floating_id,
+            topology_revision: rev,
+            ..
+        } = handle_request(
+            Request::AddFloatingSplintAutomation {
+                expected_topology_revision: rev,
+                dojo_id,
+                visible: true,
+                rect: splinterm_core::FloatingRect::new(100, 100, 500, 400).unwrap(),
+                launch: splinterm_protocol::AutomationLaunch {
+                    cwd: None,
+                    argv: vec!["/bin/sh".into(), "-c".into(), "exec cat".into()],
+                },
+                title: Some("float-v51".to_owned()),
+            },
+            &state,
+            &peer,
+            950,
+            0,
+            true,
+            false,
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected SplintStarted for AddFloatingSplintAutomation");
+        };
+
+        // AddFloatingSplintAutomation resolved cwd from the Dojo's durable cwd (/tmp).
+        let floating_cwd = state
+            .topology
+            .read()
+            .await
+            .find_floating_splint(floating_id)
+            .expect("floating splint exists")
+            .1
+            .splint
+            .cwd
+            .clone();
+        assert_eq!(floating_cwd, PathBuf::from("/tmp"));
+
+        // Publish graphical focus onto the floating Splint (as a v52 Window).
+        publish_graphical_focus(&state, 950, Some(floating_id))
+            .await
+            .unwrap();
+        assert_eq!(
+            read_graphical_focus(&state, false).await,
+            (Some(floating_id), Some(PathBuf::from("/tmp")))
+        );
+        assert_eq!(
+            read_graphical_focus(&state, true).await,
+            (None, None),
+            "v51 clients must not observe a floating Splint as graphical focus"
+        );
+
+        let v51_client = || SessionClient {
+            trusted_ui_client: true,
+            remote_interactive_client: false,
+            negotiated_version: 51,
+        };
+        // v51 session requests targeting the floating Splint must fail closed with UnsupportedOperation,
+        // including mutations carrying a mismatched expected_incarnation and ClaimHandoffControl.
+        for request in [
+            Request::CloseSplint {
+                expected_incarnation: None,
+                expected_topology_revision: rev,
+                splint_id: floating_id,
+            },
+            Request::CloseSplint {
+                expected_incarnation: Some(999),
+                expected_topology_revision: rev,
+                splint_id: floating_id,
+            },
+            Request::Attach {
+                splint_id: floating_id,
+                incarnation: None,
+                scrollback_rows: 0,
+                omit_images: false,
+            },
+            Request::SetDojoDefaultFocus {
+                expected_incarnation: Some(999),
+                expected_topology_revision: rev,
+                dojo_id,
+                splint_id: floating_id,
+            },
+            Request::PublishGraphicalFocus {
+                focused_splint_id: Some(floating_id),
+            },
+            Request::ClaimHandoffControl {
+                ticket: splinterm_protocol::HandoffResumeTicket::new(
+                    [0xaa; splinterm_protocol::HANDOFF_RESUME_TICKET_BYTES],
+                ),
+                splint: Some(splinterm_protocol::HandoffClaimTarget {
+                    splint_id: floating_id,
+                    incarnation: 1,
+                }),
+            },
+            Request::PrepareMutation {
+                mutation: splinterm_protocol::MutationPreflight::CloseSplint {
+                    splint_id: floating_id,
+                },
+            },
+        ] {
+            let err = handle_session_request(request, &state, &peer, 951, 0, v51_client())
+                .await
+                .unwrap_err();
+            assert_eq!(
+                err.code,
+                ErrorCode::UnsupportedOperation,
+                "v51 must reject floating target with UnsupportedOperation"
+            );
+        }
+
+        // Floating Splint is still present and untouched!
+        assert!(
+            state
+                .topology
+                .read()
+                .await
+                .find_floating_splint(floating_id)
+                .is_some()
+        );
+
+        // v51 InspectTopology projects out floating splints inside handle_session_request
+        // BEFORE size checks and audit logging.
+        let Response::Topology { snapshot } = handle_session_request(
+            Request::InspectTopology,
+            &state,
+            &peer,
+            951,
+            0,
+            v51_client(),
+        )
+        .await
+        .unwrap()
+        .response
+        else {
+            panic!("expected Topology");
+        };
+        assert!(snapshot.topology.floating_splints(dojo_id).is_empty());
+        assert!(
+            snapshot
+                .runtimes
+                .iter()
+                .all(|runtime| runtime.splint_id != floating_id)
+        );
+        assert!(
+            snapshot
+                .runtimes
+                .iter()
+                .any(|runtime| runtime.splint_id == tiled_id)
+        );
+
+        // TopologyHub filters floating AgentStatusChanged for v51 without leaving sequence gaps.
+        let (tx, mut rx) = mpsc::channel(8);
+        let subscription = state.topology_hub.lock().await.subscribe(77, 951);
+        let task = spawn_topology_subscription(51, 77, subscription, tx, None);
+        tokio::task::yield_now().await;
+        let status_event = |splint_id: SplintId, seq: u64| SubscriptionEvent::AgentStatusChanged {
+            splint_id,
+            incarnation: 1,
+            sequence: seq,
+            status: Some(splinterm_protocol::AgentStatusSummary {
+                state: splinterm_protocol::AgentState::Working,
+                detail: None,
+                sequence: seq,
+                stale: false,
+                reported_age_ms: 0,
+            }),
+        };
+        {
+            let mut hub = state.topology_hub.lock().await;
+            hub.publish_status(status_event(tiled_id, 1), rev, false);
+            hub.publish_status(status_event(floating_id, 2), rev, true);
+            hub.publish_status(status_event(tiled_id, 3), rev, false);
+        }
+
+        let first = rx.recv().await.expect("first tiled status").frame;
+        let second = rx.recv().await.expect("second tiled status").frame;
+        match (first, second) {
+            (
+                ServerFrame::Event {
+                    sequence: s1,
+                    event: SubscriptionEvent::AgentStatusChanged { splint_id: id1, .. },
+                    ..
+                },
+                ServerFrame::Event {
+                    sequence: s2,
+                    event: SubscriptionEvent::AgentStatusChanged { splint_id: id2, .. },
+                    ..
+                },
+            ) => {
+                assert_eq!((s1, id1), (1, tiled_id));
+                assert_eq!((s2, id2), (2, tiled_id));
+            }
+            other => panic!("expected two consecutive tiled status events, got {other:?}"),
+        }
+        task.abort();
+
+        for runtime in state.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn daemon_handoff_report_ignores_exited_cached_unverified_runtimes() {
+        let state = test_state_with_backend(false, test_pty_backend());
+        let Response::LairCreated { lair, .. } = trusted_request(
+            &state,
+            952,
+            Request::CreateLair {
+                expected_topology_revision: TopologyRevision::new(0),
+                name: "exited-scope".to_owned(),
+                launch: test_launch(&["sh", "-c", "exit 0"]),
+                generated_name: false,
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected LairCreated");
+        };
+        let splint_id = lair.dojos[0].default_focus;
+        let handle = state
+            .runtimes
+            .lock()
+            .await
+            .handle(splint_id)
+            .expect("spawned runtime must be registered");
+
+        // Wait until the process exits while remaining cached in `state.runtimes`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while handle.exit_status().is_none() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "short-lived runtime did not exit in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!handle.has_verified_workload_scope());
+
+        // Flip `workload_cgroups_required = true` as on a cgroup-required daemon;
+        // the cached exited runtime must not trigger an `Unsupported` block.
+        let mut inner = Arc::try_unwrap(state)
+            .ok()
+            .expect("test state has no background holders");
+        inner.workload_cgroups_required = true;
+        let report = daemon_handoff_report(&inner).await.unwrap();
+        assert_eq!(report.live_splints, 0);
+        assert!(
+            !report.blocking_reasons.iter().any(|reason| matches!(
+                reason,
+                splinterm_protocol::HandoffBlockingReason::Unsupported
+            )),
+            "cached exited runtime must not trigger unverified-workload-scope Unsupported block: {:?}",
+            report.blocking_reasons
+        );
+
+        for runtime in inner.runtimes.lock().await.drain() {
+            let _ = runtime.shutdown().await;
         }
     }
 }

@@ -363,6 +363,11 @@ impl RollbackHandoffAuthority {
     /// adopted generation's retained sealed memfd pair and installed package
     /// provenance, enabling chained consecutive live upgrades without a restart.
     ///
+    /// On an in-place distribution rollback (`rollback == true` outside
+    /// `/nix/store`), the forward package already replaced the on-disk
+    /// `package-provenance-v1.json`; in that case the adopted rollback pair is
+    /// verified directly against the running binary's compiled provenance.
+    ///
     /// # Errors
     /// Fails closed when the adopted prefix disagrees with the retained pair,
     /// the installed provenance record is missing or invalid, or the compiled
@@ -370,15 +375,44 @@ impl RollbackHandoffAuthority {
     pub fn from_adopted(
         executables: RetainedRollbackExecutables,
         install_prefix: &InstallPrefix,
+        rollback: bool,
     ) -> Result<Self, HandoffCoordinatorError> {
         if !install_prefix.names_pair(executables.pair()) {
             return Err(HandoffCoordinatorError::InvalidInstalledPair);
         }
         let record_path = package_provenance_path(&install_prefix.daemon())
             .map_err(|_| HandoffCoordinatorError::NotPackaged)?;
-        let record = load_installed_record(&record_path, PACKAGED_OWNER_UID)?;
         let running = compiled_handoff_generation()?;
-        Self::from_adopted_with_record(executables, &record, running)
+        let preflight = ExecutablePairPreflight {
+            pair_build_identity: running.build_identity,
+            pair_build_version: running.build_version,
+            capabilities: running.capabilities,
+            snapshots: ExecutablePairBinding::from_snapshots(executables.pair()),
+        };
+        let verified = load_installed_record(&record_path, PACKAGED_OWNER_UID)
+            .and_then(|record| Ok(record.verify_pair(executables.pair(), preflight)?));
+        let provenance = match verified {
+            Ok(provenance) => provenance,
+            Err(error) if !rollback || is_nix_store_bin_prefix(install_prefix.directory()) => {
+                return Err(error);
+            }
+            Err(_) => {
+                let compiled =
+                    crate::package_provenance::compiled_build_provenance(running.capabilities)?;
+                ValidatedPackageProvenance::from_adopted_rollback(
+                    record_path,
+                    executables.pair(),
+                    preflight,
+                    compiled,
+                )?
+            }
+        };
+        Ok(Self {
+            executables,
+            preflight,
+            provenance,
+            lifecycle: HandoffLifecycle::old_running(),
+        })
     }
 
     /// Re-establishes rollback authority from an adopted pair, an already-loaded

@@ -1408,6 +1408,7 @@ fn assemble_app(
             exit: false,
             failure: None,
             frame_pending: false,
+            frame_callback_attached: false,
             redraw_pending: false,
             terminal_redraw_pending: false,
             next_commit_sequence: 0,
@@ -2765,6 +2766,7 @@ fn rebuild_inactive_frames_with_context(
 struct PreparedTabFontFrames {
     focused: Option<SnapshotFrame>,
     inactive: Vec<Option<SnapshotFrame>>,
+    floating: Vec<Option<SnapshotFrame>>,
 }
 
 struct CachedFrameTitle {
@@ -3169,6 +3171,7 @@ struct SchedulingState {
     exit: bool,
     failure: Option<anyhow::Error>,
     frame_pending: bool,
+    frame_callback_attached: bool,
     redraw_pending: bool,
     terminal_redraw_pending: bool,
     next_commit_sequence: u64,
@@ -5251,6 +5254,22 @@ impl App {
                 changed |= self.activate_tab_key(&selected)?;
             } else {
                 self.release_visible_pane_controllers();
+                if self
+                    .tab_state
+                    .restore_active_tab
+                    .as_ref()
+                    .is_none_or(|preferred| {
+                        preferred == key || self.tab_state.tabs.get_by_key(preferred).is_none()
+                    })
+                {
+                    self.tab_state.restore_active_tab = self
+                        .tab_state
+                        .tabs
+                        .selection_after_close_key(key)
+                        .filter(|candidate| {
+                            self.tab_state.pending_remote_tabs.contains_key(candidate)
+                        });
+                }
             }
         }
         let mut removed = self.tab_state.tabs.close_key(key);
@@ -5260,8 +5279,22 @@ impl App {
             .iter()
             .any(|tab| tab.endpoint == key.endpoint)
         {
+            if self.modal.agent_access.is_some()
+                && self.access.modal_endpoint() == Some(&key.endpoint)
+            {
+                changed |= self.close_command_palette();
+            }
+            if matches!(self.modal.dojo_prompt, Some(DojoPromptUi::RevokeAccess(_)))
+                && self.access.prompt_endpoint() == Some(&key.endpoint)
+            {
+                changed |= self.close_dojo_prompt();
+            }
             self.tab_state.agent.remove_endpoint(&key.endpoint);
             self.tab_state.remote_statuses.remove(&key.endpoint);
+            if self.access.remove_endpoint(&key.endpoint) {
+                self.refresh_waiting_title();
+            }
+            changed |= self.explorer.remove_endpoint_access_marks(&key.endpoint);
         }
         let removal_action = final_tab_removal_action(
             removed.is_some(),
@@ -5319,12 +5352,18 @@ impl App {
     fn activate_tab_key(&mut self, key: &crate::tab::WindowTabKey) -> Result<bool> {
         let started = Instant::now();
         let previous_key = self.tab_state.active_tab_key();
-        if &previous_key == key {
+        if &previous_key == key
+            && self
+                .tab_state
+                .tabs
+                .get_by_key(key)
+                .is_some_and(|tab| tab.value.is_none())
+        {
             return Ok(false);
         }
         self.close_copy_mode();
         self.close_quick_select();
-        self.input.sync_input.disengage();
+        self.disengage_sync_input();
         anyhow::ensure!(
             self.tab_state
                 .tabs
@@ -5370,8 +5409,11 @@ impl App {
             ),
         };
         // Only pending SSH placeholders may have remained when the previous
-        // tab was closed. In that case its stale view is no longer a tab.
-        if let Some(tab) = self.tab_state.tabs.get_by_key_mut(&previous_key) {
+        // tab was closed. In that case its stale view is no longer a tab, and
+        // reopening the same key must never overwrite the newly activated tab.
+        if &previous_key != key
+            && let Some(tab) = self.tab_state.tabs.get_by_key_mut(&previous_key)
+        {
             tab.value = Some(previous);
         }
         anyhow::ensure!(
@@ -5678,6 +5720,7 @@ impl App {
             if current_is_floating {
                 std::mem::swap(&mut self.panes.pane, &mut self.panes.floating_panes[index]);
             } else {
+                self.disengage_sync_input();
                 let next = self.panes.floating_panes.swap_remove(index);
                 let previous = std::mem::replace(&mut self.panes.pane, next);
                 self.panes.inactive_panes.push(previous);
@@ -5733,6 +5776,7 @@ impl App {
         self.presentation.zoomed_splint = if self.presentation.zoomed_splint == Some(focused) {
             None
         } else {
+            self.disengage_sync_input();
             Some(focused)
         };
         self.panes.restored_frontend_needs_resize = true;
@@ -6464,7 +6508,7 @@ impl App {
         })() else {
             return false;
         };
-        self.input.sync_input.disengage();
+        self.disengage_sync_input();
         self.clear_selection();
         self.modal.copy_mode = Some(state);
         self.modal.copy_mode_search = None;
@@ -6495,13 +6539,22 @@ impl App {
             return;
         }
         self.panes.pane.clear_local_content_state();
-        for pane in &mut self.panes.inactive_panes {
+        for pane in self
+            .panes
+            .inactive_panes
+            .iter_mut()
+            .chain(self.panes.floating_panes.iter_mut())
+        {
             pane.clear_local_content_state();
         }
         for tab in self.tab_state.tabs.iter_mut() {
             if let Some(view) = tab.value.as_mut() {
                 view.pane.clear_local_content_state();
-                for pane in &mut view.inactive_panes {
+                for pane in view
+                    .inactive_panes
+                    .iter_mut()
+                    .chain(view.floating_panes.iter_mut())
+                {
                     pane.clear_local_content_state();
                 }
             }
@@ -7644,6 +7697,7 @@ impl App {
         self.input.prefix_state.clear();
         self.modal.binding_help = None;
         self.modal.agent_access = None;
+        self.access.clear_modal_endpoint();
         anyhow::ensure!(
             self.command_palette_available(),
             "command palette is unavailable"
@@ -7653,6 +7707,7 @@ impl App {
             .focused_splint()
             .context("command palette requires a focused Splint")?;
         self.settle_terminal_presses_for_picker();
+        self.disengage_sync_input();
         self.input.input_generation = self.input.input_generation.saturating_add(1);
         self.input.ime_modal_barrier = self.input.ime.entered && self.input.text_input.is_some();
         if self.input.ime_modal_barrier {
@@ -7678,6 +7733,7 @@ impl App {
             &self.panes.floating,
         );
         self.modal.command_palette = Some(CommandPaletteUi::new(CommandPaletteContext {
+            endpoint: self.tab_state.active_endpoint.clone(),
             lair_id: self.tab_state.active_identity.lair_id,
             lair_retention: self.tab_state.active_identity.lair_retention,
             dojo_id: active_dojo_id,
@@ -7713,8 +7769,10 @@ impl App {
             viewport_detached: !self.panes.pane.scrollback_viewport.is_live(),
             controller_active: self.panes.pane.controller_active,
             forced_control_transfer: self.input.forced_control_transfer,
-            revoke_all_available: self.access.revoke_all_available(),
-            access_waiting: self.access.waiting(),
+            revoke_all_available: self
+                .access
+                .revoke_all_available(&self.tab_state.active_endpoint),
+            access_waiting: self.access.waiting_for(&self.tab_state.active_endpoint),
             pending_transfer_id: self.panes.pane.pending_control_transfer,
             agent_status_incarnation: self
                 .tab_state
@@ -7733,6 +7791,12 @@ impl App {
         self.surface.window.set_title("Splinterm — Commands");
         self.presentation.full_redraw = true;
         Ok(())
+    }
+
+    pub(super) fn uses_optimistic_remote_splits(&self) -> bool {
+        self.tab_state.active_endpoint.is_remote()
+            || (self.input.optimistic_remote_splits
+                && self.tab_state.active_endpoint == self.tab_state.primary_endpoint)
     }
 
     fn show_binding_help(&mut self, queue_handle: &QueueHandle<Self>) -> Result<()> {
@@ -7886,6 +7950,7 @@ impl App {
         }
         self.modal.binding_help = None;
         self.modal.agent_access = None;
+        self.access.clear_modal_endpoint();
         self.modal.command_palette_layout = None;
         self.modal.command_palette_pressed = None;
         self.modal.command_palette_text_cache.clear();
@@ -7920,6 +7985,7 @@ impl App {
     fn set_explorer_focus(&mut self, focused: bool, queue_handle: &QueueHandle<Self>) {
         if focused {
             if !self.explorer.focused() {
+                self.disengage_sync_input();
                 self.input.input_generation = self.input.input_generation.saturating_add(1);
                 self.input.ime_modal_barrier =
                     self.input.ime.entered && self.input.text_input.is_some();
@@ -8111,12 +8177,17 @@ impl App {
                 self.toggle_pane_zoom();
                 Ok(())
             }
-            BuiltInCommandDispatch::MoveDojo { dojo_id, delta } => (|| -> Result<()> {
+            BuiltInCommandDispatch::MoveDojo {
+                endpoint,
+                dojo_id,
+                delta,
+            } => (|| -> Result<()> {
+                let key = crate::tab::WindowTabKey::new(endpoint, dojo_id);
                 let source = self
                     .tab_state
                     .tabs
                     .iter()
-                    .position(|tab| tab.dojo_id == dojo_id)
+                    .position(|tab| tab.key() == key)
                     .context("captured Dojo tab is no longer available")?;
                 let target = if delta.is_negative() {
                     source.saturating_sub(delta.unsigned_abs())
@@ -8127,7 +8198,7 @@ impl App {
                 };
                 anyhow::ensure!(target != source, "captured Dojo tab cannot move further");
                 anyhow::ensure!(
-                    self.tab_state.tabs.move_tab(dojo_id, target),
+                    self.tab_state.tabs.move_tab_key(&key, target),
                     "captured Dojo tab move was rejected"
                 );
                 self.presentation.full_redraw = true;
@@ -8162,7 +8233,7 @@ impl App {
                     self.modal.session_picker_requested = true;
                     self.modal.session_picker_retry_command = None;
                 }
-                let pending_started = if self.input.optimistic_remote_splits
+                let pending_started = if self.uses_optimistic_remote_splits()
                     && let WindowTopologyCommand::Split {
                         target,
                         axis,
@@ -8533,6 +8604,7 @@ impl App {
             "tab menu is unavailable"
         );
         self.settle_terminal_presses_for_picker();
+        self.disengage_sync_input();
         self.input.input_generation = self.input.input_generation.saturating_add(1);
         self.input.ime_modal_barrier = self.input.ime.entered && self.input.text_input.is_some();
         if self.input.ime_modal_barrier {
@@ -8728,6 +8800,7 @@ impl App {
     ) {
         self.modal.dojo_prompt_endpoint = Some(endpoint);
         self.modal.dojo_prompt_explorer_target = None;
+        self.disengage_sync_input();
         self.input.prefix_state.clear();
         self.input.input_generation = self.input.input_generation.saturating_add(1);
         let title = match &prompt {
@@ -8752,6 +8825,7 @@ impl App {
     fn close_dojo_prompt(&mut self) -> bool {
         self.modal.dojo_prompt_endpoint = None;
         self.modal.dojo_prompt_explorer_target = None;
+        self.access.clear_prompt_endpoint();
         if self.modal.dojo_prompt.take().is_none() {
             return false;
         }
@@ -8784,9 +8858,14 @@ impl App {
     fn execute_dojo_prompt(&mut self) {
         if let Some(DojoPromptUi::RevokeAccess(prompt)) = self.modal.dojo_prompt.as_ref() {
             let command = prompt.command();
+            let endpoint = self
+                .access
+                .prompt_endpoint()
+                .cloned()
+                .unwrap_or_else(|| self.tab_state.active_endpoint.clone());
             self.close_dojo_prompt();
             if let Some(command) = command {
-                self.execute_access_prompt(command);
+                self.execute_access_prompt(&endpoint, command);
             }
             return;
         }
@@ -8961,6 +9040,7 @@ impl App {
             "Dojo picker is already open"
         );
         self.settle_terminal_presses_for_picker();
+        self.disengage_sync_input();
         self.input.input_generation = self.input.input_generation.saturating_add(1);
         self.modal.session_picker_wheel = WheelAccumulator::default();
         self.input.ime_modal_barrier = self.input.ime.entered && self.input.text_input.is_some();
@@ -9116,7 +9196,9 @@ impl App {
     ) {
         if let Some(commands) = commands
             && clear_reclaimed_notice_for_input(
-                std::iter::once(&mut self.panes.pane).chain(self.panes.inactive_panes.iter_mut()),
+                std::iter::once(&mut self.panes.pane)
+                    .chain(self.panes.inactive_panes.iter_mut())
+                    .chain(self.panes.floating_panes.iter_mut()),
                 commands,
             )
         {
@@ -9297,7 +9379,12 @@ impl App {
             scale_120,
             &self.presentation.render_context,
         )?;
-        for pane in &mut self.panes.inactive_panes {
+        for pane in self
+            .panes
+            .inactive_panes
+            .iter_mut()
+            .chain(self.panes.floating_panes.iter_mut())
+        {
             rebuilt |= rebuild_pane_scaled_frame_with_context(
                 pane,
                 scale_120,
@@ -9416,6 +9503,17 @@ impl App {
         self.presentation.full_redraw = true;
     }
 
+    fn prepare_pane_frames(
+        panes: &[PaneView],
+        scale_120: u32,
+        context: &RenderContext,
+    ) -> Result<Vec<Option<SnapshotFrame>>> {
+        panes
+            .iter()
+            .map(|pane| prepare_pane_scaled_frame_with_context(pane, scale_120, context))
+            .collect()
+    }
+
     /// Rebuilds every pane frame and text cache for a staged render context,
     /// then installs it and lets the pane controller resize the PTY.
     fn install_render_context(&mut self, candidate_context: RenderContext) -> Result<bool> {
@@ -9430,18 +9528,16 @@ impl App {
         } else {
             None
         };
-        let inactive = self
-            .panes
-            .inactive_panes
-            .iter()
-            .map(|pane| {
-                prepare_pane_scaled_frame_with_context(
-                    pane,
-                    self.surface.scale_120,
-                    &candidate_context,
-                )
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let inactive = Self::prepare_pane_frames(
+            &self.panes.inactive_panes,
+            self.surface.scale_120,
+            &candidate_context,
+        )?;
+        let floating = Self::prepare_pane_frames(
+            &self.panes.floating_panes,
+            self.surface.scale_120,
+            &candidate_context,
+        )?;
         let hidden = self
             .tab_state
             .tabs
@@ -9455,18 +9551,21 @@ impl App {
                     self.surface.scale_120,
                     &candidate_context,
                 )?;
-                let inactive = view
-                    .inactive_panes
-                    .iter()
-                    .map(|pane| {
-                        prepare_pane_scaled_frame_with_context(
-                            pane,
-                            self.surface.scale_120,
-                            &candidate_context,
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                Ok(Some(PreparedTabFontFrames { focused, inactive }))
+                let inactive = Self::prepare_pane_frames(
+                    &view.inactive_panes,
+                    self.surface.scale_120,
+                    &candidate_context,
+                )?;
+                let floating = Self::prepare_pane_frames(
+                    &view.floating_panes,
+                    self.surface.scale_120,
+                    &candidate_context,
+                )?;
+                Ok(Some(PreparedTabFontFrames {
+                    focused,
+                    inactive,
+                    floating,
+                }))
             })
             .collect::<Result<Vec<_>>>()?;
 
@@ -9475,12 +9574,18 @@ impl App {
         for (pane, frame) in self.panes.inactive_panes.iter_mut().zip(inactive) {
             install_prepared_pane_frame(pane, frame);
         }
+        for (pane, frame) in self.panes.floating_panes.iter_mut().zip(floating) {
+            install_prepared_pane_frame(pane, frame);
+        }
         for (tab, prepared) in self.tab_state.tabs.iter_mut().zip(hidden) {
             let (Some(view), Some(prepared)) = (tab.value.as_mut(), prepared) else {
                 continue;
             };
             install_prepared_pane_frame(&mut view.pane, prepared.focused);
             for (pane, frame) in view.inactive_panes.iter_mut().zip(prepared.inactive) {
+                install_prepared_pane_frame(pane, frame);
+            }
+            for (pane, frame) in view.floating_panes.iter_mut().zip(prepared.floating) {
                 install_prepared_pane_frame(pane, frame);
             }
             view.frame_titles.clear();
@@ -10922,6 +11027,7 @@ impl App {
         let now = Instant::now();
         std::iter::once(&self.panes.pane)
             .chain(self.panes.inactive_panes.iter())
+            .chain(self.panes.floating_panes.iter())
             .filter_map(|pane| pane.reclaimed_notice_until)
             .min()
             .map(|until| until.saturating_duration_since(now))
@@ -10931,8 +11037,9 @@ impl App {
     fn tick_reclaimed_notices(&mut self, queue_handle: &QueueHandle<Self>) -> Result<()> {
         let now = Instant::now();
         let mut expired = false;
-        for pane in
-            std::iter::once(&mut self.panes.pane).chain(self.panes.inactive_panes.iter_mut())
+        for pane in std::iter::once(&mut self.panes.pane)
+            .chain(self.panes.inactive_panes.iter_mut())
+            .chain(self.panes.floating_panes.iter_mut())
         {
             expired |= pane.expire_reclaimed_notice(now);
         }
@@ -11578,7 +11685,7 @@ impl App {
                 return;
             }
             Some(ActionId::SearchScrollback) => {
-                self.input.sync_input.disengage();
+                self.disengage_sync_input();
                 self.input.input_generation = self.input.input_generation.saturating_add(1);
                 self.panes.pane.search.input = Some(new_search_editor());
                 self.panes.pane.search.matches.clear();
@@ -11668,14 +11775,14 @@ impl App {
                         &targets,
                     )
                 {
-                    input.forget(&mut self.input.terminal_keys);
+                    input.forget_held(&mut self.input.terminal_keys);
                     self.window_notice(INPUT_DROPPED_NOTICE);
                 }
                 return;
             }
-            self.input.sync_input.disengage();
+            self.disengage_sync_input();
             self.presentation.full_redraw = true;
-            input.forget(&mut self.input.terminal_keys);
+            input.forget_held(&mut self.input.terminal_keys);
             self.window_notice(INPUT_DROPPED_NOTICE);
             return;
         }
@@ -11692,7 +11799,7 @@ impl App {
         {
             self.queue_terminal_input(bytes);
             if self.input.terminal_input_saturated {
-                input.forget(&mut self.input.terminal_keys);
+                input.forget_held(&mut self.input.terminal_keys);
             }
         }
     }
@@ -11908,8 +12015,9 @@ impl App {
     /// size it gave a moment ago, as when a new tiled window opens beside
     /// it, was not the person's.
     fn cancel_pane_reclaims(&mut self) {
-        for pane in
-            std::iter::once(&mut self.panes.pane).chain(self.panes.inactive_panes.iter_mut())
+        for pane in std::iter::once(&mut self.panes.pane)
+            .chain(self.panes.inactive_panes.iter_mut())
+            .chain(self.panes.floating_panes.iter_mut())
         {
             Self::cancel_pane_reclaim(pane);
         }
@@ -12667,7 +12775,7 @@ impl App {
                     }
                 }
                 WindowTopologyUpdate::Access(update) => {
-                    if self.apply_access_update(update) {
+                    if self.apply_access_update(endpoint, update) {
                         self.presentation.full_redraw = true;
                         changed = true;
                     }
@@ -12872,7 +12980,12 @@ impl App {
         if let Some(snapshot) = self.panes.pane.snapshot.as_mut() {
             apply_theme(snapshot, theme);
         }
-        for pane in &mut self.panes.inactive_panes {
+        for pane in self
+            .panes
+            .inactive_panes
+            .iter_mut()
+            .chain(self.panes.floating_panes.iter_mut())
+        {
             if let Some(snapshot) = pane.snapshot.as_mut() {
                 apply_theme(snapshot, theme);
             }
@@ -12880,7 +12993,10 @@ impl App {
         for tab in self.tab_state.tabs.iter_mut() {
             if let Some(view) = tab.value.as_mut() {
                 let mut dirty = Vec::new();
-                for pane in std::iter::once(&mut view.pane).chain(view.inactive_panes.iter_mut()) {
+                for pane in std::iter::once(&mut view.pane)
+                    .chain(view.inactive_panes.iter_mut())
+                    .chain(view.floating_panes.iter_mut())
+                {
                     if let Some(snapshot) = pane.snapshot.as_mut() {
                         apply_theme(snapshot, theme);
                         dirty.push(snapshot.splint_id);
@@ -12898,7 +13014,12 @@ impl App {
         let mut drain = InactiveUpdateDrain::default();
         // The handoff banner speaks for the Window while a handoff holds it.
         let hold_on_disconnect = self.handoff.holds_window_on_disconnect();
-        for pane in &mut self.panes.inactive_panes {
+        for pane in self
+            .panes
+            .inactive_panes
+            .iter_mut()
+            .chain(self.panes.floating_panes.iter_mut())
+        {
             let mut pending = Vec::new();
             let mut disconnected = false;
             if let Some(updates) = &mut pane.updates {
@@ -12966,12 +13087,16 @@ impl App {
         let handoff_paused = self.handoff_paused();
         let hold_on_disconnect = self.handoff.holds_window_on_disconnect();
         let mut held_hidden_pane = false;
+        let mut hidden_chrome_changed = false;
         for tab in self.tab_state.tabs.iter_mut() {
             if let Some(view) = tab.value.as_mut() {
-                if view.drain_hidden_updates(&waker, theme, hold_on_disconnect)? {
-                    held_hidden_pane = true;
-                }
-                for pane in std::iter::once(&mut view.pane).chain(view.inactive_panes.iter_mut()) {
+                let hidden = view.drain_hidden_updates(&waker, theme, hold_on_disconnect)?;
+                held_hidden_pane |= hidden.held;
+                hidden_chrome_changed |= hidden.chrome_changed;
+                for pane in std::iter::once(&mut view.pane)
+                    .chain(view.inactive_panes.iter_mut())
+                    .chain(view.floating_panes.iter_mut())
+                {
                     let input_pending = terminal_input_pending_for(
                         &self.input.pending_terminal_input,
                         pane.commands.as_ref(),
@@ -12994,6 +13119,10 @@ impl App {
         if held_hidden_pane {
             self.handoff.hold(HeldFailure::PaneStream);
         }
+        if hidden_chrome_changed {
+            self.tab_state.tab_label_cache.clear();
+            self.presentation.full_redraw = true;
+        }
         if self.scheduling.exit {
             return Ok(());
         }
@@ -13003,8 +13132,9 @@ impl App {
         );
         Self::retry_pane_focus_report(&mut self.panes.pane, active_input_pending);
         Self::retry_pane_control_release(&mut self.panes.pane, active_input_pending);
-        for pane in
-            std::iter::once(&mut self.panes.pane).chain(self.panes.inactive_panes.iter_mut())
+        for pane in std::iter::once(&mut self.panes.pane)
+            .chain(self.panes.inactive_panes.iter_mut())
+            .chain(self.panes.floating_panes.iter_mut())
         {
             Self::retry_pane_reclaim_cancel(pane);
         }
@@ -13077,7 +13207,8 @@ impl App {
         if let Some(update) = inactive.theme.take() {
             retain_newest_theme(&mut next_theme, update);
         }
-        let mut visual_changed = topology_changed | inactive.changed | focused_stream_lost;
+        let mut visual_changed =
+            topology_changed | inactive.changed | focused_stream_lost | hidden_chrome_changed;
         let mut focused_visual_changed = topology_changed;
         let mut title_changed = false;
         let mut full_frame_reload = false;
@@ -13193,7 +13324,17 @@ impl App {
                     let content_changed = terminal_update_changes_visible_content(&update);
                     history_content_changed |= content_changed || image_sources.is_some();
                     let cursor_changed = update.cursor.is_some() || update.input_modes.is_some();
+                    let title_differs = update
+                        .title
+                        .as_ref()
+                        .is_some_and(|title| *title != current.title);
+                    let cwd_differs = update.cwd.as_ref().is_some_and(|cwd| *cwd != current.cwd);
                     title_changed |= update.title.is_some() || update.cwd.is_some();
+                    if title_differs || cwd_differs {
+                        self.tab_state.tab_label_cache.clear();
+                        self.presentation.full_redraw = true;
+                        visual_changed = true;
+                    }
                     if content_changed {
                         self.dirty_selection(self.panes.pane.selection);
                     }
@@ -13623,7 +13764,17 @@ impl App {
             self.surface.scale_120,
             &self.presentation.render_context,
         )?;
-        visual_changed |= rebuilt_inactive > 0;
+        let rebuilt_floating = rebuild_inactive_frames_with_context(
+            &mut self.panes.floating_panes,
+            &inactive.dirty_frames,
+            rebuild_all_inactive,
+            self.surface.scale_120,
+            &self.presentation.render_context,
+        )?;
+        visual_changed |= rebuilt_inactive > 0 || rebuilt_floating > 0;
+        if rebuilt_floating > 0 {
+            self.presentation.full_redraw = true;
+        }
         if rebuilt_inactive > 0 {
             self.panes
                 .dirty_inactive_panes
@@ -13631,7 +13782,7 @@ impl App {
         }
         if rebuild_all_inactive {
             self.presentation.full_redraw = true;
-        } else if rebuilt_inactive == 0 && inactive.changed {
+        } else if rebuilt_inactive == 0 && rebuilt_floating == 0 && inactive.changed {
             // Rare inactive metadata changes do not identify a terminal frame
             // region, so retain the conservative whole-window fallback.
             self.presentation.full_redraw = true;
@@ -13980,14 +14131,18 @@ impl App {
     }
 
     fn retry_pending_pane_resizes(&mut self) {
-        for pane in
-            std::iter::once(&mut self.panes.pane).chain(self.panes.inactive_panes.iter_mut())
+        for pane in std::iter::once(&mut self.panes.pane)
+            .chain(self.panes.inactive_panes.iter_mut())
+            .chain(self.panes.floating_panes.iter_mut())
         {
             Self::retry_pending_pane_resize(pane);
         }
         for tab in self.tab_state.tabs.iter_mut() {
             if let Some(view) = tab.value.as_mut() {
-                for pane in std::iter::once(&mut view.pane).chain(view.inactive_panes.iter_mut()) {
+                for pane in std::iter::once(&mut view.pane)
+                    .chain(view.inactive_panes.iter_mut())
+                    .chain(view.floating_panes.iter_mut())
+                {
                     Self::retry_pending_pane_resize(pane);
                 }
             }
@@ -14004,7 +14159,12 @@ impl App {
         let say = !self.handoff.holds_window_on_disconnect();
         let focused = self.panes.pane.retire_closed_commands(say);
         let mut shown = focused;
-        for pane in &mut self.panes.inactive_panes {
+        for pane in self
+            .panes
+            .inactive_panes
+            .iter_mut()
+            .chain(self.panes.floating_panes.iter_mut())
+        {
             shown |= pane.retire_closed_commands(say);
         }
         // The title may name the controller or a control transfer.
@@ -14017,7 +14177,10 @@ impl App {
         }
         for tab in self.tab_state.tabs.iter_mut() {
             if let Some(view) = tab.value.as_mut() {
-                for pane in std::iter::once(&mut view.pane).chain(view.inactive_panes.iter_mut()) {
+                for pane in std::iter::once(&mut view.pane)
+                    .chain(view.inactive_panes.iter_mut())
+                    .chain(view.floating_panes.iter_mut())
+                {
                     pane.retire_closed_commands(say);
                 }
             }
@@ -14034,11 +14197,13 @@ impl App {
     fn has_deferred_pane_command(&self) -> bool {
         std::iter::once(&self.panes.pane)
             .chain(self.panes.inactive_panes.iter())
+            .chain(self.panes.floating_panes.iter())
             .any(pane_command_retry_pending)
             || self.tab_state.tabs.iter().any(|tab| {
                 tab.value.as_ref().is_some_and(|view| {
                     std::iter::once(&view.pane)
                         .chain(view.inactive_panes.iter())
+                        .chain(view.floating_panes.iter())
                         .any(pane_command_retry_pending)
                 })
             })
@@ -14501,7 +14666,10 @@ impl App {
         let tab_layout = self.current_tab_strip_layout();
         let content_rect = self.content_rect();
         let content_buffer_rect = Self::buffer_rect(content_rect, self.surface.scale_120)?;
-        let active_key = self.tab_state.active_tab_key();
+        let active_key = self
+            .tab_state
+            .displayed_tab_key()
+            .unwrap_or_else(|| self.tab_state.active_tab_key());
         if let Some(layout) = &tab_layout {
             self.prepare_tab_strip_text(layout)?;
         }
@@ -14563,7 +14731,7 @@ impl App {
                 .map(|(id, ..)| id)
                 .collect();
             if targets.len() < 2 {
-                self.input.sync_input.disengage();
+                self.disengage_sync_input();
                 Vec::new()
             } else {
                 targets
@@ -14578,6 +14746,8 @@ impl App {
                 .primary_shortcut(ActionId::ToggleSyncInput);
             (!key.is_empty()).then(|| key.to_owned())
         };
+        #[cfg(feature = "gpu")]
+        let mut gpu_frame_requested = false;
         #[cfg(feature = "gpu")]
         if self.surface.backend.is_gpu()
             && self.presentation.capture.is_none()
@@ -14720,9 +14890,10 @@ impl App {
                 width,
                 height,
             )?;
-            if let Some(layout) = explorer_layout.as_ref() {
+            let gpu_explorer_working = if let Some(layout) = explorer_layout.as_ref() {
                 let rows = self.explorer.rows();
                 let agents = self.explorer.agent_rows();
+                let working = crate::renderer::lair_explorer_shows_working(layout, &rows, &agents);
                 paint_lair_explorer(
                     &mut self.presentation.explorer_text_cache,
                     &self.presentation.render_context,
@@ -14756,7 +14927,10 @@ impl App {
                     height,
                     layout,
                 )?;
-            }
+                working
+            } else {
+                false
+            };
             let gpu_sync_banner = Self::paint_sync_overlays_parts(
                 &mut self.presentation,
                 &sync_target_ids,
@@ -14912,12 +15086,26 @@ impl App {
                     self.input.keyboard_focused,
                 )?;
             }
+            if self.surface.background_effect_deferred_commit.is_none()
+                && self
+                    .surface
+                    .background_effect_reconcile_schedule
+                    .take_for_draw()
+            {
+                self.reconcile_background_effect(
+                    queue_handle,
+                    BackgroundEffectCommitMode::DeferToDraw,
+                )?;
+            }
             let requested_gpu_frame = !self.scheduling.frame_pending;
             if requested_gpu_frame {
-                self.surface
-                    .window
-                    .wl_surface()
-                    .frame(queue_handle, self.surface.window.wl_surface().clone());
+                if !self.scheduling.frame_callback_attached {
+                    self.surface
+                        .window
+                        .wl_surface()
+                        .frame(queue_handle, self.surface.window.wl_surface().clone());
+                    self.scheduling.frame_callback_attached = true;
+                }
                 self.scheduling.frame_pending = true;
             }
             let gpu_result = self.try_present_gpu_frame(
@@ -14935,6 +15123,7 @@ impl App {
             self.surface.gpu_overlay = gpu_overlay;
             match gpu_result {
                 features::GpuFrameResult::Presented => {
+                    self.scheduling.frame_callback_attached = false;
                     // No CPU backing was updated. Force a complete repaint on
                     // the next SHM frame, even if its dimensions are unchanged.
                     self.surface.backing.clear();
@@ -14944,6 +15133,7 @@ impl App {
                     self.presentation.painted_search_panel = None;
                     self.presentation.painted_sync_banner = gpu_sync_banner;
                     self.presentation.painted_remote_banner = gpu_remote_banner;
+                    self.tab_state.agent.explorer_working = gpu_explorer_working;
                     self.modal.command_palette_layout = command_palette_layout;
                     self.modal.dojo_prompt_layout = dojo_prompt_layout;
                     self.modal.tab_context_menu_layout = tab_context_menu_layout;
@@ -14963,6 +15153,16 @@ impl App {
                         let _ = mapped.send(());
                     }
                     self.complete_background_effect_draw_commit()?;
+                    if self
+                        .surface
+                        .background_effect_reconcile_schedule
+                        .take_for_draw()
+                    {
+                        self.reconcile_background_effect(
+                            queue_handle,
+                            BackgroundEffectCommitMode::Immediate,
+                        )?;
+                    }
                     return Ok(());
                 }
                 features::GpuFrameResult::RetryAfterReconfigure => {
@@ -14978,7 +15178,9 @@ impl App {
                     self.modal.session_picker_layout = picker_layout;
                     return Ok(());
                 }
-                features::GpuFrameResult::UseCpuShm => {}
+                features::GpuFrameResult::UseCpuShm => {
+                    gpu_frame_requested = requested_gpu_frame;
+                }
             }
         }
         let choice = choose_draw_buffer(self.surface.buffers.len(), |index| {
@@ -15002,6 +15204,10 @@ impl App {
             });
             self.surface.buffers.len() - 1
         } else {
+            #[cfg(feature = "gpu")]
+            if gpu_frame_requested {
+                self.scheduling.frame_pending = false;
+            }
             self.scheduling.redraw_pending = true;
             self.scheduling.terminal_redraw_pending = terminal_priority;
             return Ok(());
@@ -15950,10 +16156,11 @@ impl App {
         self.panes.pane.raster_dirty_rows.fill(false);
         self.panes.pane.surface_dirty_rows.fill(false);
         self.panes.pane.pending_scrolls.clear();
-        if self
-            .surface
-            .background_effect_reconcile_schedule
-            .take_for_draw()
+        if self.surface.background_effect_deferred_commit.is_none()
+            && self
+                .surface
+                .background_effect_reconcile_schedule
+                .take_for_draw()
         {
             self.reconcile_background_effect(
                 queue_handle,
@@ -15978,10 +16185,13 @@ impl App {
         });
         let requests_frame_callback = !self.scheduling.frame_pending;
         if requests_frame_callback {
-            self.surface
-                .window
-                .wl_surface()
-                .frame(queue_handle, self.surface.window.wl_surface().clone());
+            if !self.scheduling.frame_callback_attached {
+                self.surface
+                    .window
+                    .wl_surface()
+                    .frame(queue_handle, self.surface.window.wl_surface().clone());
+                self.scheduling.frame_callback_attached = true;
+            }
             self.scheduling.frame_pending = true;
         }
         self.surface.buffers[buffer_index]
@@ -15989,6 +16199,7 @@ impl App {
             .attach_to(self.surface.window.wl_surface())
             .context("attach SHM buffer")?;
         self.surface.window.commit();
+        self.scheduling.frame_callback_attached = false;
         // Move the submitted buffer and its stale-damage state together. The
         // next draw may use the previous submission, but never this one.
         self.surface.buffers.swap(0, buffer_index);
@@ -16042,7 +16253,12 @@ impl App {
         if self.panes.pane.trace_correlation.is_some() {
             self.panes.pane.clear_trace_correlation();
         }
-        for pane in &mut self.panes.inactive_panes {
+        for pane in self
+            .panes
+            .inactive_panes
+            .iter_mut()
+            .chain(self.panes.floating_panes.iter_mut())
+        {
             if pane.trace_correlation.is_some() {
                 pane.clear_trace_correlation();
             }
@@ -16053,6 +16269,13 @@ impl App {
         }
         self.modal.session_picker_layout = picker_layout;
         self.complete_background_effect_draw_commit()?;
+        if self
+            .surface
+            .background_effect_reconcile_schedule
+            .take_for_draw()
+        {
+            self.reconcile_background_effect(queue_handle, BackgroundEffectCommitMode::Immediate)?;
+        }
         let inject_graphical_input = self
             .scheduling
             .graphical_input_probe
@@ -18617,7 +18840,7 @@ mod tests {
             let held = view
                 .drain_hidden_updates(&waker, ResolvedTheme::default(), hold)
                 .unwrap();
-            assert_eq!(held, hold, "only a handoff's loss is reported as held");
+            assert_eq!(held.held, hold, "only a handoff's loss is reported as held");
             assert!(view.pane.commands.is_none());
             assert!(view.pane.updates.is_none());
             assert!(!view.pane.controller_active);
@@ -18627,6 +18850,102 @@ mod tests {
                 (!hold).then_some(display_lost_notice(false))
             );
         }
+    }
+
+    #[test]
+    fn hidden_tab_drain_reports_chrome_changes_for_title_cwd_and_progress_only() {
+        let (_event_loop, waker) = update_test_waker();
+        let splint = Splint::shell(PathBuf::from("/tmp"));
+        let splint_id = splint.id;
+        let (updates, update_receiver) = tokio::sync::mpsc::channel(8);
+        let (commands, _command_receiver) = tokio::sync::mpsc::channel(1);
+        let mut view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::Local,
+            WindowDojoIdentity {
+                topology_revision: TopologyRevision::new(1),
+                lair_id: LairId::new(),
+                dojo_id: DojoId::new(),
+                lair_name: "lair".to_owned(),
+                lair_retention: splinterm_core::LairRetention::Disposable,
+                dojo_name: "dojo".to_owned(),
+            },
+            LayoutNode::Leaf(splint),
+            vec![WindowPaneOptions {
+                snapshot: valid_snapshot(splint_id),
+                terminal_grid_limits: TerminalGridLimits::default(),
+                updates: update_receiver,
+                commands,
+                authority: AuthorityStatus::default(),
+                controlled: false,
+                image_sources: ImageContentLeaseSet::default(),
+            }],
+            splint_id,
+            ResolvedTheme::default(),
+            SCALE_DENOMINATOR,
+            &RenderContext::new(u16::MAX),
+        )
+        .unwrap();
+
+        // Cursor-only update does not change tab chrome.
+        updates
+            .try_send(WindowUpdate::Update {
+                update: TerminalUpdate {
+                    base_revision: 1,
+                    revision: 2,
+                    cursor: Some(splinterm_protocol::TerminalCursor {
+                        column: 1,
+                        row: 0,
+                        deferred_wrap: false,
+                    }),
+                    ..empty_update()
+                },
+                image_sources: None,
+                trace: None,
+            })
+            .unwrap();
+        let drain = view
+            .drain_hidden_updates(&waker, ResolvedTheme::default(), false)
+            .unwrap();
+        assert!(!drain.chrome_changed);
+
+        // Title-only update changes tab chrome.
+        updates
+            .try_send(WindowUpdate::Update {
+                update: TerminalUpdate {
+                    base_revision: 2,
+                    revision: 3,
+                    title: Some("building".to_owned()),
+                    ..empty_update()
+                },
+                image_sources: None,
+                trace: None,
+            })
+            .unwrap();
+        let drain = view
+            .drain_hidden_updates(&waker, ResolvedTheme::default(), false)
+            .unwrap();
+        assert!(drain.chrome_changed);
+
+        // Progress update changes tab chrome.
+        updates
+            .try_send(WindowUpdate::Update {
+                update: TerminalUpdate {
+                    base_revision: 3,
+                    revision: 4,
+                    progress: Some(splinterm_protocol::TerminalProgress {
+                        state: splinterm_protocol::TerminalProgressState::Normal,
+                        progress: Some(50),
+                    }),
+                    ..empty_update()
+                },
+                image_sources: None,
+                trace: None,
+            })
+            .unwrap();
+        let drain = view
+            .drain_hidden_updates(&waker, ResolvedTheme::default(), false)
+            .unwrap();
+        assert!(drain.chrome_changed);
     }
 
     /// A stream that only ended is lost. One that ended with word of an

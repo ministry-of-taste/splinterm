@@ -146,9 +146,9 @@
 //! required both generations to share, and a newer PTY helper must keep the
 //! helper interface. Matching the pinned rollback client snapshot instead
 //! needs an approved AGENTS.md §4.4 amendment first (Plan 0061 M3.10a
-//! review), so rollback does not pin it. Like every adopted daemon, the
-//! rollback daemon serves with handoff unavailable until it restarts (Plan
-//! 0061 D8).
+//! review), so rollback does not pin it. An adopted rollback daemon retains its
+//! verified rollback pair so a subsequent live upgrade can still proceed once a
+//! compatible candidate is installed.
 
 use std::{
     convert::Infallible,

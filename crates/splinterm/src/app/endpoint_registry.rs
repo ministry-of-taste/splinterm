@@ -365,6 +365,17 @@ pub(super) struct EndpointRegistry {
     pub(super) pending_profiles: HashMap<String, Vec<PendingRemoteTab>>,
     pub(super) notifications: Option<DesktopNotificationHub>,
     clipboard: splinterm::osc52::Osc52Hub,
+    /// Persistent per-secondary-endpoint FIFO forwarders wrapping updates with
+    /// `WindowTopologyUpdate::Endpoint` without reordering across operations.
+    /// Stores `(downstream_updates, endpoint_sender)` so a replaced downstream
+    /// channel gets a fresh forwarder rather than sending into a dropped channel.
+    update_senders: HashMap<
+        EndpointId,
+        (
+            mpsc::Sender<WindowTopologyUpdate>,
+            mpsc::Sender<WindowTopologyUpdate>,
+        ),
+    >,
     recovering: HashMap<EndpointId, RecoveringTabs>,
     recoveries: tokio::task::JoinSet<(RemoteRecovery, Result<()>)>,
 }
@@ -382,11 +393,35 @@ impl EndpointRegistry {
             primary,
             slots,
             clipboard,
+            update_senders: HashMap::new(),
             pending_profiles: HashMap::new(),
             recovering: HashMap::new(),
             recoveries: tokio::task::JoinSet::new(),
             notifications,
         }
+    }
+
+    /// Returns the persistent FIFO update sender for `endpoint`. Primary
+    /// endpoint updates go straight to `updates`; each secondary endpoint
+    /// reuses one forwarder task so sequential updates never overtake one another.
+    pub(super) fn update_sender_for(
+        &mut self,
+        endpoint: &EndpointId,
+        updates: &mpsc::Sender<WindowTopologyUpdate>,
+    ) -> mpsc::Sender<WindowTopologyUpdate> {
+        if endpoint == &self.primary {
+            return updates.clone();
+        }
+        if let Some((downstream, existing)) = self.update_senders.get(endpoint)
+            && downstream.same_channel(updates)
+            && !existing.is_closed()
+        {
+            return existing.clone();
+        }
+        let sender = endpoint_update_sender(updates, &self.primary, endpoint);
+        self.update_senders
+            .insert(endpoint.clone(), (updates.clone(), sender.clone()));
+        sender
     }
 
     pub(super) fn primary_slot_mut(&mut self) -> &mut EndpointSlot {
@@ -426,6 +461,13 @@ impl EndpointRegistry {
         // Keep the local launch factory available to Explorer, without polling it.
         self.slots
             .retain(|key, slot| slot.has_tabs() || (key.is_local() && key == &self.primary));
+        self.update_senders.retain(|endpoint, _| {
+            self.slots.contains_key(endpoint)
+                || self.recovering.contains_key(endpoint)
+                || endpoint
+                    .remote_profile()
+                    .is_some_and(|profile| self.pending_profiles.contains_key(profile))
+        });
     }
 
     /// Tab selection is local presentation state. An authentication failure
@@ -481,7 +523,7 @@ impl EndpointRegistry {
                 .is_ok();
         }
         for key in targets {
-            let destination = endpoint_update_sender(updates, &self.primary, &key.endpoint);
+            let destination = self.update_sender_for(&key.endpoint, updates);
             if self.remove_offline_tab(&key.endpoint, key.dojo_id) {
                 if !remove_frontend_tab(&destination, key.dojo_id).await {
                     return false;
@@ -679,8 +721,10 @@ impl EndpointRegistry {
             );
         }
         if !self.slots.contains_key(&endpoint) {
+            let slot_updates = self.update_sender_for(&endpoint, updates);
             let factory =
-                Self::connect_remote_profile(profile_name, &endpoint, config, updates).await?;
+                Self::connect_remote_profile(profile_name, &endpoint, config, &slot_updates)
+                    .await?;
             let factory = factory.with_window_clipboard(&self.clipboard);
             let mut connection = factory.connect().await?;
             let display_identity = factory.remote_display_identity(&connection);
@@ -693,7 +737,6 @@ impl EndpointRegistry {
                 image_cache,
                 self.notifications.clone(),
             );
-            let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
             finish_managed_window_open(
                 &slot.factory,
                 Some(&slot.observation_pool),
@@ -723,7 +766,7 @@ impl EndpointRegistry {
             return Ok(());
         }
 
-        let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
+        let slot_updates = self.update_sender_for(&endpoint, updates);
         let slot = self
             .slot_mut(&endpoint)
             .context("remote endpoint slot disappeared")?;
@@ -785,13 +828,14 @@ impl EndpointRegistry {
                 .tabs
                 .set_external_tab_count(self.total_tab_count());
         }
+        let slot_updates = self.update_sender_for(&endpoint, updates);
         let mut job = RemoteRecovery {
             clipboard: self.clipboard.clone(),
             endpoint: endpoint.clone(),
             pending,
             slot,
             notifications: self.notifications.clone(),
-            updates: endpoint_update_sender(updates, &self.primary, &endpoint),
+            updates: slot_updates,
         };
         let settings = settings.clone();
         let config = config.clone();
@@ -961,7 +1005,7 @@ impl EndpointRegistry {
             );
             self.slots.insert(key.clone(), slot);
         }
-        let destination = endpoint_update_sender(updates, &self.primary, &key);
+        let destination = self.update_sender_for(&key, updates);
         let local = self.slot_mut(&key).context("missing local endpoint")?;
         let mut owner = local.factory.connect().await?;
         let expected = owner.topology_revision().await?;
@@ -1050,6 +1094,7 @@ impl EndpointRegistry {
             .cloned()
             .collect();
         for endpoint in secondary_endpoints {
+            let slot_updates = self.update_sender_for(&endpoint, updates);
             let Some(slot) = self.slots.get_mut(&endpoint) else {
                 continue;
             };
@@ -1060,15 +1105,18 @@ impl EndpointRegistry {
                 slot.connection = None;
                 continue;
             };
+            if std::mem::take(&mut slot.state.agent_status_republish) {
+                slot.explorer_observation = ExplorerObservation::default();
+                slot.agent_status_observation = AgentStatusObservation::default();
+            }
             if slot.explorer_observation.observe(&snapshot)
-                && updates
+                && slot_updates
                     .send(WindowTopologyUpdate::LairExplorerInvalidated)
                     .await
                     .is_err()
             {
                 return false;
             }
-            let slot_updates = endpoint_update_sender(updates, &self.primary, &endpoint);
             if let Some(status) = slot
                 .agent_status_observation
                 .observe(&snapshot, &slot.state.tabs)
@@ -1076,6 +1124,11 @@ impl EndpointRegistry {
                     .send(WindowTopologyUpdate::AgentStatus(status))
                     .await
                     .is_err()
+            {
+                return false;
+            }
+            if slot.access.due(std::time::Instant::now())
+                && !slot.access.poll(connection, &slot_updates).await
             {
                 return false;
             }
@@ -1101,6 +1154,7 @@ impl EndpointRegistry {
     /// Gracefully shuts down all slots on Window exit.
     pub(super) async fn shutdown(mut self, window_closing: bool, config: &AppConfig) {
         self.recoveries.shutdown().await;
+        self.update_senders.clear();
         for (_, mut slot) in self.slots.drain() {
             if window_closing && let Some(connection) = slot.connection.as_mut() {
                 close_unused_tabs_on_exit(connection, config, &mut slot.state).await;

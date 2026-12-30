@@ -1,6 +1,6 @@
 //! Pure Window-local state for the optional Lair explorer.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use splinterm_core::{LairRetention, SplintId};
 
@@ -299,7 +299,7 @@ pub(crate) struct LairExplorerUi {
     agent_spinner: AgentSpinner,
     /// Which workspaces, Dojos, and Splints an agent can reach, is connected
     /// to, or asks for (ADR 0014). Shown in words in each row's status.
-    access_marks: AccessMarks,
+    access_marks: HashMap<EndpointId, AccessMarks>,
     /// `[explorer] row-lines=2`: Splint rows take a second line.
     two_line_rows: bool,
     /// The home directory a working directory is written relative to, as
@@ -330,7 +330,7 @@ impl Default for LairExplorerUi {
             agent_status_enabled: true,
             agent_glyphs: AgentGlyphs::default(),
             agent_spinner: AgentSpinner::STATIC,
-            access_marks: AccessMarks::default(),
+            access_marks: HashMap::new(),
             two_line_rows: false,
             home: explorer_home(false),
         }
@@ -511,48 +511,82 @@ impl LairExplorerUi {
         true
     }
 
-    /// Replaces the agent access marks; whether any row may change.
+    /// Replaces the local endpoint's agent access marks; whether any row may change.
+    #[cfg(test)]
     pub(crate) fn set_access_marks(&mut self, marks: AccessMarks) -> bool {
-        if self.access_marks == marks {
+        self.set_endpoint_access_marks(EndpointId::Local, marks)
+    }
+
+    /// Replaces one endpoint's agent access marks; whether any row may change.
+    pub(crate) fn set_endpoint_access_marks(
+        &mut self,
+        endpoint: EndpointId,
+        marks: AccessMarks,
+    ) -> bool {
+        if self.access_marks.get(&endpoint) == Some(&marks)
+            || (marks == AccessMarks::default() && !self.access_marks.contains_key(&endpoint))
+        {
             return false;
         }
-        self.access_marks = marks;
+        if marks == AccessMarks::default() {
+            self.access_marks.remove(&endpoint);
+        } else {
+            self.access_marks.insert(endpoint, marks);
+        }
         true
+    }
+
+    /// Drops cached agent access marks for an endpoint with no remaining tabs.
+    pub(crate) fn remove_endpoint_access_marks(&mut self, endpoint: &EndpointId) -> bool {
+        self.access_marks.remove(endpoint).is_some()
+    }
+
+    fn access_marks_for(&self, endpoint: &EndpointId) -> Option<&AccessMarks> {
+        self.access_marks.get(endpoint)
     }
 
     /// Whether a connected agent cannot reach a row: nothing covers it, any
     /// part of it, or (`above`) the Lair or Dojo it is in.
-    fn unreachable(&self, above: AccessReach, whole: AccessReach, part: AccessReach) -> bool {
-        self.access_marks.agent_connected() && above.max(whole).max(part) == AccessReach::None
+    fn unreachable(
+        marks: Option<&AccessMarks>,
+        above: AccessReach,
+        whole: AccessReach,
+        part: AccessReach,
+    ) -> bool {
+        marks.is_some_and(AccessMarks::agent_connected)
+            && above.max(whole).max(part) == AccessReach::None
     }
 
     fn lair_whole(
-        &self,
+        marks: Option<&AccessMarks>,
         lair: &crate::navigation_projection::NavigationExplorerLair,
     ) -> AccessReach {
-        match lair.id {
-            NavigationNodeId::Lair(lair_id) => self.access_marks.lair(lair_id),
+        match (marks, lair.id) {
+            (Some(marks), NavigationNodeId::Lair(lair_id)) => marks.lair(lair_id),
             _ => AccessReach::None,
         }
     }
 
-    fn splint_reach(&self, splint: &NavigationExplorerSplint) -> AccessReach {
-        match splint.id {
-            NavigationNodeId::Splint { splint_id, .. } => self.access_marks.splint(splint_id),
+    fn splint_reach(marks: Option<&AccessMarks>, splint: &NavigationExplorerSplint) -> AccessReach {
+        match (marks, splint.id) {
+            (Some(marks), NavigationNodeId::Splint { splint_id, .. }) => marks.splint(splint_id),
             _ => AccessReach::None,
         }
     }
 
     /// How far an agent reaches the whole Dojo, and some Splint in it.
-    fn dojo_reach(&self, dojo: &NavigationExplorerDojo) -> (AccessReach, AccessReach) {
-        let whole = match dojo.id {
-            NavigationNodeId::Dojo { dojo_id, .. } => self.access_marks.dojo(dojo_id),
+    fn dojo_reach(
+        marks: Option<&AccessMarks>,
+        dojo: &NavigationExplorerDojo,
+    ) -> (AccessReach, AccessReach) {
+        let whole = match (marks, dojo.id) {
+            (Some(marks), NavigationNodeId::Dojo { dojo_id, .. }) => marks.dojo(dojo_id),
             _ => AccessReach::None,
         };
         let part = dojo
             .splints
             .iter()
-            .map(|splint| self.splint_reach(splint))
+            .map(|splint| Self::splint_reach(marks, splint))
             .max()
             .unwrap_or_default();
         (whole, part)
@@ -561,26 +595,25 @@ impl LairExplorerUi {
     /// How far an agent reaches the whole Lair and some part of it, and how
     /// many agents are asking for access to it.
     fn lair_reach(
-        &self,
+        marks: Option<&AccessMarks>,
         lair: &crate::navigation_projection::NavigationExplorerLair,
     ) -> (AccessReach, AccessReach, u32) {
         let NavigationNodeId::Lair(lair_id) = lair.id else {
+            return (AccessReach::None, AccessReach::None, 0);
+        };
+        let Some(marks) = marks else {
             return (AccessReach::None, AccessReach::None, 0);
         };
         let part = lair
             .dojos
             .iter()
             .map(|dojo| {
-                let (whole, part) = self.dojo_reach(dojo);
+                let (whole, part) = Self::dojo_reach(Some(marks), dojo);
                 whole.max(part)
             })
             .max()
             .unwrap_or_default();
-        (
-            self.access_marks.lair(lair_id),
-            part,
-            self.access_marks.waiting(lair_id),
-        )
+        (marks.lair(lair_id), part, marks.waiting(lair_id))
     }
 
     /// Icons, or ASCII when the embedded icon face is unavailable.
@@ -1160,40 +1193,69 @@ impl LairExplorerUi {
                 continue;
             }
             let lair_expanded = self.expanded.contains(&lair.id);
-            let aggregate = AgentAggregate::from_statuses(
-                lair.dojos
-                    .iter()
-                    .flat_map(|dojo| &dojo.splints)
-                    .filter_map(|splint| splint.agent_status.as_ref()),
-            );
-            let (whole, part, waiting) = self.lair_reach(lair);
-            let unreachable = self.unreachable(AccessReach::None, whole, part);
-            let accessible_status = with_access_mark(
-                row_mark_text(whole, part, waiting, unreachable),
-                format!(
-                    "{} · {}{}",
-                    lifecycle_label(lair.lifecycle()),
-                    retention_label(lair.retention),
-                    self.aggregate_suffix(&aggregate)
-                ),
-            );
-            let status = brief_status([
-                waiting_brief(waiting),
-                self.aggregate_brief(&aggregate),
-                lifecycle_brief(lair.lifecycle()),
-                retention_brief(lair.retention),
-                row_mark_text(whole, part, 0, unreachable).map(|text| lower_first(&text)),
-            ]);
-            // A rail row switches to its Lair, or expands the tree where
-            // nothing opens at once, so it waits only while its switch is
-            // pending. A refresh, which disables every Dojo for a moment,
-            // does not dim it.
-            let rail_pending = self.collapsed
-                && self
-                    .pending
-                    .is_some_and(|pending| lair_node(pending.id()) == lair.id);
-            let enabled = !rail_pending;
-            rows.push(LairExplorerRow {
+            let marks = self.access_marks_for(Self::lair_endpoint(view, ordinal));
+            let (row, whole) = self.lair_row(ordinal, lair, marks, lair_expanded);
+            rows.push(row);
+            if self.collapsed || (!lair_expanded && !searching) {
+                continue;
+            }
+            for dojo in &lair.dojos {
+                self.push_dojo_rows(
+                    &mut rows,
+                    dojo,
+                    marks,
+                    whole,
+                    searching,
+                    lair_matches,
+                    &query,
+                );
+            }
+        }
+        rows
+    }
+
+    fn lair_row(
+        &self,
+        ordinal: usize,
+        lair: &NavigationExplorerLair,
+        marks: Option<&AccessMarks>,
+        lair_expanded: bool,
+    ) -> (LairExplorerRow, AccessReach) {
+        let aggregate = AgentAggregate::from_statuses(
+            lair.dojos
+                .iter()
+                .flat_map(|dojo| &dojo.splints)
+                .filter_map(|splint| splint.agent_status.as_ref()),
+        );
+        let (whole, part, waiting) = Self::lair_reach(marks, lair);
+        let unreachable = Self::unreachable(marks, AccessReach::None, whole, part);
+        let accessible_status = with_access_mark(
+            row_mark_text(whole, part, waiting, unreachable),
+            format!(
+                "{} · {}{}",
+                lifecycle_label(lair.lifecycle()),
+                retention_label(lair.retention),
+                self.aggregate_suffix(&aggregate)
+            ),
+        );
+        let status = brief_status([
+            waiting_brief(waiting),
+            self.aggregate_brief(&aggregate),
+            lifecycle_brief(lair.lifecycle()),
+            retention_brief(lair.retention),
+            row_mark_text(whole, part, 0, unreachable).map(|text| lower_first(&text)),
+        ]);
+        // A rail row switches to its Lair, or expands the tree where
+        // nothing opens at once, so it waits only while its switch is
+        // pending. A refresh, which disables every Dojo for a moment,
+        // does not dim it.
+        let rail_pending = self.collapsed
+            && self
+                .pending
+                .is_some_and(|pending| lair_node(pending.id()) == lair.id);
+        let enabled = !rail_pending;
+        (
+            LairExplorerRow {
                 id: lair.id,
                 kind: LairExplorerRowKind::Lair,
                 label: lair.label.clone(),
@@ -1217,23 +1279,34 @@ impl LairExplorerUi {
                 enabled,
                 pending: rail_pending,
                 detail: None,
-            });
-            if self.collapsed || (!lair_expanded && !searching) {
-                continue;
+            },
+            whole,
+        )
+    }
+
+    fn lair_endpoint(view: &NavigationExplorerView, ordinal: usize) -> &EndpointId {
+        let mut offset = 0usize;
+        for section in &view.sections {
+            let end = offset.saturating_add(section.lair_ids.len());
+            if ordinal < end {
+                return &section.endpoint;
             }
-            for dojo in &lair.dojos {
-                self.push_dojo_rows(&mut rows, dojo, whole, searching, lair_matches, &query);
-            }
+            offset = end;
         }
-        rows
+        &view.endpoint
     }
 
     /// The Dojo row and its Splint rows; `above` is how far an agent reaches
     /// the Lair.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "row projection threads scoped access marks alongside query and search state"
+    )]
     fn push_dojo_rows(
         &self,
         rows: &mut Vec<LairExplorerRow>,
         dojo: &NavigationExplorerDojo,
+        marks: Option<&AccessMarks>,
         above: AccessReach,
         searching: bool,
         lair_matches: bool,
@@ -1263,8 +1336,8 @@ impl LairExplorerUi {
                 .filter_map(|splint| splint.agent_status.as_ref()),
         );
         let base = format!("{} · {attachment}", lifecycle_label(dojo.lifecycle()));
-        let (whole, part) = self.dojo_reach(dojo);
-        let unreachable = self.unreachable(above, whole, part);
+        let (whole, part) = Self::dojo_reach(marks, dojo);
+        let unreachable = Self::unreachable(marks, above, whole, part);
         let accessible_status = with_access_mark(
             row_mark_text(whole, part, 0, unreachable),
             row_status(
@@ -1315,12 +1388,17 @@ impl LairExplorerUi {
             if searching && !lair_matches && !dojo_matches && !self.splint_matches(splint, query) {
                 continue;
             }
-            rows.push(self.splint_row(splint, above.max(whole)));
+            rows.push(self.splint_row(splint, marks, above.max(whole)));
         }
     }
 
     /// A Splint row; `above` is how far an agent reaches its Lair or Dojo.
-    fn splint_row(&self, splint: &NavigationExplorerSplint, above: AccessReach) -> LairExplorerRow {
+    fn splint_row(
+        &self,
+        splint: &NavigationExplorerSplint,
+        marks: Option<&AccessMarks>,
+        above: AccessReach,
+    ) -> LairExplorerRow {
         let (enabled, blocker) = availability(splint.target.capability.availability);
         let state = format!(
             "{}{}",
@@ -1330,8 +1408,8 @@ impl LairExplorerUi {
         let pending = self
             .pending
             .is_some_and(|pending| pending.id() == splint.id);
-        let reach = self.splint_reach(splint);
-        let unreachable = self.unreachable(above, reach, AccessReach::None);
+        let reach = Self::splint_reach(marks, splint);
+        let unreachable = Self::unreachable(marks, above, reach, AccessReach::None);
         let detail = self.splint_detail(splint);
         let mut accessible_status = with_access_mark(
             row_mark_text(reach, AccessReach::None, 0, unreachable),
@@ -1410,15 +1488,16 @@ impl LairExplorerUi {
             return Vec::new();
         };
         let mut agents = Vec::new();
-        for lair in &view.lairs {
+        for (ordinal, lair) in view.lairs.iter().enumerate() {
+            let marks = self.access_marks_for(Self::lair_endpoint(view, ordinal));
             for dojo in &lair.dojos {
                 for splint in &dojo.splints {
                     let Some(status) = &splint.agent_status else {
                         continue;
                     };
                     let location = format!("{} / {}", lair.label, dojo.label);
-                    let above = self.lair_whole(lair).max(self.dojo_reach(dojo).0);
-                    let mut row = self.splint_row(splint, above);
+                    let above = Self::lair_whole(marks, lair).max(Self::dojo_reach(marks, dojo).0);
+                    let mut row = self.splint_row(splint, marks, above);
                     row.level = 1;
                     row.accessible_status = format!("{location} · {}", row.accessible_status);
                     agents.push((
@@ -4411,5 +4490,61 @@ pub(super) mod tests {
         assert!(explorer.set_two_line_rows(true));
         assert_eq!(detail_of(&mut explorer)[3].1, directory);
         assert!(!LairExplorerUi::new(false, false).two_line_rows());
+    }
+
+    #[test]
+    fn access_marks_are_isolated_per_endpoint_in_merged_explorer_views() {
+        use crate::frontend::agent_access::{AccessSnapshot, tests::entry};
+        use splinterm_protocol::{AccessEntryKey, AccessEntryKind, RememberedStoreStatus};
+
+        let local_view = view();
+        let mut remote_view = local_view.clone();
+        let remote = EndpointId::remote("box").unwrap();
+        remote_view.endpoint = remote.clone();
+        remote_view.lairs[0].label = "Remote: box · work".to_owned();
+        remote_view.lairs[1].label = "Remote: box · notes".to_owned();
+        let NavigationNodeId::Lair(shared_work_id) = local_view.lairs[0].id else {
+            unreachable!()
+        };
+
+        let merged = NavigationExplorerView::merge_endpoints(vec![local_view, remote_view])
+            .expect("merged view");
+        let mut explorer = LairExplorerUi::default();
+        explorer.set_filter(LairExplorerFilter::All);
+        explorer.set_view(merged);
+
+        let mut grant = entry(
+            AccessEntryKey::Grant { grant_id: 7 },
+            AccessEntryKind::Once,
+            shared_work_id,
+        );
+        grant.connections = 1;
+        let mut snapshot = AccessSnapshot::new(3, RememberedStoreStatus::Available);
+        snapshot.entries = vec![grant];
+        assert!(
+            explorer
+                .set_endpoint_access_marks(remote.clone(), AccessMarks::from_snapshot(&snapshot),)
+        );
+
+        let rows = explorer.rows();
+        let local_work = rows.iter().find(|r| r.label == "work").unwrap();
+        let remote_work = rows
+            .iter()
+            .find(|r| r.label == "Remote: box · work")
+            .unwrap();
+        let remote_notes = rows
+            .iter()
+            .find(|r| r.label == "Remote: box · notes")
+            .unwrap();
+        assert_eq!(
+            local_work.access, None,
+            "remote access marks must not bleed onto a colliding Local LairId"
+        );
+        assert_eq!(remote_work.access, Some(LairExplorerAccess::Connected));
+        assert_eq!(remote_notes.access, Some(LairExplorerAccess::Unreachable));
+
+        assert!(explorer.remove_endpoint_access_marks(&remote));
+        let cleared = explorer.rows();
+        assert!(cleared.iter().all(|row| row.access.is_none()));
     }
 }

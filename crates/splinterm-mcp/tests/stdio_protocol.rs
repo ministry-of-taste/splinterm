@@ -8616,17 +8616,19 @@ fn layout_surgery_and_floating_splints_preserve_preflight_and_incarnation_guards
                 },
                 (
                     13,
-                    Request::AddFloatingSplint {
+                    Request::AddFloatingSplintAutomation {
                         expected_topology_revision,
                         dojo_id: requested,
                         visible: true,
                         rect,
+                        launch,
                         title,
-                        ..
                     },
                 ) if expected_topology_revision == TopologyRevision::new(16)
                     && requested == dojo_id
                     && rect == floating_rect
+                    && launch.cwd.is_none()
+                    && launch.argv.is_empty()
                     && title.as_deref() == Some("scratch") =>
                 {
                     Response::SplintStarted {
@@ -8820,6 +8822,159 @@ fn layout_surgery_and_floating_splints_preserve_preflight_and_incarnation_guards
     code.close_input();
     assert!(code.wait().success());
 
+    fake.join().unwrap();
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies stale-incarnation rejection across all four MCP relaunch and restore tools"
+)]
+fn restore_and_relaunch_reject_unchanged_incarnation() {
+    let (directory, socket) = isolated_socket("mcp-restore-stale-incarnation");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let lair_id: LairId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77201".parse().unwrap();
+    let dojo_id: DojoId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77202".parse().unwrap();
+    let splint_id: SplintId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77203".parse().unwrap();
+
+    let fake = thread::spawn(move || {
+        let prep_single = || MutationPreparation {
+            topology_revision: TopologyRevision::new(10),
+            lair_id: Some(lair_id),
+            dojo_id: Some(dojo_id),
+            splint_id: Some(splint_id),
+            incarnation: Some(5),
+            targets: Vec::new(),
+        };
+        let prep_dojo = || MutationPreparation {
+            topology_revision: TopologyRevision::new(10),
+            lair_id: Some(lair_id),
+            dojo_id: Some(dojo_id),
+            splint_id: None,
+            incarnation: None,
+            targets: vec![MutationTarget {
+                lair_id,
+                dojo_id,
+                splint_id,
+                incarnation: 5,
+            }],
+        };
+        let prep_lair = || MutationPreparation {
+            topology_revision: TopologyRevision::new(10),
+            lair_id: Some(lair_id),
+            dojo_id: None,
+            splint_id: None,
+            incarnation: None,
+            targets: vec![MutationTarget {
+                lair_id,
+                dojo_id,
+                splint_id,
+                incarnation: 5,
+            }],
+        };
+        for tool_idx in 0..4 {
+            let mut stream = accept_automation(&listener);
+            for sub in 0..2 {
+                let step = tool_idx * 2 + sub;
+                let ClientFrame::Request {
+                    request_id,
+                    request,
+                    ..
+                } = read_private_frame::<ClientFrame>(&mut stream)
+                else {
+                    panic!("expected request at step {step}");
+                };
+                let result = match (step, request) {
+                    (
+                        0,
+                        Request::PrepareMutation {
+                            mutation: MutationPreflight::RelaunchSplint { .. },
+                        },
+                    )
+                    | (
+                        2,
+                        Request::PrepareMutation {
+                            mutation: MutationPreflight::RestoreSplint { .. },
+                        },
+                    ) => Response::MutationPrepared {
+                        preparation: prep_single(),
+                    },
+                    (1, Request::RelaunchSplintAutomation { .. }) => Response::SplintStarted {
+                        splint_id,
+                        incarnation: 5,
+                        topology_revision: TopologyRevision::new(10),
+                    },
+                    (3, Request::RestoreSplint { .. })
+                    | (5, Request::RestoreDojo { .. })
+                    | (7, Request::RestoreLair { .. }) => Response::RestoreCompleted {
+                        topology_revision: TopologyRevision::new(10),
+                        results: vec![splinterm_protocol::RestoreLeafResult {
+                            splint_id,
+                            incarnation: Some(5),
+                            error: None,
+                        }],
+                    },
+                    (
+                        4,
+                        Request::PrepareMutation {
+                            mutation: MutationPreflight::RestoreDojo { .. },
+                        },
+                    ) => Response::MutationPrepared {
+                        preparation: prep_dojo(),
+                    },
+                    (
+                        6,
+                        Request::PrepareMutation {
+                            mutation: MutationPreflight::RestoreLair { .. },
+                        },
+                    ) => Response::MutationPrepared {
+                        preparation: prep_lair(),
+                    },
+                    other => panic!("unexpected step {step}: {other:?}"),
+                };
+                write_private_frame(&mut stream, &ServerFrame::Response { request_id, result });
+            }
+        }
+    });
+
+    let mut server = Harness::spawn_with_socket(&socket, None);
+    server.initialize();
+    server.initialized();
+    for (id, tool, args) in [
+        (
+            10,
+            "splinterm.relaunch_splint",
+            json!({"splint_id": splint_id.to_string(), "argv": ["sh"]}),
+        ),
+        (
+            11,
+            "splinterm.restore_splint",
+            json!({"splint_id": splint_id.to_string()}),
+        ),
+        (
+            12,
+            "splinterm.restore_dojo",
+            json!({"dojo_id": dojo_id.to_string()}),
+        ),
+        (
+            13,
+            "splinterm.restore_lair",
+            json!({"lair_id": lair_id.to_string()}),
+        ),
+    ] {
+        let reply = call_tool(&mut server, id, tool, args);
+        assert_eq!(
+            reply["isError"], true,
+            "{tool} must reject unchanged incarnation 5: {reply}"
+        );
+        assert_eq!(
+            reply["structuredContent"]["error"]["code"], "internal",
+            "{tool} must fail response validation (not schema validation): {reply}"
+        );
+    }
+    server.close_input();
+    assert!(server.wait().success());
     fake.join().unwrap();
     fs::remove_dir_all(directory).unwrap();
 }

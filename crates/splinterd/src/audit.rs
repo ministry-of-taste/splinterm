@@ -166,7 +166,9 @@ pub const fn operation_for_request(request: &Request) -> AuditOperation {
         Request::EqualizeDojo { .. } => AuditOperation::EqualizeDojo,
         Request::BreakSplintToDojo { .. } => AuditOperation::BreakSplintToDojo,
         Request::JoinSplintIntoDojo { .. } => AuditOperation::JoinSplintIntoDojo,
-        Request::AddFloatingSplint { .. } => AuditOperation::AddFloatingSplint,
+        Request::AddFloatingSplint { .. } | Request::AddFloatingSplintAutomation { .. } => {
+            AuditOperation::AddFloatingSplint
+        }
         Request::ToggleFloatingSplint { .. } => AuditOperation::ToggleFloatingSplint,
         Request::SetFloatingSplintRect { .. } => AuditOperation::SetFloatingSplintRect,
         Request::CloseFloatingSplint { .. } => AuditOperation::CloseFloatingSplint,

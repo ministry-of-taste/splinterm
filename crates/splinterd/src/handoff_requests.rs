@@ -31,9 +31,9 @@
 //!
 //! Support is not the whole answer. The dry-run report also names, and
 //! `Execute` is refused before the gate for, open transient Lairs (D1), a
-//! daemon that is not an installed package build, and one without a
-//! retained rollback pair, which includes every daemon that was itself
-//! started by a live handoff (D8).
+//! daemon that is not an installed package build, one without a retained
+//! rollback pair, or a daemon with unverified required workload scopes after
+//! an in-process failed-exec resume.
 //!
 //! The test-only `vm-acceptance-live-handoff` feature (Plan 0061 M3.17,
 //! operator-approved 2026-10-19) treats window continuity as ready for a
@@ -269,12 +269,13 @@ impl RollbackAuthority {
     pub(crate) fn from_adopted(
         retained: Option<RetainedRollbackExecutables>,
         install_prefix: &InstallPrefix,
+        rollback: bool,
     ) -> Self {
         let Some(executables) = retained else {
             warn!("adopted daemon has no retained executable pair for chained handoff");
             return Self::Unavailable;
         };
-        match RollbackHandoffAuthority::from_adopted(executables, install_prefix) {
+        match RollbackHandoffAuthority::from_adopted(executables, install_prefix, rollback) {
             Ok(authority) => Self::Retained {
                 authority: Box::new(authority),
             },
@@ -375,6 +376,7 @@ pub(crate) fn handoff_report(
     topology: &Topology,
     live_splints: usize,
     rollback: &RollbackAuthority,
+    unverified_workload_scopes: bool,
 ) -> Result<HandoffReport, ProtocolError> {
     let unavailable =
         || ProtocolError::new(ErrorCode::Internal, "daemon build identity is unavailable");
@@ -386,7 +388,7 @@ pub(crate) fn handoff_report(
         provenance: wire_provenance(provenance.kind),
     };
     let support = live_handoff_support(build.provenance);
-    let report = report_from(
+    let mut report = report_from(
         daemon_generation,
         build,
         running.capabilities,
@@ -395,6 +397,15 @@ pub(crate) fn handoff_report(
         rollback,
         support,
     );
+    if unverified_workload_scopes
+        && !report
+            .blocking_reasons
+            .contains(&HandoffBlockingReason::Unsupported)
+    {
+        report
+            .blocking_reasons
+            .push(HandoffBlockingReason::Unsupported);
+    }
     report.validate().map_err(|_| unavailable())?;
     Ok(report)
 }
@@ -949,7 +960,7 @@ mod tests {
                 InstallPrefix::from_directory(&dir)
             })
             .unwrap();
-        let unavailable = RollbackAuthority::from_adopted(None, &prefix);
+        let unavailable = RollbackAuthority::from_adopted(None, &prefix, false);
         assert!(unavailable.retained().is_none());
         assert_eq!(
             unavailable.prepare_forward().err(),
@@ -982,6 +993,7 @@ mod tests {
             &Topology::new(),
             0,
             &RollbackAuthority::NotPackaged,
+            false,
         )
         .unwrap();
         assert_eq!(report.build.version, env!("CARGO_PKG_VERSION"));
@@ -1114,5 +1126,37 @@ mod tests {
             assert_eq!(error.message, message);
             assert_eq!(error.handoff_blocking_reasons, reasons);
         }
+    }
+
+    #[test]
+    fn unverified_workload_scopes_block_handoff_report_without_violating_validation() {
+        let topology = Topology::new();
+        let report = report_from(
+            FRESH_DAEMON_GENERATION,
+            build(),
+            capabilities(),
+            &topology,
+            1,
+            &RollbackAuthority::Unavailable,
+            live_handoff_support(HandoffBuildProvenance::LocalCommittedHead),
+        );
+        report.validate().unwrap();
+        let blocked = handoff_report(
+            FRESH_DAEMON_GENERATION,
+            &topology,
+            1,
+            &RollbackAuthority::Unavailable,
+            true,
+        )
+        .unwrap();
+        blocked.validate().unwrap();
+        assert!(!blocked.blocking_reasons.is_empty());
+        assert!(
+            blocked
+                .blocking_reasons
+                .contains(&HandoffBlockingReason::Unsupported),
+            "unverified workload scopes must report Unsupported: {:?}",
+            blocked.blocking_reasons
+        );
     }
 }

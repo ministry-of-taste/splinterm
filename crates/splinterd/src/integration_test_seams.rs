@@ -85,7 +85,7 @@ const fn salt_cells() -> [AtomicU8; SALT_CELLS] {
 static BUILD_SALT: [AtomicU8; SALT_CELLS] = salt_cells();
 
 /// The salt this image carries; all zero unless a test patched its file.
-fn build_salt() -> [u8; BUILD_SALT_BYTES] {
+pub(crate) fn build_salt() -> [u8; BUILD_SALT_BYTES] {
     let mut salt = [0; BUILD_SALT_BYTES];
     for (byte, cell) in salt.iter_mut().zip(&BUILD_SALT[MARKER_BYTES..]) {
         *byte = cell.load(Ordering::Relaxed);

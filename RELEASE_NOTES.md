@@ -23,8 +23,8 @@ for the upgrade.
   before using `splinterm upgrade --now`. Keep the running Nix generation
   available until the upgrade completes.
 
-See the [upgrade guide](docs/packaging.md#upgrading-to-040) for the restart
-boundary and [NixOS instructions](docs/nixos.md#executable-identity-and-upgrades)
+See the [upgrade guide](https://github.com/ministry-of-taste/splinterm/blob/v0.4.0/docs/packaging.md#upgrading-to-040) for the restart
+boundary and [NixOS instructions](https://github.com/ministry-of-taste/splinterm/blob/v0.4.0/docs/nixos.md#executable-identity-and-upgrades)
 for trusted profile selection.
 
 ## Work across machines
@@ -75,5 +75,5 @@ CPU rendering throughout. Bar templates and a titlebar fallback are also
 available.
 
 Source packaging now covers additional architectures and includes Fedora and
-Debian recipes. See [product status](docs/status.md#upcoming-040-development-status)
+Debian recipes. See [product status](https://github.com/ministry-of-taste/splinterm/blob/v0.4.0/docs/status.md#upcoming-040-development-status)
 for the platforms and graphical checks still awaiting acceptance.

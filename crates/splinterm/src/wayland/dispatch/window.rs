@@ -54,6 +54,7 @@ impl CompositorHandler for App {
     ) {
         if surface == self.surface.window.wl_surface() {
             self.scheduling.frame_pending = false;
+            self.scheduling.frame_callback_attached = false;
             if let Some(trace) = self.scheduling.pending_frame_trace.take() {
                 let callback_monotonic_raw_ns = monotonic_raw_ns();
                 emit_perf_trace_at(

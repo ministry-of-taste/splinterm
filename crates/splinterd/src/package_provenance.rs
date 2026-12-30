@@ -500,6 +500,65 @@ pub struct ValidatedPackageProvenance {
     build_salt: RecordBuildSalt,
 }
 
+impl ValidatedPackageProvenance {
+    /// Re-establishes validated provenance for a distribution rollback pair
+    /// whose on-disk provenance record was overwritten in place by the forward
+    /// package before the rollback occurred.
+    ///
+    /// Only non-Nix distribution builds (`LocalCommittedHead` / `ReleaseCandidate`)
+    /// are admitted here; Nix store outputs keep an immutable provenance file in
+    /// each generation's store output and must load it from disk.
+    ///
+    /// # Errors
+    /// Rejects unpackaged or Nix-store builds, mismatched snapshots, or any
+    /// mismatch against the running binary's compiled build metadata.
+    pub(crate) fn from_adopted_rollback(
+        source_path: PathBuf,
+        pair: &SealedExecutablePair,
+        preflight: ExecutablePairPreflight,
+        compiled: CompiledBuildProvenance,
+    ) -> Result<Self, PackageProvenanceError> {
+        if !matches!(
+            compiled.kind,
+            BuildProvenanceKind::LocalCommittedHead | BuildProvenanceKind::ReleaseCandidate
+        ) {
+            return Err(PackageProvenanceError::LocationMismatch);
+        }
+        let expected_snapshots = ExecutablePairBinding::from_snapshots(pair);
+        if preflight.snapshots != expected_snapshots
+            || preflight.pair_build_identity != compiled.pair_build_identity
+            || parse_build_version(compiled.build_version)? != preflight.pair_build_version
+        {
+            return Err(PackageProvenanceError::BuildMismatch);
+        }
+        #[cfg(feature = "integration-test")]
+        let build_salt = crate::integration_test_seams::build_salt();
+        #[cfg(not(feature = "integration-test"))]
+        let build_salt = ();
+        let derived = recorded_pair_build_identity(
+            compiled.source_commit,
+            compiled.kind,
+            compiled.build_version,
+            preflight.capabilities,
+            build_salt,
+        )?;
+        if derived != compiled.pair_build_identity {
+            return Err(PackageProvenanceError::BuildMismatch);
+        }
+        Ok(Self {
+            source_path,
+            source_commit: compiled.source_commit.to_owned(),
+            kind: compiled.kind,
+            build_version: compiled.build_version.to_owned(),
+            pair_build_identity: compiled.pair_build_identity,
+            daemon_sha256: pair.daemon().source().sha256,
+            client_sha256: pair.client().source().sha256,
+            snapshots: expected_snapshots,
+            build_salt,
+        })
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PackageProvenanceError {
     #[error("package provenance path is not a bounded canonical absolute path")]
@@ -1310,6 +1369,68 @@ mod tests {
             assert_eq!(compiled.source_commit, ZERO_COMMIT);
         } else {
             assert_ne!(compiled.source_commit, ZERO_COMMIT);
+        }
+    }
+
+    #[test]
+    fn from_adopted_rollback_admits_non_nix_packaged_and_rejects_nix_and_unpackaged() {
+        let fixture = Fixture::new();
+        let pair = fixture.snapshots.rollback();
+        let caps = capabilities();
+        let commit = "1234567890abcdef1234567890abcdef12345678";
+        let version = "0.4.0";
+
+        let make_inputs = |kind: BuildProvenanceKind| {
+            #[cfg(feature = "integration-test")]
+            let salt = crate::integration_test_seams::build_salt();
+            #[cfg(not(feature = "integration-test"))]
+            let salt = ();
+            let identity = recorded_pair_build_identity(commit, kind, version, caps, salt).unwrap();
+            let preflight = crate::handoff_compatibility::ExecutablePairPreflight {
+                pair_build_identity: identity,
+                pair_build_version: parse_build_version(version).unwrap(),
+                capabilities: caps,
+                snapshots: ExecutablePairBinding::from_snapshots(pair),
+            };
+            let compiled = CompiledBuildProvenance {
+                source_commit: commit,
+                kind,
+                build_version: version,
+                pair_build_identity: identity,
+            };
+            (preflight, compiled)
+        };
+
+        for admitted in [
+            BuildProvenanceKind::LocalCommittedHead,
+            BuildProvenanceKind::ReleaseCandidate,
+        ] {
+            let (preflight, compiled) = make_inputs(admitted);
+            let validated = ValidatedPackageProvenance::from_adopted_rollback(
+                fixture.record.clone(),
+                pair,
+                preflight,
+                compiled,
+            )
+            .expect("non-Nix packaged rollback pair must validate");
+            assert_eq!(validated.kind, admitted);
+            assert_eq!(validated.pair_build_identity, compiled.pair_build_identity);
+        }
+
+        for rejected in [
+            BuildProvenanceKind::NixStore,
+            BuildProvenanceKind::Unpackaged,
+        ] {
+            let (preflight, compiled) = make_inputs(rejected);
+            assert!(matches!(
+                ValidatedPackageProvenance::from_adopted_rollback(
+                    fixture.record.clone(),
+                    pair,
+                    preflight,
+                    compiled,
+                ),
+                Err(PackageProvenanceError::LocationMismatch)
+            ));
         }
     }
 }

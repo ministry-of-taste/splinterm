@@ -182,6 +182,9 @@ impl WorkloadScopeAdopter for WorkloadUnitManager {
 pub enum AdoptedPlacement<S> {
     /// Its carried workload scope, now counted by this generation.
     Scope(S),
+    /// No verified workload scope, but retaining the Splint's original launch
+    /// Dojo slice for optional-cgroup environments.
+    UncontainedWithLaunchDojo(DojoId),
     /// No workload scope: no manager, or a child that exited before systemd
     /// could confirm its scope.
     Uncontained,
@@ -191,7 +194,15 @@ impl<S: ProcessPlacement> ProcessPlacement for AdoptedPlacement<S> {
     fn workload_dojo_id(&self) -> Option<DojoId> {
         match self {
             Self::Scope(scope) => scope.workload_dojo_id(),
+            Self::UncontainedWithLaunchDojo(dojo_id) => Some(*dojo_id),
             Self::Uncontained => None,
+        }
+    }
+
+    fn has_verified_workload_scope(&self) -> bool {
+        match self {
+            Self::Scope(scope) => scope.has_verified_workload_scope(),
+            Self::UncontainedWithLaunchDojo(_) | Self::Uncontained => false,
         }
     }
 
@@ -1802,6 +1813,21 @@ mod tests {
             snapshot_text,
         },
     };
+
+    #[test]
+    fn uncontained_with_launch_dojo_preserves_slice_without_verifying_workload_scope() {
+        let dojo_id = DojoId::new();
+        let placement: AdoptedPlacement<FakeScope> =
+            AdoptedPlacement::UncontainedWithLaunchDojo(dojo_id);
+        assert_eq!(placement.workload_dojo_id(), Some(dojo_id));
+        assert!(!placement.has_verified_workload_scope());
+        placement.release();
+
+        let uncontained: AdoptedPlacement<FakeScope> = AdoptedPlacement::Uncontained;
+        assert_eq!(uncontained.workload_dojo_id(), None);
+        assert!(!uncontained.has_verified_workload_scope());
+        uncontained.release();
+    }
 
     /// Records what adoption did with each scope. A scope dropped without a
     /// release or retain would have stopped its systemd unit.

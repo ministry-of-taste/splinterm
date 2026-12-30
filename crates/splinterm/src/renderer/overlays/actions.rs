@@ -762,6 +762,7 @@ mod tests {
 
     fn palette_context() -> CommandPaletteContext {
         CommandPaletteContext {
+            endpoint: crate::endpoint::EndpointId::Local,
             lair_id: LairId::new(),
             lair_retention: splinterm_core::LairRetention::Disposable,
             dojo_id: DojoId::new(),

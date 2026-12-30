@@ -195,6 +195,17 @@ impl HyperlinkTable {
     }
 
     #[must_use]
+    pub(crate) const fn next_id(&self) -> u32 {
+        self.next_id
+    }
+
+    /// Continues allocating monotonic hyperlink IDs across a terminal reset
+    /// (`RIS`) so post-reset links never collide with retained pre-reset links.
+    pub(crate) fn continue_id_namespace(&mut self, next_id: u32) {
+        self.next_id = next_id.max(1);
+    }
+
+    #[must_use]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
     }

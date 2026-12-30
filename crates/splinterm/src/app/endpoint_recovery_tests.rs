@@ -632,3 +632,145 @@ async fn disconnected_split_cancels_only_the_originating_endpoints_placeholder()
         WindowTopologyUpdate::TabFailed { .. }
     ));
 }
+
+#[tokio::test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "verifies persistent FIFO forwarding, secondary AccessMonitor polling, and republish handling end to end"
+)]
+async fn persistent_endpoint_update_sender_preserves_fifo_order_and_secondary_poll_republishes() {
+    let ssh = TestSsh::new();
+    let cache = SharedImageContentCache::default();
+    let primary_factory = ssh.connect("primary").await;
+    let secondary_factory = ssh.connect("secondary").await;
+    let (primary_slot, _p_pane) = slot_with_live_pane(primary_factory, &cache).await;
+    let (secondary_slot, _s_pane) = slot_with_live_pane(secondary_factory, &cache).await;
+    let primary = primary_slot.endpoint.clone();
+    let secondary = secondary_slot.endpoint.clone();
+    let mut registry = EndpointRegistry::new(primary_slot, None);
+    registry.slots.insert(secondary.clone(), secondary_slot);
+
+    let (updates, mut front) = mpsc::channel(32);
+    // Repeated lookups for the same secondary endpoint must reuse the single
+    // persistent FIFO forwarder channel rather than racing independent tasks.
+    let first_tx = registry.update_sender_for(&secondary, &updates);
+    let second_tx = registry.update_sender_for(&secondary, &updates);
+    assert!(first_tx.same_channel(&second_tx));
+    let id1 = DojoId::new();
+    let id2 = DojoId::new();
+    first_tx
+        .send(WindowTopologyUpdate::ActivateTab {
+            dojo_id: id1,
+            explorer_target: None,
+        })
+        .await
+        .unwrap();
+    second_tx
+        .send(WindowTopologyUpdate::RemoveTab {
+            dojo_id: id2,
+            acknowledged: tokio::sync::oneshot::channel().0,
+        })
+        .await
+        .unwrap();
+    let (ep1, u1) = front.recv().await.unwrap().from_stream(&primary);
+    let (ep2, u2) = front.recv().await.unwrap().from_stream(&primary);
+    assert_eq!(ep1, secondary);
+    assert_eq!(ep2, secondary);
+    assert!(matches!(
+        u1,
+        WindowTopologyUpdate::ActivateTab { dojo_id, .. } if dojo_id == id1
+    ));
+    assert!(matches!(
+        u2,
+        WindowTopologyUpdate::RemoveTab { dojo_id, .. } if dojo_id == id2
+    ));
+
+    // Poll secondary slots once (populates observations and polls AccessMonitor).
+    let config = AppConfig::default();
+    assert!(
+        registry
+            .poll_secondary_slots(&config, &cache, &updates)
+            .await
+    );
+    // Use a FIFO barrier on the persistent sender so all forwarded updates
+    // from `poll_secondary_slots` are guaranteed to arrive before inspection.
+    let barrier1 = DojoId::new();
+    first_tx
+        .send(WindowTopologyUpdate::RemoveTab {
+            dojo_id: barrier1,
+            acknowledged: tokio::sync::oneshot::channel().0,
+        })
+        .await
+        .unwrap();
+    let mut saw_access = false;
+    loop {
+        let (ep, update) = front.recv().await.unwrap().from_stream(&primary);
+        if ep == secondary
+            && matches!(
+                update,
+                WindowTopologyUpdate::RemoveTab { dojo_id, .. } if dojo_id == barrier1
+            )
+        {
+            break;
+        }
+        if ep == secondary && matches!(update, WindowTopologyUpdate::Access(_)) {
+            saw_access = true;
+        }
+    }
+    assert!(
+        saw_access,
+        "secondary slot poll must poll AccessMonitor and tag updates with its endpoint"
+    );
+
+    // Flagging agent_status_republish on a secondary slot must republish Explorer
+    // invalidation + AgentStatus on the very next poll even without topology changes.
+    registry
+        .slots
+        .get_mut(&secondary)
+        .unwrap()
+        .state
+        .agent_status_republish = true;
+    assert!(
+        registry
+            .poll_secondary_slots(&config, &cache, &updates)
+            .await
+    );
+    let barrier2 = DojoId::new();
+    first_tx
+        .send(WindowTopologyUpdate::RemoveTab {
+            dojo_id: barrier2,
+            acknowledged: tokio::sync::oneshot::channel().0,
+        })
+        .await
+        .unwrap();
+    let mut republished_explorer = false;
+    loop {
+        let (ep, update) = front.recv().await.unwrap().from_stream(&primary);
+        if ep == secondary
+            && matches!(
+                update,
+                WindowTopologyUpdate::RemoveTab { dojo_id, .. } if dojo_id == barrier2
+            )
+        {
+            break;
+        }
+        if ep == secondary && matches!(update, WindowTopologyUpdate::LairExplorerInvalidated) {
+            republished_explorer = true;
+        }
+    }
+    assert!(
+        republished_explorer,
+        "secondary slot must republish LairExplorerInvalidated"
+    );
+    assert!(
+        !registry
+            .slots
+            .get(&secondary)
+            .unwrap()
+            .state
+            .agent_status_republish,
+        "secondary slot must consume agent_status_republish"
+    );
+
+    registry.shutdown(false, &config).await;
+}

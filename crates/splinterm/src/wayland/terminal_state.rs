@@ -640,10 +640,12 @@ fn apply_terminal_update_holding(
     if let Some(colors) = update.default_colors {
         snapshot.default_colors = colors;
     }
+    let previous_history_generation = snapshot.history_generation;
     let applied = match update.scrollback {
         Some(scrollback) => apply_scrollback_update_holding(snapshot, scrollback, hold)?,
         None => HistoryApplied::Taken,
     };
+    let history_generation_changed = snapshot.history_generation != previous_history_generation;
     if let Some(images) = update.images {
         snapshot.images = Some(images);
     }
@@ -667,6 +669,9 @@ fn apply_terminal_update_holding(
             } else {
                 None
             };
+        if history_generation_changed && retained_screen.is_none() {
+            snapshot.hyperlinks.clear();
+        }
         snapshot
             .merge_retained_hyperlinks(update.hyperlinks.into_iter().flatten(), retained_screen);
     }
@@ -1145,5 +1150,31 @@ mod tests {
         assert!(viewport.is_holding());
         assert!(!viewport.is_live());
         assert_eq!(ids(&viewport.visible_rows(&snapshot)), before);
+    }
+
+    #[test]
+    fn replace_history_update_clears_stale_hyperlinks_when_generation_changes() {
+        let mut snapshot = held_case_snapshot(1..=20, 2);
+        snapshot.hyperlinks = vec![splinterm_protocol::TerminalHyperlink {
+            hyperlink_id: 1,
+            id: None,
+            uri: "https://old.example".to_owned(),
+        }];
+        let mut viewport = ScrollbackViewport::default();
+        let mut update = burst(&snapshot, 1);
+        update.scrollback = Some(splinterm_protocol::TerminalScrollbackUpdate {
+            transition: HistoryTransition::Replace,
+            history_generation: snapshot.history_generation + 1,
+            oldest_available_row_id: None,
+            newest_available_row_id: None,
+            available_rows: 0,
+            omitted_oldest_rows: 0,
+            rows: Vec::new(),
+        });
+        update_for_viewport(&mut snapshot, update, &mut viewport);
+        assert!(
+            snapshot.hyperlinks.is_empty(),
+            "RIS / Replace history transition must clear pre-reset hyperlinks"
+        );
     }
 }
