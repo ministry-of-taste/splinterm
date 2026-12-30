@@ -388,7 +388,9 @@ impl App {
                 }
                 false
             }
-            _ => hit.is_some(),
+            PointerEventKind::Press { .. }
+            | PointerEventKind::Release { .. }
+            | PointerEventKind::Axis { .. } => hit.is_some(),
         }
     }
 
