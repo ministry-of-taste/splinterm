@@ -1037,6 +1037,12 @@ impl WaylandSession {
             self.event_loop
                 .dispatch(dispatch_timeout, app)
                 .context("dispatch Wayland events")?;
+            // Work around calloop-wayland-source 0.4.1 ignoring
+            // `WaylandError::Protocol`, which otherwise spins on the closed
+            // compositor socket at 100% CPU instead of exiting cleanly.
+            if let Some(error) = self.connection.protocol_error() {
+                anyhow::bail!("Wayland protocol error: {error}");
+            }
         }
         Ok(())
     }
@@ -14750,18 +14756,25 @@ impl App {
         let mut gpu_frame_requested = false;
         #[cfg(feature = "gpu")]
         if self.surface.backend.is_gpu()
-            && self.presentation.capture.is_none()
-            && self.modal.trusted_consent.is_none()
-            && gpu::supports_status_overlays(
-                history_overlay_status(
-                    &self.panes.pane.scrollback_viewport,
-                    self.panes.pane.snapshot.as_ref(),
-                ),
-                &notice_panes,
-                &lost_panes,
-                self.handoff_paused() || self.handoff.banner().is_some(),
+            && gpu::requires_cpu_shm_transition(
+                self.presentation.capture.is_some(),
+                self.modal.trusted_consent.is_some(),
+                self.panes.pane.snapshot_frame.is_none() && self.presentation.text_row.is_some(),
             )
         {
+            // Tear down the Vulkan/GLES swapchain (`wp_linux_drm_syncobj_surface_v1`)
+            // permanently before attaching any `wl_shm` buffer on this surface.
+            self.surface
+                .backend
+                .fallback_to_cpu("CPU canvas required for capture, trusted consent, or text row");
+            self.presentation.full_redraw = true;
+        }
+        #[cfg(feature = "gpu")]
+        if self.surface.backend.is_gpu() {
+            let gpu_history_status = history_overlay_status(
+                &self.panes.pane.scrollback_viewport,
+                self.panes.pane.snapshot.as_ref(),
+            );
             let hovered_url = self
                 .panes
                 .pane
@@ -14799,6 +14812,7 @@ impl App {
                 height,
                 pane_layout.as_ref(),
             )?;
+            let mut gpu_floating_bounds = Vec::new();
             if let Some(floating_layout) = floating_layout.as_ref() {
                 let palette = chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup);
                 for geom in &floating_layout.panes {
@@ -14816,7 +14830,7 @@ impl App {
                             }
                         })
                         .to_owned();
-                    let _ = crate::renderer::paint_floating_pane_frame(
+                    if let Some(frame_layout) = crate::renderer::paint_floating_pane_frame(
                         &mut self.presentation.floating_text_cache,
                         &self.presentation.render_context,
                         &mut gpu_overlay,
@@ -14832,9 +14846,34 @@ impl App {
                             right_label: Some("floating"),
                             legend: &[],
                         },
-                    )?;
+                    )? {
+                        gpu_floating_bounds.push(frame_layout.outer_bounds);
+                    }
                 }
             }
+            let gpu_painted_history = if self.panes.pane.snapshot_frame.is_some()
+                && window_geometry.is_some()
+                && let Some(status) = gpu_history_status
+            {
+                let return_keys = crate::frontend::shortcut_chips(
+                    self.input.keymap.primary_shortcut(ActionId::ReturnToLive),
+                );
+                paint_history_overlay(
+                    &mut self.presentation.history_text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    content_buffer_rect,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup),
+                    status,
+                    &return_keys,
+                )?
+            } else {
+                None
+            };
             if let (Some(csd_layout), Some(title)) = (csd_layout, csd_title.as_deref()) {
                 csd::paint_csd_titlebar(
                     &mut gpu_overlay,
@@ -14931,41 +14970,77 @@ impl App {
             } else {
                 false
             };
-            let gpu_sync_banner = Self::paint_sync_overlays_parts(
-                &mut self.presentation,
-                &sync_target_ids,
-                active_splint,
-                sync_toggle_key.as_deref(),
-                scale_120,
-                &mut gpu_overlay,
-                width,
-                height,
-                pane_layout.as_ref(),
-                content_buffer_rect,
-                None,
-            )?;
-            let gpu_remote_banner = Self::paint_remote_reconnect_banner_parts(
-                &mut self.tab_state,
-                &self.presentation,
-                scale_120,
-                &mut gpu_overlay,
-                width,
-                height,
-                content_rect,
-            )?;
-            Self::paint_quick_select_overlay_parts(
-                self.modal.quick_select.as_ref(),
-                &mut self.presentation,
-                scale_120,
-                &mut gpu_overlay,
-                width,
-                height,
-                window_geometry.as_ref(),
-            )?;
+            let mut gpu_control_notices = Vec::new();
+            if !(notice_panes.is_empty() && lost_panes.is_empty())
+                && let Some(terminal) = search_paint_rect(content_rect, explorer_layout.as_ref())
+            {
+                let keys = crate::frontend::control_transfer_keys(&self.input.keymap);
+                let search = if self.panes.pane.search.input.is_some() {
+                    search_overlay_panel(Self::buffer_rect(terminal, scale_120)?, scale_120)
+                        .map(|panel| strip_bounds(panel, scale_120))
+                } else {
+                    None
+                };
+                let notices = notice_panes
+                    .iter()
+                    .copied()
+                    .map(|(pane, answerable)| {
+                        (
+                            pane,
+                            Some(answerable),
+                            crate::frontend::CONTROL_TRANSFER_NOTICE,
+                        )
+                    })
+                    .chain(
+                        lost_panes
+                            .iter()
+                            .copied()
+                            .map(|(pane, label)| (pane, None, label)),
+                    );
+                for (pane, answerable, label) in notices {
+                    let Some(pane) = rect_intersection(pane, terminal) else {
+                        continue;
+                    };
+                    let legend = answerable.map(|answerable| keys.legend_for(answerable));
+                    let notice = match &legend {
+                        Some(legend) => crate::renderer::ControlTransferStrip {
+                            title: "control",
+                            label,
+                            legend,
+                        },
+                        None => crate::renderer::ControlTransferStrip {
+                            title: if label == CONTROL_RECLAIMED_NOTICE {
+                                "control"
+                            } else {
+                                "display"
+                            },
+                            label,
+                            legend: &[],
+                        },
+                    };
+                    let panel = crate::renderer::paint_control_transfer_notice(
+                        &mut self.presentation.control_notice_text_cache,
+                        &self.presentation.render_context,
+                        &mut gpu_overlay,
+                        width,
+                        height,
+                        Self::buffer_rect(pane, scale_120)?,
+                        search,
+                        scale_120,
+                        self.presentation.renderer_generation,
+                        chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup),
+                        notice,
+                    )?;
+                    gpu_control_notices.extend(panel.map(|panel| strip_bounds(panel, scale_120)));
+                }
+            }
+            let mut gpu_search_panel = None;
             if let Some(input) = self.panes.pane.search.input.as_ref()
                 && let Some(terminal) = search_paint_rect(content_rect, explorer_layout.as_ref())
             {
                 let terminal = Self::buffer_rect(terminal, scale_120)?;
+                gpu_search_panel = search_overlay_panel(terminal, scale_120)
+                    .map(|panel| strip_bounds(panel, scale_120));
                 paint_search_overlay(
                     &mut self.presentation.search_text_cache,
                     &self.presentation.render_context,
@@ -14999,6 +15074,76 @@ impl App {
                     );
                 }
             }
+            let gpu_sync_banner = Self::paint_sync_overlays_parts(
+                &mut self.presentation,
+                &sync_target_ids,
+                active_splint,
+                sync_toggle_key.as_deref(),
+                scale_120,
+                &mut gpu_overlay,
+                width,
+                height,
+                pane_layout.as_ref(),
+                content_buffer_rect,
+                self.handoff.painted_banner.or(gpu_search_panel),
+            )?;
+            let gpu_remote_banner = Self::paint_remote_reconnect_banner_parts(
+                &mut self.tab_state,
+                &self.presentation,
+                scale_120,
+                &mut gpu_overlay,
+                width,
+                height,
+                content_rect,
+            )?;
+            Self::paint_quick_select_overlay_parts(
+                self.modal.quick_select.as_ref(),
+                &mut self.presentation,
+                scale_120,
+                &mut gpu_overlay,
+                width,
+                height,
+                window_geometry.as_ref(),
+            )?;
+            let gpu_handoff_banner = if let Some(banner) = self.handoff.banner()
+                && let Some(terminal) = search_paint_rect(content_rect, explorer_layout.as_ref())
+            {
+                let history = gpu_painted_history.map(|layout| {
+                    let (x, y, panel_width, panel_height) = layout.panel;
+                    strip_bounds(
+                        Rect {
+                            x: u32::try_from(x).unwrap_or(0),
+                            y: u32::try_from(y).unwrap_or(0),
+                            width: panel_width,
+                            height: panel_height,
+                        },
+                        scale_120,
+                    )
+                });
+                let marks = BannerMarks {
+                    spinner: self.tab_state.agent.spinner().glyph(),
+                    lost: self
+                        .handoff
+                        .lost_mark(self.presentation.renderer_generation),
+                };
+                paint_handoff_banner(
+                    &mut self.handoff.text_cache,
+                    &self.presentation.render_context,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    Self::buffer_rect(terminal, scale_120)?,
+                    history,
+                    scale_120,
+                    self.presentation.renderer_generation,
+                    chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup),
+                    banner,
+                    marks,
+                )?
+                .map(|panel| strip_bounds(panel, scale_120))
+            } else {
+                None
+            };
             if let (Some(layout), Some(picker)) =
                 (picker_layout.as_ref(), self.modal.session_picker.as_ref())
             {
@@ -15127,10 +15272,12 @@ impl App {
                     // No CPU backing was updated. Force a complete repaint on
                     // the next SHM frame, even if its dimensions are unchanged.
                     self.surface.backing.clear();
-                    self.panes.pane.painted_history = None;
-                    self.handoff.painted_banner = None;
-                    self.presentation.painted_control_notices.clear();
-                    self.presentation.painted_search_panel = None;
+                    self.panes.pane.painted_history = gpu_painted_history;
+                    self.panes.pane.painted_history_status = gpu_history_status;
+                    self.handoff.painted_banner = gpu_handoff_banner;
+                    self.presentation.painted_control_notices = gpu_control_notices;
+                    self.presentation.painted_search_panel = gpu_search_panel;
+                    self.presentation.painted_floating_bounds = gpu_floating_bounds;
                     self.presentation.painted_sync_banner = gpu_sync_banner;
                     self.presentation.painted_remote_banner = gpu_remote_banner;
                     self.tab_state.agent.explorer_working = gpu_explorer_working;
@@ -15142,6 +15289,9 @@ impl App {
                     }
                     self.modal.session_picker_layout = picker_layout;
                     self.presentation.full_redraw = false;
+                    let _ = self.tab_state.agent.take_chrome_damage();
+                    self.modal.session_picker_redraw = false;
+                    self.modal.session_picker_status_damage = false;
                     self.panes.pane.raster_dirty_rows.fill(false);
                     self.panes.pane.surface_dirty_rows.fill(false);
                     self.panes.pane.pending_scrolls.clear();
@@ -15182,6 +15332,16 @@ impl App {
                     gpu_frame_requested = requested_gpu_frame;
                 }
             }
+        }
+        // Wayland explicit-sync invariant: never attach a `wl_shm` buffer while
+        // a Vulkan/GLES swapchain (`wp_linux_drm_syncobj_surface_v1`) is still
+        // bound to `wl_surface`.
+        #[cfg(feature = "gpu")]
+        if self.surface.backend.is_gpu() {
+            self.surface
+                .backend
+                .fallback_to_cpu("switching surface to CPU SHM");
+            self.presentation.full_redraw = true;
         }
         let choice = choose_draw_buffer(self.surface.buffers.len(), |index| {
             self.surface
@@ -23479,35 +23639,112 @@ mod tests {
 
     #[cfg(feature = "gpu")]
     #[test]
-    fn gpu_defers_status_and_hit_regions_to_the_same_cpu_frame() {
-        use super::gpu::supports_status_overlays;
-        let rect = Rect {
+    fn gpu_status_overlays_stay_on_gpu_and_preserve_return_to_live_hit_region() {
+        use super::gpu::requires_cpu_shm_transition;
+
+        // Normal interactive sessions (including scrollback history, control
+        // notices, and live-upgrade banners) stay on GPU so they never mix
+        // `wl_shm` commits onto a `wl_surface` holding an active Vulkan
+        // swapchain (`wp_linux_drm_syncobj_surface_v1`).
+        assert!(!requires_cpu_shm_transition(false, false, false));
+        assert!(requires_cpu_shm_transition(true, false, false));
+        assert!(requires_cpu_shm_transition(false, true, false));
+        assert!(requires_cpu_shm_transition(false, false, true));
+
+        let width = 640_u32;
+        let height = 480_u32;
+        let mut gpu_overlay = vec![0_u8; usize::try_from(width * height * 4).unwrap()];
+        let context = RenderContext::new(u16::MAX);
+        let mut history_cache = SessionPickerTextCache::default();
+        let palette = chrome_panel_palette(ResolvedTheme::default(), ChromeSurface::Popup);
+        let content_rect = Rect {
             x: 0,
             y: 0,
-            width: 640,
-            height: 480,
+            width,
+            height,
         };
-        assert!(supports_status_overlays(None, &[], &[], false));
-        assert!(!supports_status_overlays(None, &[(rect, true)], &[], false));
-        assert!(!supports_status_overlays(
-            None,
-            &[(rect, false)],
-            &[],
-            false
-        ));
-        assert!(!supports_status_overlays(
-            None,
-            &[],
-            &[(rect, "lost")],
-            false
-        ));
-        assert!(!supports_status_overlays(None, &[], &[], true));
-        let history = HistoryOverlayStatus {
-            offset_from_bottom: 1,
-            available_rows: 10,
-            unseen_rows: 0,
+        let status = HistoryOverlayStatus {
+            offset_from_bottom: 12,
+            available_rows: 100,
+            unseen_rows: 3,
         };
-        assert!(!supports_status_overlays(Some(history), &[], &[], false));
+        let painted = paint_history_overlay(
+            &mut history_cache,
+            &context,
+            &mut gpu_overlay,
+            width,
+            height,
+            content_rect,
+            120,
+            1,
+            palette,
+            status,
+            &[],
+        )
+        .expect("history overlay paints onto transparent gpu_overlay")
+        .expect("history overlay layout is produced on 640x480 surface");
+        let (px, py, pw, ph) = painted.panel;
+        assert!(pw > 0 && ph > 0);
+        // Clicking the painted history strip returns to live on GPU frames too.
+        let center = (
+            f64::from(px) + f64::from(pw) / 2.0,
+            f64::from(py) + f64::from(ph) / 2.0,
+        );
+        assert!(history_return_to_live_hit(center, Some(painted), 120, true));
+        assert!(!history_return_to_live_hit(
+            (0.0, 0.0),
+            Some(painted),
+            120,
+            true
+        ));
+        // Transparent gpu_overlay received non-zero premultiplied pixels.
+        assert!(gpu_overlay.chunks_exact(4).any(|px| px[3] > 0));
+
+        // Control-transfer notices and live-upgrade handoff banners also paint
+        // directly into transparent gpu_overlay without requiring CPU SHM.
+        let mut notice_cache = SessionPickerTextCache::default();
+        let notice_panel = crate::renderer::paint_control_transfer_notice(
+            &mut notice_cache,
+            &context,
+            &mut gpu_overlay,
+            width,
+            height,
+            content_rect,
+            None,
+            120,
+            1,
+            palette,
+            crate::renderer::ControlTransferStrip {
+                title: "control",
+                label: crate::frontend::CONTROL_TRANSFER_NOTICE,
+                legend: &[],
+            },
+        )
+        .expect("control notice paints onto transparent gpu_overlay")
+        .expect("control notice panel fits 640x480");
+        assert!(notice_panel.width > 0 && notice_panel.height > 0);
+
+        let mut banner_cache = SessionPickerTextCache::default();
+        let banner_panel = paint_handoff_banner(
+            &mut banner_cache,
+            &context,
+            &mut gpu_overlay,
+            width,
+            height,
+            content_rect,
+            None,
+            120,
+            1,
+            palette,
+            crate::handoff_status::HandoffBanner::InputPaused,
+            BannerMarks {
+                spinner: '⠋',
+                lost: '!',
+            },
+        )
+        .expect("handoff banner paints onto transparent gpu_overlay")
+        .expect("handoff banner panel fits 640x480");
+        assert!(banner_panel.width > 0 && banner_panel.height > 0);
     }
 
     #[test]

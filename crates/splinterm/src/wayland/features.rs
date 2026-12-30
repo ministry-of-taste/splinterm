@@ -1831,9 +1831,10 @@ impl App {
     }
 
     /// Presents the current frame via `splinterm_gpu::GpuPresenter` when the GPU
-    /// backend is active. Returns `Ok(true)` when GPU presentation handled this
-    /// frame (or scheduled a retry), and `Ok(false)` when the caller should
-    /// proceed on CPU SHM (including immediately after mid-session GPU fallback).
+    /// backend is active, returning [`GpuFrameResult::Presented`],
+    /// [`GpuFrameResult::RetryAfterReconfigure`], or [`GpuFrameResult::UseCpuShm`]
+    /// (after permanently dropping the GPU backend so `wl_shm` is never mixed
+    /// onto an active swapchain surface).
     #[cfg(feature = "gpu")]
     #[allow(
         clippy::too_many_arguments,
@@ -1853,10 +1854,14 @@ impl App {
         hovered_url: Option<((usize, usize), (usize, usize))>,
         overlay_bgra: Option<&[u8]>,
     ) -> Result<GpuFrameResult> {
-        if !self.surface.backend.is_gpu()
-            || self.presentation.capture.is_some()
-            || self.modal.trusted_consent.is_some()
-        {
+        if !self.surface.backend.is_gpu() {
+            return Ok(GpuFrameResult::UseCpuShm);
+        }
+        if self.presentation.capture.is_some() || self.modal.trusted_consent.is_some() {
+            self.surface
+                .backend
+                .fallback_to_cpu("CPU canvas required for capture or trusted consent");
+            self.presentation.full_redraw = true;
             return Ok(GpuFrameResult::UseCpuShm);
         }
         let scale_120 = self.surface.scale_120;
@@ -1966,10 +1971,10 @@ impl App {
             }
         }
 
-        if owned_entries.is_empty() {
-            return Ok(GpuFrameResult::UseCpuShm);
-        }
-
+        // Even if `owned_entries` is temporarily empty (e.g. SurfaceTooSmall
+        // during a tiny resize), keep presenting on GPU (clear color +
+        // overlays) instead of attaching a `wl_shm` buffer onto a surface that
+        // still owns a Vulkan swapchain (`wp_linux_drm_syncobj_surface_v1`).
         let gpu_panes: Vec<super::gpu::GpuPaneInput<'_>> = owned_entries
             .iter()
             .map(

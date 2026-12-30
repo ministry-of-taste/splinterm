@@ -26,16 +26,28 @@ use splinterm_gpu::{
 
 use super::Window;
 
-/// The SHM path owns the layout, painting and hit regions of these strips.
-/// Switch for the whole frame so input can never target an invisible control.
+/// Whether a frame requires direct CPU SHM canvas pixels instead of GPU
+/// presentation.
+///
+/// Status overlays (history strip, control-transfer notices, display-lost
+/// notices, and live-upgrade handoff banners) paint directly into the hybrid
+/// `gpu_overlay` layer so normal interactive sessions stay on GPU and never
+/// mix `wl_shm` commits onto a `wl_surface` with an active Vulkan swapchain
+/// (`wp_linux_drm_syncobj_surface_v1`).
+///
+/// Only deterministic captures, in-Window trusted consent dialogs, and
+/// text-only fallback windows require CPU SHM; if a GPU swapchain is still
+/// active when one of these is drawn, the caller must tear down
+/// [`SurfaceBackend::Gpu`] permanently via [`SurfaceBackend::fallback_to_cpu`]
+/// before attaching any `wl_shm` buffer.
 #[cfg(feature = "gpu")]
-pub(super) const fn supports_status_overlays(
-    history: Option<crate::renderer::HistoryOverlayStatus>,
-    transfers: &[(Rect, bool)],
-    lost: &[(Rect, &'static str)],
-    handoff: bool,
+#[must_use]
+pub(super) const fn requires_cpu_shm_transition(
+    has_capture: bool,
+    trusted_consent_open: bool,
+    text_row_only: bool,
 ) -> bool {
-    history.is_none() && transfers.is_empty() && lost.is_empty() && !handoff
+    has_capture || trusted_consent_open || text_row_only
 }
 
 /// Active surface presentation backend for one Wayland Window.

@@ -521,6 +521,9 @@ impl WaylandSession {
             {
                 return Parked::Closed(Err(error));
             }
+            if let Some(error) = self.connection.protocol_error() {
+                return Parked::Closed(Err(anyhow::anyhow!("Wayland protocol error: {error}")));
+            }
         }
     }
 }
