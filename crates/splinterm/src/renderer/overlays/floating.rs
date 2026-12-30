@@ -8,8 +8,8 @@ use crate::{color::contrast_corrected, geometry::Rect, theme::ChromeRoles};
 use super::{
     super::{ChromeTextStyle, RenderContext},
     chrome_box::{
-        BOX_EDGE, BOX_FRAME_INSET, BOX_SHADOW_OFFSET, ChromeBox, ChromePainter, border_width,
-        opaque, paint_outline, shadow_rect,
+        BOX_CLEARANCE, BOX_EDGE, BOX_FRAME_INSET, BOX_SHADOW_OFFSET, ChromeBox, ChromePainter,
+        border_width, opaque, paint_outline, shadow_rect,
     },
     chrome_rows::text_cells,
     picker::{PickerTextAlignment, SessionPickerPalette, SessionPickerTextCache},
@@ -17,8 +17,13 @@ use super::{
 
 /// Minimum logical width/height of a floating pane panel.
 const FLOATING_MIN_EXTENT: u32 = 48;
-/// Logical padding between the inside of the floating frame and the inner terminal viewport.
+/// Logical padding between the inside of the vertical floating frame and the inner terminal viewport.
 const FLOATING_INNER_PAD: u32 = 4;
+/// Logical horizontal inset from a floating panel's left/right edge to its terminal viewport.
+pub(crate) const FLOATING_FRAME_INSET_X: u32 = BOX_EDGE + FLOATING_INNER_PAD;
+/// Logical vertical inset from a floating panel's top/bottom edge to its terminal viewport,
+/// keeping the frame-centered title and right label completely clear of terminal cells.
+pub(crate) const FLOATING_FRAME_INSET_Y: u32 = BOX_EDGE + BOX_CLEARANCE;
 /// Logical horizontal padding inside a remote origin pill on each side of the profile label.
 const PILL_PAD_X: u32 = 6;
 /// Maximum display characters shown in one remote origin pill.
@@ -73,14 +78,13 @@ pub(crate) fn floating_pane_layout(panel: Rect, scale_120: u32) -> Option<Floati
     if panel.width < min_extent || panel.height < min_extent {
         return None;
     }
-    let inset = scaled(BOX_EDGE + FLOATING_INNER_PAD, scale_120)
-        .min(panel.width / 3)
-        .min(panel.height / 3);
+    let inset_x = scaled(FLOATING_FRAME_INSET_X, scale_120).min(panel.width / 3);
+    let inset_y = scaled(FLOATING_FRAME_INSET_Y, scale_120).min(panel.height / 3);
     let content = Rect {
-        x: panel.x.saturating_add(inset),
-        y: panel.y.saturating_add(inset),
-        width: panel.width.saturating_sub(inset.saturating_mul(2)),
-        height: panel.height.saturating_sub(inset.saturating_mul(2)),
+        x: panel.x.saturating_add(inset_x),
+        y: panel.y.saturating_add(inset_y),
+        width: panel.width.saturating_sub(inset_x.saturating_mul(2)),
+        height: panel.height.saturating_sub(inset_y.saturating_mul(2)),
     };
     if content.width == 0 || content.height == 0 {
         return None;
@@ -496,12 +500,17 @@ mod tests {
         let width = 380_u32;
         let height = 260_u32;
         let mut canvas = vec![0_u8; usize::try_from(width * height * 4).unwrap()];
-        // Stamp sentinel pixels inside `layout.content` to prove the frame leaves content intact.
+        // Stamp sentinel pixels across the entire `layout.content` rectangle (including its top
+        // row directly beneath the frame title/right label) to prove the frame never overlaps it.
         let sentinel = [0x11, 0x22, 0x33, 0xff];
-        let cx = usize::try_from(layout.content.x + layout.content.width / 2).unwrap();
-        let cy = usize::try_from(layout.content.y + layout.content.height / 2).unwrap();
-        let cidx = (cy * usize::try_from(width).unwrap() + cx) * 4;
-        canvas[cidx..cidx + 4].copy_from_slice(&sentinel);
+        for y in layout.content.y..(layout.content.y + layout.content.height) {
+            for x in layout.content.x..(layout.content.x + layout.content.width) {
+                let idx = (usize::try_from(y).unwrap() * usize::try_from(width).unwrap()
+                    + usize::try_from(x).unwrap())
+                    * 4;
+                canvas[idx..idx + 4].copy_from_slice(&sentinel);
+            }
+        }
 
         let mut cache = SessionPickerTextCache::default();
         let context = RenderContext::new(u16::MAX);
@@ -526,11 +535,18 @@ mod tests {
         .unwrap()
         .expect("frame painted");
         assert_eq!(painted, layout);
-        assert_eq!(
-            &canvas[cidx..cidx + 4],
-            &sentinel,
-            "floating pane frame must not overwrite inner terminal content"
-        );
+        for y in layout.content.y..(layout.content.y + layout.content.height) {
+            for x in layout.content.x..(layout.content.x + layout.content.width) {
+                let idx = (usize::try_from(y).unwrap() * usize::try_from(width).unwrap()
+                    + usize::try_from(x).unwrap())
+                    * 4;
+                assert_eq!(
+                    &canvas[idx..idx + 4],
+                    &sentinel,
+                    "floating pane frame must not overwrite inner terminal content at ({x}, {y})"
+                );
+            }
+        }
         // Drop shadow outside bottom-right edge must have non-zero alpha.
         let sx = usize::try_from(panel.x + panel.width + 2).unwrap();
         let sy = usize::try_from(panel.y + panel.height + 2).unwrap();

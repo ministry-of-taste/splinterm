@@ -124,9 +124,9 @@ pub(crate) use overlays::explorer::{
     reason = "re-exported for Wave 4A wayland-ui floating scratchpad and remote pill overlays"
 )]
 pub(crate) use overlays::floating::{
-    FloatingPaneFrame, FloatingPaneLayout, RemoteOriginPill, RemoteOriginPillPalette,
-    floating_pane_layout, paint_floating_pane_frame, paint_remote_origin_pill,
-    remote_origin_pill_layout,
+    FLOATING_FRAME_INSET_X, FLOATING_FRAME_INSET_Y, FloatingPaneFrame, FloatingPaneLayout,
+    RemoteOriginPill, RemoteOriginPillPalette, floating_pane_layout, paint_floating_pane_frame,
+    paint_remote_origin_pill, remote_origin_pill_layout,
 };
 #[allow(
     unused_imports,

@@ -14676,8 +14676,26 @@ impl App {
             .tab_state
             .displayed_tab_key()
             .unwrap_or_else(|| self.tab_state.active_tab_key());
-        if let Some(layout) = &tab_layout {
-            self.prepare_tab_strip_text(layout)?;
+        self.reconcile_sync_input();
+        let sync_target_ids: Vec<SplintId> = if self.input.sync_input.is_active() {
+            let targets: Vec<SplintId> = self
+                .sync_broadcast_targets()
+                .into_iter()
+                .map(|(id, ..)| id)
+                .collect();
+            if targets.len() < 2 {
+                self.disengage_sync_input();
+                Vec::new()
+            } else {
+                targets
+            }
+        } else {
+            Vec::new()
+        };
+        if let Some(layout) = &tab_layout
+            && self.prepare_tab_strip_text(layout)?
+        {
+            self.presentation.full_redraw = true;
         }
         self.tab_state.tab_strip_layout.clone_from(&tab_layout);
         let terminal_cursor_blink = presented_cursor_visible(
@@ -14729,22 +14747,6 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
-        self.reconcile_sync_input();
-        let sync_target_ids: Vec<SplintId> = if self.input.sync_input.is_active() {
-            let targets: Vec<SplintId> = self
-                .sync_broadcast_targets()
-                .into_iter()
-                .map(|(id, ..)| id)
-                .collect();
-            if targets.len() < 2 {
-                self.disengage_sync_input();
-                Vec::new()
-            } else {
-                targets
-            }
-        } else {
-            Vec::new()
-        };
         let sync_toggle_key = {
             let key = self
                 .input
@@ -14812,11 +14814,36 @@ impl App {
                 height,
                 pane_layout.as_ref(),
             )?;
+            if !active_is_floating && self.modal.quick_select.is_some() {
+                Self::paint_quick_select_overlay_parts(
+                    self.modal.quick_select.as_ref(),
+                    &mut self.presentation,
+                    scale_120,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    window_geometry.as_ref(),
+                )?;
+            }
             let mut gpu_floating_bounds = Vec::new();
             if let Some(floating_layout) = floating_layout.as_ref() {
                 let palette = chrome_panel_palette(self.presentation.theme, ChromeSurface::Popup);
                 for geom in &floating_layout.panes {
                     let panel = Self::buffer_rect(geom.allocation, scale_120)?;
+                    // Clear any tiled-pane chrome, progress bar, or Quick-Select hints in the
+                    // overlay behind this floating pane so its GPU terminal quad shows cleanly.
+                    fill_rect(
+                        &mut gpu_overlay,
+                        width,
+                        height,
+                        (
+                            i32::try_from(panel.x).unwrap_or(i32::MAX),
+                            i32::try_from(panel.y).unwrap_or(i32::MAX),
+                            panel.width,
+                            panel.height,
+                        ),
+                        [0, 0, 0, 0],
+                    );
                     let title = self
                         .panes
                         .floating
@@ -15096,15 +15123,17 @@ impl App {
                 height,
                 content_rect,
             )?;
-            Self::paint_quick_select_overlay_parts(
-                self.modal.quick_select.as_ref(),
-                &mut self.presentation,
-                scale_120,
-                &mut gpu_overlay,
-                width,
-                height,
-                window_geometry.as_ref(),
-            )?;
+            if active_is_floating {
+                Self::paint_quick_select_overlay_parts(
+                    self.modal.quick_select.as_ref(),
+                    &mut self.presentation,
+                    scale_120,
+                    &mut gpu_overlay,
+                    width,
+                    height,
+                    window_geometry.as_ref(),
+                )?;
+            }
             let gpu_handoff_banner = if let Some(banner) = self.handoff.banner()
                 && let Some(terminal) = search_paint_rect(content_rect, explorer_layout.as_ref())
             {
@@ -15676,6 +15705,18 @@ impl App {
                 height,
                 pane_layout.as_ref(),
             )?;
+            if !active_is_floating && self.modal.quick_select.is_some() {
+                Self::paint_quick_select_overlay_parts(
+                    self.modal.quick_select.as_ref(),
+                    &mut self.presentation,
+                    self.surface.scale_120,
+                    canvas,
+                    width,
+                    height,
+                    window_geometry.as_ref(),
+                )?;
+                self.surface.buffers[buffer_index].stale.mark_full();
+            }
             let floating_bounds = Self::paint_floating_panes_parts(
                 &self.panes,
                 &mut self.presentation,
@@ -16007,7 +16048,7 @@ impl App {
         if self.presentation.painted_remote_banner.is_some() {
             self.surface.buffers[buffer_index].stale.mark_full();
         }
-        if self.modal.quick_select.is_some() {
+        if active_is_floating && self.modal.quick_select.is_some() {
             Self::paint_quick_select_overlay_parts(
                 self.modal.quick_select.as_ref(),
                 &mut self.presentation,
@@ -18893,6 +18934,103 @@ mod tests {
         );
         assert_eq!(view.focused_splint(), Some(tile_id));
         assert_eq!(view.floating_panes.len(), 1);
+    }
+
+    #[test]
+    fn loaded_background_tab_template_uses_own_progress_and_isolates_active_flags() {
+        let lair_id = LairId::new();
+        let active_dojo = DojoId::new();
+        let bg_dojo = DojoId::new();
+        let active_identity = WindowDojoIdentity {
+            topology_revision: TopologyRevision::new(1),
+            lair_id,
+            dojo_id: active_dojo,
+            lair_name: "work".to_owned(),
+            lair_retention: splinterm_core::LairRetention::Saved,
+            dojo_name: "Dojo 1".to_owned(),
+        };
+        let bg_identity = WindowDojoIdentity {
+            topology_revision: TopologyRevision::new(1),
+            lair_id,
+            dojo_id: bg_dojo,
+            lair_name: "work".to_owned(),
+            lair_retention: splinterm_core::LairRetention::Saved,
+            dojo_name: "Dojo 2".to_owned(),
+        };
+        let bg_tile = Splint::shell("/tmp".into());
+        let bg_tile_id = bg_tile.id;
+        let mut bg_opts = pane_options(bg_tile_id);
+        bg_opts.snapshot.progress = Some(splinterm_protocol::TerminalProgress {
+            state: splinterm_protocol::TerminalProgressState::Normal,
+            progress: Some(40),
+        });
+        let context = RenderContext::new(u16::MAX);
+        let bg_view = DojoTabView::from_open(
+            crate::endpoint::EndpointId::Local,
+            bg_identity,
+            LayoutNode::Leaf(bg_tile),
+            vec![bg_opts],
+            bg_tile_id,
+            ResolvedTheme::default(),
+            SCALE_DENOMINATOR,
+            &context,
+        )
+        .unwrap();
+
+        let mut tab_state = tabs::TabsState {
+            tabs: WindowTabSet::new(DojoTab::new(lair_id, active_dojo, None)),
+            primary_endpoint: crate::endpoint::EndpointId::Local,
+            restore_active_tab: None,
+            active_endpoint: crate::endpoint::EndpointId::Local,
+            active_identity,
+            managed_tabs: true,
+            tab_strip_visible: true,
+            remote_display_identity: None,
+            remote_host_text: None,
+            remote_host_clipped: None,
+            tab_strip_layout: None,
+            tab_strip_pressed: None,
+            tab_label_cache: HashMap::new(),
+            tab_close_text: None,
+            tab_new_text: None,
+            pill_text_cache: crate::renderer::SessionPickerTextCache::default(),
+            remote_statuses: HashMap::new(),
+            pending_remote_tabs: HashMap::new(),
+            remote_reconnect_button: None,
+            topology_updates: None,
+            topology_commands: None,
+            topology_settings: None,
+            session_switch_pending: false,
+            deferred_topology_updates: Vec::new(),
+            agent: agent_status::TabAgentStatus::new(
+                false,
+                crate::config::AgentStatusStyle::default(),
+            ),
+            layout_ledger: None,
+        };
+        let bg_key = crate::tab::WindowTabKey::local(bg_dojo);
+        tab_state
+            .tabs
+            .open_background(DojoTab::new(lair_id, bg_dojo, Some(bg_view)))
+            .unwrap();
+
+        let template = crate::chrome_template::ChromeTemplate::parse(
+            "{index}: {dojo}{?zoom} [Z]{/zoom}{?sync} [SYNC]{/sync}{?progress} {progress}{/progress}{?mode} [{mode}]{/mode}",
+        )
+        .unwrap();
+        let active_state = tabs::ActiveTabTemplateState {
+            cwd: Some("/tmp"),
+            title: Some("shell"),
+            panes: 3,
+            zoom: true,
+            sync: true,
+            progress: Some("65%"),
+            mode: Some("COPY"),
+        };
+        assert_eq!(
+            tab_state.tab_label_by_key(&bg_key, Some(&template), &active_state),
+            "2: Dojo 2 40%"
+        );
     }
 
     #[test]

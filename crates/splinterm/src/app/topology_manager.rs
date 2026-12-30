@@ -857,11 +857,24 @@ fn topology_command_outcome(
                 placeholder: pending_placeholder,
             }),
         }),
+        Response::FloatingSplintToggled {
+            splint_id,
+            visible: true,
+            topology_revision,
+        } => Ok(TopologyCommandOutcome::Updated {
+            pending_focus: Some(PendingTopologyFocus {
+                splint_id,
+                revision: topology_revision,
+                placeholder: None,
+            }),
+        }),
         Response::TopologyCommitted { .. }
         | Response::SplintBrokenToDojo { .. }
-        | Response::FloatingSplintToggled { .. } => Ok(TopologyCommandOutcome::Updated {
-            pending_focus: None,
-        }),
+        | Response::FloatingSplintToggled { visible: false, .. } => {
+            Ok(TopologyCommandOutcome::Updated {
+                pending_focus: None,
+            })
+        }
         response => bail!("splinterd returned unexpected topology response: {response:?}"),
     }
 }
@@ -4025,7 +4038,7 @@ async fn reconcile_managed_topology(
                 snapshot.revision >= pending.revision
                     && floating
                         .iter()
-                        .any(|entry| entry.splint.id == pending.splint_id)
+                        .any(|entry| entry.splint.id == pending.splint_id && entry.visible)
             })
             .map(|pending| pending.splint_id);
         let floating_applied = match reconcile_window_floating(
@@ -6269,6 +6282,43 @@ mod tests {
             topology_command_outcome(
                 Response::TopologyCommitted {
                     topology_revision: TopologyRevision::new(3),
+                },
+                None,
+            )
+            .unwrap(),
+            TopologyCommandOutcome::Updated {
+                pending_focus: None
+            }
+        );
+    }
+
+    #[test]
+    fn showing_floating_splint_focuses_it_while_hiding_does_not() {
+        let splint_id = SplintId::new();
+        assert_eq!(
+            topology_command_outcome(
+                Response::FloatingSplintToggled {
+                    splint_id,
+                    visible: true,
+                    topology_revision: TopologyRevision::new(5),
+                },
+                None,
+            )
+            .unwrap(),
+            TopologyCommandOutcome::Updated {
+                pending_focus: Some(PendingTopologyFocus {
+                    splint_id,
+                    revision: TopologyRevision::new(5),
+                    placeholder: None,
+                })
+            }
+        );
+        assert_eq!(
+            topology_command_outcome(
+                Response::FloatingSplintToggled {
+                    splint_id,
+                    visible: false,
+                    topology_revision: TopologyRevision::new(6),
                 },
                 None,
             )

@@ -287,14 +287,13 @@ impl App {
                 ))
             })
             .unwrap_or((8, 16));
-        let frame_pad = 6_u32;
         let min_w = cell_w.saturating_mul(16).max(64);
         let min_h = cell_h.saturating_mul(4).max(48);
         FloatingPaneLayout::compute(
             &self.panes.floating,
             area,
-            frame_pad,
-            frame_pad,
+            crate::renderer::FLOATING_FRAME_INSET_X,
+            crate::renderer::FLOATING_FRAME_INSET_Y,
             min_w,
             min_h,
         )
@@ -618,7 +617,11 @@ impl App {
             return false;
         }
         self.settle_sync_input_receivers();
-        self.input.sync_input.disengage()
+        if self.input.sync_input.disengage() {
+            self.presentation.full_redraw = true;
+            return true;
+        }
+        false
     }
 
     /// Reconciles synchronize-panes mode against all auto-disengage invariants.
@@ -1568,15 +1571,7 @@ impl App {
             .map_or("", |c| c.path.as_str());
         let progress_label = snapshot
             .and_then(|s| s.progress)
-            .and_then(|p| match p.state {
-                TerminalProgressState::Hidden => None,
-                TerminalProgressState::Normal => Some(format!("{}%", p.progress.unwrap_or(0))),
-                TerminalProgressState::Error => Some(format!("err {}%", p.progress.unwrap_or(100))),
-                TerminalProgressState::Indeterminate => Some("…".to_owned()),
-                TerminalProgressState::Paused => {
-                    Some(format!("paused {}%", p.progress.unwrap_or(0)))
-                }
-            });
+            .and_then(tabs::progress_label_from_protocol);
         let active_key = tab_state.active_tab_key();
         let index = tab_state
             .tabs

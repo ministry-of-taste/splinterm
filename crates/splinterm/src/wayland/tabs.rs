@@ -1113,9 +1113,7 @@ impl TabsState {
         &self,
         key: &WindowTabKey,
         template: Option<&ChromeTemplate>,
-        active_cwd: Option<&str>,
-        active_title: Option<&str>,
-        active_panes: usize,
+        active: &ActiveTabTemplateState<'_>,
     ) -> String {
         if self.pending_remote_tabs.contains_key(key)
             && let Some(profile) = key.endpoint.remote_profile()
@@ -1134,11 +1132,21 @@ impl TabsState {
             let is_active =
                 key.endpoint == self.active_endpoint && key.dojo_id == self.active_dojo_id();
             let view = self.tabs.get_by_key(key).and_then(|tab| tab.value.as_ref());
-            let (title, cwd, pane_count) = if is_active {
+            let inactive_progress = if is_active {
+                None
+            } else {
+                view.and_then(DojoTabView::progress_state)
+                    .and_then(progress_label_from_protocol)
+            };
+            let (title, cwd, pane_count, zoom, sync, progress, mode) = if is_active {
                 (
-                    active_title.unwrap_or(&identity.dojo_name),
-                    active_cwd.unwrap_or(""),
-                    active_panes.max(1),
+                    active.title.unwrap_or(&identity.dojo_name),
+                    active.cwd.unwrap_or(""),
+                    active.panes.max(1),
+                    active.zoom,
+                    active.sync,
+                    active.progress,
+                    active.mode,
                 )
             } else if let Some(view) = view {
                 let snapshot = view.pane.snapshot.as_ref();
@@ -1151,9 +1159,13 @@ impl TabsState {
                         .and_then(|s| s.cwd.as_ref())
                         .map_or("", |c| c.path.as_str()),
                     1 + view.inactive_panes.len() + view.floating_panes.len(),
+                    false,
+                    false,
+                    inactive_progress.as_deref(),
+                    None,
                 )
             } else {
-                (identity.dojo_name.as_str(), "", 1)
+                (identity.dojo_name.as_str(), "", 1, false, false, None, None)
             };
             let index = self
                 .tabs
@@ -1167,7 +1179,11 @@ impl TabsState {
                 title,
                 cwd,
                 panes: pane_count,
+                zoom,
+                sync,
                 remote: key.endpoint.remote_profile(),
+                progress,
+                mode,
                 host: Some(key.endpoint.remote_profile().unwrap_or("local")),
                 ..TemplateContext::default()
             };
@@ -1214,6 +1230,32 @@ fn label_among_tabs<'a>(
         ambiguous_tab_label(identity, &dojo_label, matching_ordinal)
     } else {
         dojo_label
+    }
+}
+
+pub(super) struct ActiveTabTemplateState<'a> {
+    pub(super) cwd: Option<&'a str>,
+    pub(super) title: Option<&'a str>,
+    pub(super) panes: usize,
+    pub(super) zoom: bool,
+    pub(super) sync: bool,
+    pub(super) progress: Option<&'a str>,
+    pub(super) mode: Option<&'a str>,
+}
+
+/// Formats protocol OSC 9;4 progress for `[bar]` and `[status]` templates.
+pub(super) fn progress_label_from_protocol(
+    progress: splinterm_protocol::TerminalProgress,
+) -> Option<String> {
+    use splinterm_protocol::TerminalProgressState;
+    match progress.state {
+        TerminalProgressState::Hidden => None,
+        TerminalProgressState::Normal => Some(format!("{}%", progress.progress.unwrap_or(0))),
+        TerminalProgressState::Error => Some(format!("err {}%", progress.progress.unwrap_or(100))),
+        TerminalProgressState::Indeterminate => Some("…".to_owned()),
+        TerminalProgressState::Paused => {
+            Some(format!("paused {}%", progress.progress.unwrap_or(0)))
+        }
     }
 }
 
@@ -1427,8 +1469,9 @@ impl App {
         Ok(())
     }
 
-    pub(super) fn prepare_tab_strip_text(&mut self, layout: &TabStripLayout) -> Result<()> {
+    pub(super) fn prepare_tab_strip_text(&mut self, layout: &TabStripLayout) -> Result<bool> {
         self.prepare_clipped_remote_host_text(layout)?;
+        let mut label_changed = false;
         let visible = layout
             .tabs
             .iter()
@@ -1465,6 +1508,27 @@ impl App {
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
         let active_panes = 1 + self.panes.inactive_panes.len() + self.panes.floating_panes.len();
+        let active_progress = std::iter::once(&self.panes.pane)
+            .chain(self.panes.inactive_panes.iter())
+            .chain(self.panes.floating_panes.iter())
+            .filter_map(|p| p.snapshot.as_ref().and_then(|s| s.progress))
+            .find_map(progress_label_from_protocol);
+        let active_mode = if self.modal.copy_mode.is_some() {
+            Some("COPY")
+        } else if self.modal.quick_select.is_some() {
+            Some("HINTS")
+        } else {
+            None
+        };
+        let active_template_state = ActiveTabTemplateState {
+            cwd: active_cwd.as_deref(),
+            title: active_title.as_deref(),
+            panes: active_panes,
+            zoom: self.presentation.zoomed_splint.is_some(),
+            sync: self.input.sync_input.is_active(),
+            progress: active_progress.as_deref(),
+            mode: active_mode,
+        };
         let template = self.presentation.bar.tab_template.clone();
         for tab in &layout.tabs {
             let key = tab.key();
@@ -1473,13 +1537,9 @@ impl App {
                 cell_width,
             );
             // The badge takes width from the label, never from the close control or remote pill.
-            let raw_label = self.tab_state.tab_label_by_key(
-                &key,
-                template.as_ref(),
-                active_cwd.as_deref(),
-                active_title.as_deref(),
-                active_panes,
-            );
+            let raw_label =
+                self.tab_state
+                    .tab_label_by_key(&key, template.as_ref(), &active_template_state);
             let source = crate::frontend::badged_tab_label(
                 self.tab_state
                     .agent
@@ -1500,6 +1560,7 @@ impl App {
                         && cached.bold == active
                 });
             if !current {
+                label_changed = true;
                 let style = if active {
                     ChromeTextStyle::Bold
                 } else {
@@ -1518,7 +1579,7 @@ impl App {
                 );
             }
         }
-        Ok(())
+        Ok(label_changed)
     }
 
     fn prepare_tab_action_text(&mut self) -> Result<()> {
@@ -3192,6 +3253,94 @@ mod tests {
         assert_eq!(
             label_among_tabs(&remote_key, &remote_id, strip.iter().cloned()),
             "Dojo 1 (2)"
+        );
+    }
+
+    #[test]
+    fn tab_label_template_reflects_active_sync_zoom_progress_and_mode() {
+        let lair_id = LairId::new();
+        let dojo_id = DojoId::new();
+        let identity = WindowDojoIdentity {
+            topology_revision: splinterm_core::TopologyRevision::new(1),
+            lair_id,
+            dojo_id,
+            lair_name: "work".to_owned(),
+            lair_retention: splinterm_core::LairRetention::Saved,
+            dojo_name: "Dojo 1".to_owned(),
+        };
+        let mut tabs_state = super::TabsState {
+            tabs: super::WindowTabSet::new(crate::tab::DojoTab::new(lair_id, dojo_id, None)),
+            primary_endpoint: super::EndpointId::Local,
+            restore_active_tab: None,
+            active_endpoint: super::EndpointId::Local,
+            active_identity: identity,
+            managed_tabs: true,
+            tab_strip_visible: true,
+            remote_display_identity: None,
+            remote_host_text: None,
+            remote_host_clipped: None,
+            tab_strip_layout: None,
+            tab_strip_pressed: None,
+            tab_label_cache: super::HashMap::new(),
+            tab_close_text: None,
+            tab_new_text: None,
+            pill_text_cache: super::SessionPickerTextCache::default(),
+            remote_statuses: super::HashMap::new(),
+            pending_remote_tabs: super::HashMap::new(),
+            remote_reconnect_button: None,
+            topology_updates: None,
+            topology_commands: None,
+            topology_settings: None,
+            session_switch_pending: false,
+            deferred_topology_updates: Vec::new(),
+            agent: super::super::agent_status::TabAgentStatus::new(
+                false,
+                crate::config::AgentStatusStyle::default(),
+            ),
+            layout_ledger: None,
+        };
+        let key = super::WindowTabKey::local(dojo_id);
+        let template = super::ChromeTemplate::parse(
+            "{index}: {dojo}{?zoom} [Z]{/zoom}{?sync} [SYNC]{/sync}{?progress} {progress}{/progress}{?mode} [{mode}]{/mode}",
+        )
+        .unwrap();
+
+        let idle = super::ActiveTabTemplateState {
+            cwd: Some("/tmp"),
+            title: Some("shell"),
+            panes: 3,
+            zoom: false,
+            sync: false,
+            progress: None,
+            mode: None,
+        };
+        assert_eq!(
+            tabs_state.tab_label_by_key(&key, Some(&template), &idle),
+            "1: Dojo 1"
+        );
+
+        let synced = super::ActiveTabTemplateState {
+            zoom: true,
+            sync: true,
+            progress: Some("65%"),
+            mode: Some("COPY"),
+            ..idle
+        };
+        assert_eq!(
+            tabs_state.tab_label_by_key(&key, Some(&template), &synced),
+            "1: Dojo 1 [Z] [SYNC] 65% [COPY]"
+        );
+
+        // Background tab with no loaded view must not inherit active tab's sync/zoom/mode flags.
+        let other_dojo = DojoId::new();
+        let other_key = super::WindowTabKey::local(other_dojo);
+        tabs_state
+            .tabs
+            .open_background(crate::tab::DojoTab::new(lair_id, other_dojo, None))
+            .unwrap();
+        assert_eq!(
+            tabs_state.tab_label_by_key(&other_key, Some(&template), &synced),
+            "Untitled Dojo"
         );
     }
 }
