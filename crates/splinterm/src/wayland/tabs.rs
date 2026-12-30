@@ -1469,6 +1469,24 @@ impl App {
         Ok(())
     }
 
+    fn active_tab_progress_label(&self) -> Option<String> {
+        std::iter::once(&self.panes.pane)
+            .chain(self.panes.inactive_panes.iter())
+            .chain(self.panes.floating_panes.iter())
+            .filter_map(|p| p.snapshot.as_ref().and_then(|s| s.progress))
+            .find_map(progress_label_from_protocol)
+    }
+
+    const fn active_tab_mode_label(&self) -> Option<&'static str> {
+        if self.modal.copy_mode.is_some() {
+            Some("COPY")
+        } else if self.modal.quick_select.is_some() {
+            Some("HINTS")
+        } else {
+            None
+        }
+    }
+
     pub(super) fn prepare_tab_strip_text(&mut self, layout: &TabStripLayout) -> Result<bool> {
         self.prepare_clipped_remote_host_text(layout)?;
         let mut label_changed = false;
@@ -1492,42 +1510,23 @@ impl App {
             .tab_state
             .displayed_tab_key()
             .unwrap_or_else(|| self.tab_state.active_tab_key());
-        let active_cwd = self
-            .panes
-            .pane
-            .snapshot
-            .as_ref()
+        let snapshot = self.panes.pane.snapshot.as_ref();
+        let active_cwd = snapshot
             .and_then(|s| s.cwd.as_ref())
             .map(|c| c.path.clone());
-        let active_title = self
-            .panes
-            .pane
-            .snapshot
-            .as_ref()
+        let active_title = snapshot
             .map(|s| s.title.as_str())
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
-        let active_panes = 1 + self.panes.inactive_panes.len() + self.panes.floating_panes.len();
-        let active_progress = std::iter::once(&self.panes.pane)
-            .chain(self.panes.inactive_panes.iter())
-            .chain(self.panes.floating_panes.iter())
-            .filter_map(|p| p.snapshot.as_ref().and_then(|s| s.progress))
-            .find_map(progress_label_from_protocol);
-        let active_mode = if self.modal.copy_mode.is_some() {
-            Some("COPY")
-        } else if self.modal.quick_select.is_some() {
-            Some("HINTS")
-        } else {
-            None
-        };
+        let active_progress = self.active_tab_progress_label();
         let active_template_state = ActiveTabTemplateState {
             cwd: active_cwd.as_deref(),
             title: active_title.as_deref(),
-            panes: active_panes,
+            panes: 1 + self.panes.inactive_panes.len() + self.panes.floating_panes.len(),
             zoom: self.presentation.zoomed_splint.is_some(),
             sync: self.input.sync_input.is_active(),
             progress: active_progress.as_deref(),
-            mode: active_mode,
+            mode: self.active_tab_mode_label(),
         };
         let template = self.presentation.bar.tab_template.clone();
         for tab in &layout.tabs {
