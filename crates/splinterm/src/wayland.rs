@@ -15123,7 +15123,7 @@ impl App {
                 height,
                 content_rect,
             )?;
-            if active_is_floating {
+            if active_is_floating && self.modal.quick_select.is_some() {
                 Self::paint_quick_select_overlay_parts(
                     self.modal.quick_select.as_ref(),
                     &mut self.presentation,
@@ -18960,6 +18960,11 @@ mod tests {
         let bg_tile = Splint::shell("/tmp".into());
         let bg_tile_id = bg_tile.id;
         let mut bg_opts = pane_options(bg_tile_id);
+        bg_opts.snapshot.title = "build".to_owned();
+        bg_opts.snapshot.cwd = Some(splinterm_protocol::TerminalWorkingDirectory {
+            host: None,
+            path: "/srv/app".to_owned(),
+        });
         bg_opts.snapshot.progress = Some(splinterm_protocol::TerminalProgress {
             state: splinterm_protocol::TerminalProgressState::Normal,
             progress: Some(40),
@@ -19015,7 +19020,7 @@ mod tests {
             .unwrap();
 
         let template = crate::chrome_template::ChromeTemplate::parse(
-            "{index}: {dojo}{?zoom} [Z]{/zoom}{?sync} [SYNC]{/sync}{?progress} {progress}{/progress}{?mode} [{mode}]{/mode}",
+            "{index}: {dojo} {title} {cwd} ({panes}){?zoom} [Z]{/zoom}{?sync} [SYNC]{/sync}{?progress} {progress}{/progress}{?mode} [{mode}]{/mode}",
         )
         .unwrap();
         let active_state = tabs::ActiveTabTemplateState {
@@ -19029,7 +19034,7 @@ mod tests {
         };
         assert_eq!(
             tab_state.tab_label_by_key(&bg_key, Some(&template), &active_state),
-            "2: Dojo 2 40%"
+            "2: Dojo 2 build /srv/app (1) 40%"
         );
     }
 

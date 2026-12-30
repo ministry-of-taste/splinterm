@@ -505,6 +505,19 @@ fn validate_exited_floating_close_target(
     Ok(true)
 }
 
+fn floating_close_not_found_outcome(
+    refreshed_floating: &[FloatingSplint],
+    target: SplintId,
+    expected_incarnation: Option<u64>,
+) -> Result<Option<TopologyCommandOutcome>> {
+    if !validate_exited_floating_close_target(refreshed_floating, target, expected_incarnation)? {
+        return Ok(Some(TopologyCommandOutcome::Updated {
+            pending_focus: None,
+        }));
+    }
+    Ok(None)
+}
+
 async fn close_floating_splint(
     connection: &mut Connection,
     dojo_id: DojoId,
@@ -574,6 +587,20 @@ async fn close_floating_splint(
             .await
         {
             Ok(response) => return topology_command_outcome(response, None),
+            Err(error)
+                if protocol_error(&error)
+                    .is_some_and(|failure| failure.code == ErrorCode::NotFound) =>
+            {
+                let (_, refreshed_floating) = inspect_floating_state(connection, dojo_id).await?;
+                if let Some(outcome) = floating_close_not_found_outcome(
+                    &refreshed_floating,
+                    target,
+                    expected_incarnation,
+                )? {
+                    return Ok(outcome);
+                }
+                return Err(error);
+            }
             Err(error)
                 if protocol_error(&error)
                     .is_some_and(|failure| failure.code == ErrorCode::StaleTopology)
@@ -1175,7 +1202,7 @@ async fn reconcile_window_floating(
     updates: &mpsc::Sender<WindowTopologyUpdate>,
     floating_pane_tasks: &mut HashMap<SplintId, PaneTask>,
 ) -> Result<bool> {
-    if *floating == next {
+    if *floating == next && focused.is_none() {
         return Ok(true);
     }
     let (added_entries, removed) = floating_identity_diff(floating, &next);
@@ -6445,7 +6472,18 @@ mod tests {
                 .is_err()
         );
         assert!(
-            super::validate_exited_floating_close_target(&[exited_entry], id, Some(4)).unwrap()
+            super::validate_exited_floating_close_target(&[exited_entry.clone()], id, Some(4))
+                .unwrap()
+        );
+        assert_eq!(
+            super::floating_close_not_found_outcome(&[], id, Some(4)).unwrap(),
+            Some(TopologyCommandOutcome::Updated {
+                pending_focus: None
+            })
+        );
+        assert_eq!(
+            super::floating_close_not_found_outcome(&[exited_entry], id, Some(4)).unwrap(),
+            None
         );
     }
 
