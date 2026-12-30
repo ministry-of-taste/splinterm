@@ -114,12 +114,12 @@
 //! client: a `splinterm` copy at the private prefix would satisfy
 //! trusted-UI matching, but
 //!
-//! * plain `cargo test` builds are unpackaged (zero source commit), so the
-//!   report names `NotPackaged` and `Execute` is refused before the gate,
+//! * plain `cargo test` builds are unpackaged (zero source commit), and even
+//!   a package's `check()` build runs this test from a synthetic temporary
+//!   prefix outside `/usr/bin` and `/nix/store`, so both fresh and adopted
+//!   reports name `NotPackaged` and `Execute` is refused before the gate,
 //!   although live handoff itself is enabled (the binary's
-//!   `live_handoff_support`, Plan 0061 M3.11b). A package's `check()` builds
-//!   them with its provenance, where the D8 refusal names
-//!   `RollbackUnavailable`. No seam overrides either refusal;
+//!   `live_handoff_support`, Plan 0061 M3.11b). No seam overrides that refusal;
 //! * the running daemon retains rollback authority, and finds the forward
 //!   pair's package record, only beside `/usr/bin` or a `/nix/store` output
 //!   (`package_provenance_path`), never at a private prefix, and a package
@@ -199,9 +199,8 @@ use splinterm_core::{
 };
 use splinterm_protocol::{
     ClientFrame, ClientRole, ControlMode, DaemonHandoffMode, ErrorCode, HandoffBlockingReason,
-    HandoffBuildProvenance, LaunchParameters, MAX_FRAME_BYTES, MAX_IMAGE_BYTES_PER_DAEMON,
-    PROTOCOL_VERSION, ProtocolError, Request, Response, ServerFrame, TerminalSnapshot,
-    encode_frame,
+    LaunchParameters, MAX_FRAME_BYTES, MAX_IMAGE_BYTES_PER_DAEMON, PROTOCOL_VERSION, ProtocolError,
+    Request, Response, ServerFrame, TerminalSnapshot, encode_frame,
     handoff_outcome::{HandoffOutcome, HandoffOutcomeKind},
     image_content_socket_path,
 };
@@ -2334,7 +2333,7 @@ fn adopt_case() {
         }
     );
     assert_window_restored_its_controller(&mut stage, &directory);
-    // Plan 0061 D8: the adopted daemon serves on, but hands off no further.
+    // Without a packaged prefix, the adopted daemon serves on and refuses another handoff.
     assert_refuses_another_handoff(&directory, record.source_daemon_generation + 1, &[]);
     assert_same_pid_serves(&mut stage, &directory, pid);
 
@@ -2601,15 +2600,11 @@ fn assert_refuses_another_handoff(
     };
     assert_eq!(report.daemon_generation, daemon_generation);
     assert!(!report.rollback_available, "{report:?}");
-    // A plain `cargo test` build is unpackaged, so its rollback reason is
-    // `NotPackaged`. A package's own `check()` builds the tests with its
-    // provenance (`build-local-package.sh` sets `local-committed-head`), so
-    // there the missing verification for this synthetic prefix is the reason.
-    let expected = if report.build.provenance == HandoffBuildProvenance::Unpackaged {
-        HandoffBlockingReason::NotPackaged
-    } else {
-        HandoffBlockingReason::RollbackUnavailable
-    };
+    // This test runs from a synthetic temporary prefix outside `/usr/bin` and
+    // `/nix/store`, so both plain `cargo test` builds and a package's `check()`
+    // build (`local-committed-head` / `release-candidate`) classify the adopted
+    // prefix as `NotPackaged`.
+    let expected = HandoffBlockingReason::NotPackaged;
     assert!(report.blocking_reasons.contains(&expected), "{report:?}");
     let Some(ServerFrame::Error { error, .. }) = &answers[answers.len() - 1] else {
         panic!("Execute was not refused: {answers:?}");
