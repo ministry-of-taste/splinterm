@@ -16,6 +16,7 @@ MANDATORY = (
     "mcp-tests",
     "package-automation",
     "renderer-contracts",
+    "packaging-lint",
     "nix",
     "arch-warning-check",
 )
@@ -163,7 +164,7 @@ class CiWorkflowTests(unittest.TestCase):
             "crates/splinterm/src/app/local_service.rs",
             "crates/splinterm/src/remote.rs",
             "crates/splinterm/src/renderer/fonts.rs",
-            "crates/splinterm/src/wayland.rs",
+            "crates/splinterm/src/wayland/features.rs",
         ):
             with self.subTest(path=path):
                 self.assertIsNotNone(selected.search(path))

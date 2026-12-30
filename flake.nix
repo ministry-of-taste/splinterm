@@ -6,7 +6,10 @@
   outputs =
     { self, nixpkgs }:
     let
-      systems = [ "x86_64-linux" ];
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
       forAllSystems = nixpkgs.lib.genAttrs systems;
     in
     {
@@ -24,6 +27,7 @@
         {
           default = package;
           splinterm = package;
+          splinterm-no-gpu = package.override { withGpu = false; };
           splinterm-with-mcp = package.override { withMcp = true; };
           # Graphical acceptance is opt-in, never part of ordinary flake check.
           desktop-test = import ./nix/desktop-test.nix { inherit self pkgs; };

@@ -431,6 +431,7 @@ mod tests {
                         agent_status: None,
                         foreground_app: None,
                     },
+                    floating: None,
                 },
             ),
             // Home is the remote owner's home, never the client's.
@@ -604,6 +605,7 @@ mod tests {
                                     agent_status: None,
                                     foreground_app: None,
                                 },
+                                floating: None,
                             },
                         })
                         .unwrap(),

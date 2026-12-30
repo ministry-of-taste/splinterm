@@ -1,7 +1,8 @@
 //! Window-local topology commands and updates shared across runtime boundaries.
 
 use splinterm_core::{
-    DojoId, LairId, LairRetention, LayoutNode, SplintId, SplitRatio, TopologyRevision,
+    Axis, DojoId, FloatingRect, FloatingSplint, LairId, LairRetention, LayoutNode, RotateDirection,
+    SplintId, SplitRatio, SplitSide, TopologyRevision,
 };
 use splinterm_protocol::{MutationTarget, PresetDojoLaunch, PresetTarget};
 
@@ -9,9 +10,14 @@ use super::{
     FontUpdate, SessionPickerItem, ThemeUpdate, WindowAccessCommand, WindowAccessUpdate,
     WindowPaneOptions,
 };
-use crate::navigation_projection::{
-    NavigationAction, NavigationExplorerSplintTarget, NavigationExplorerView, NavigationNodeId,
-    WindowAgentStatus,
+use crate::{
+    endpoint::EndpointId,
+    navigation_projection::{
+        NavigationAction, NavigationExplorerSplintTarget, NavigationExplorerView, NavigationNodeId,
+        WindowAgentStatus,
+    },
+    remote_session::RemoteSessionStatus,
+    tab::WindowTabKey,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -22,6 +28,15 @@ pub struct WindowDojoIdentity {
     pub lair_name: String,
     pub lair_retention: LairRetention,
     pub dojo_name: String,
+}
+
+impl WindowDojoIdentity {
+    /// Pairs this Dojo's identity with its owning [`EndpointId`] for collision-free
+    /// mixed local+remote tab indexing.
+    #[must_use]
+    pub const fn tab_key(&self, endpoint: EndpointId) -> WindowTabKey {
+        WindowTabKey::new(endpoint, self.dojo_id)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -219,7 +234,7 @@ pub enum WindowTopologyCommand {
     },
     CloseTabs {
         retain_dojo_id: DojoId,
-        dojo_ids: Vec<DojoId>,
+        targets: Vec<crate::tab::WindowTabKey>,
     },
     /// The person's explicit "Clear agent status" for one live incarnation.
     /// The trusted UI may only clear a status, never set one.
@@ -234,9 +249,177 @@ pub enum WindowTopologyCommand {
     },
     /// The **Agent access** list and its revokes (ADR 0014).
     Access(WindowAccessCommand),
+    /// Routes any topology command explicitly to a named local or remote endpoint.
+    Endpoint {
+        endpoint: EndpointId,
+        command: Box<WindowTopologyCommand>,
+    },
+    /// Connects a configured SSH profile and attaches a remote Dojo tab into
+    /// this Window (mixed local+remote Window support).
+    OpenRemoteProfile {
+        profile: String,
+    },
+    /// Reconnects an existing remote endpoint slot; `interactive = true` permits
+    /// an explicit user-triggered authentication prompt.
+    ReconnectRemote {
+        profile: String,
+        interactive: bool,
+    },
+    /// Swaps the layout positions of two tiled Splints in one Dojo.
+    SwapSplints {
+        dojo_id: DojoId,
+        first: SplintId,
+        second: SplintId,
+    },
+    /// Rotates tiled leaf Splints within one Dojo in pre-order.
+    RotateDojo {
+        dojo_id: DojoId,
+        direction: RotateDirection,
+    },
+    /// Flips the split axis (`Horizontal` <-> `Vertical`) of `target`'s parent branch.
+    TransposeSplit {
+        dojo_id: DojoId,
+        target: SplintId,
+    },
+    /// Proportionally rebalances split ratios across one Dojo's tiled tree.
+    EqualizeDojo {
+        dojo_id: DojoId,
+    },
+    /// Moves one tiled Splint into a new Dojo in the same Lair, keeping its PTY.
+    BreakSplintToDojo {
+        dojo_id: DojoId,
+        target: SplintId,
+        name: Option<String>,
+    },
+    /// Moves `source_splint_id` into the Dojo containing `target_splint_id`.
+    JoinSplintIntoDojo {
+        source_dojo_id: DojoId,
+        source_splint_id: SplintId,
+        target_dojo_id: DojoId,
+        target_splint_id: SplintId,
+        axis: Axis,
+        side: SplitSide,
+    },
+    /// Launches a bounded floating / scratchpad Splint attached to `dojo_id`.
+    AddFloatingSplint {
+        dojo_id: DojoId,
+        rect: Option<FloatingRect>,
+        command: Vec<String>,
+        title: Option<String>,
+    },
+    /// Toggles visibility of a floating Splint without stopping its PTY.
+    ToggleFloatingSplint {
+        dojo_id: DojoId,
+        splint_id: SplintId,
+    },
+    /// Updates a floating Splint's normalized bounding rectangle (`0..=1000`).
+    SetFloatingSplintRect {
+        dojo_id: DojoId,
+        splint_id: SplintId,
+        rect: FloatingRect,
+    },
+    /// Kills (if live) and removes a floating Splint from its owning Dojo.
+    CloseFloatingSplint {
+        dojo_id: DojoId,
+        splint_id: SplintId,
+    },
+    /// Captures bounded sanitized scrollback from `splint_id` on `endpoint` and
+    /// opens it with `$EDITOR` in a local floating scratchpad pane.
+    OpenScrollbackInEditor {
+        endpoint: EndpointId,
+        dojo_id: DojoId,
+        splint_id: SplintId,
+        incarnation: u64,
+    },
 }
 
 impl WindowTopologyCommand {
+    /// Wraps `self` with an explicit target [`EndpointId`].
+    #[must_use]
+    pub fn with_endpoint(self, endpoint: EndpointId) -> Self {
+        match self {
+            Self::Endpoint { command, .. } => Self::Endpoint { endpoint, command },
+            other => Self::Endpoint {
+                endpoint,
+                command: Box::new(other),
+            },
+        }
+    }
+
+    /// Returns the explicit target [`EndpointId`] of this command, defaulting to
+    /// [`EndpointId::Local`] for untagged commands.
+    #[must_use]
+    pub fn endpoint(&self) -> EndpointId {
+        match self {
+            Self::Endpoint { endpoint, .. } | Self::OpenScrollbackInEditor { endpoint, .. } => {
+                endpoint.clone()
+            }
+            Self::OpenRemoteProfile { profile } | Self::ReconnectRemote { profile, .. } => {
+                EndpointId::remote(profile).unwrap_or(EndpointId::Local)
+            }
+            _ => EndpointId::Local,
+        }
+    }
+
+    /// Unwraps an outer [`Self::Endpoint`] wrapper into `(endpoint, inner_command)`.
+    #[must_use]
+    pub fn unwrap_endpoint(self) -> (Option<EndpointId>, Self) {
+        match self {
+            Self::Endpoint { endpoint, command } => (Some(endpoint), *command),
+            other => (None, other),
+        }
+    }
+
+    /// Bind a pane action at the point of enqueue. Registry operations already
+    /// carry their own destination or apply to the entire Window.
+    #[must_use]
+    pub fn for_active_endpoint(self, active: &EndpointId) -> Self {
+        match self {
+            Self::Endpoint { .. }
+            | Self::CloseWindow
+            | Self::OpenRemoteProfile { .. }
+            | Self::ReconnectRemote { .. }
+            | Self::OpenScrollbackInEditor { .. } => self,
+            other => other.with_endpoint(active.clone()),
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn changes_tab_selection(&self) -> bool {
+        match self {
+            Self::Endpoint { command, .. } | Self::ExplorerContext { command, .. } => {
+                command.changes_tab_selection()
+            }
+            Self::ActivateTab { .. }
+            | Self::FocusSplint { .. }
+            | Self::OpenDojo { .. }
+            | Self::NewDojo { .. }
+            | Self::NewLair { .. }
+            | Self::OpenRemoteProfile { .. }
+            | Self::PickerNewDojo { .. }
+            | Self::PickerNewLair { .. }
+            | Self::NavigateLair { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// The pending frontend placeholder survives endpoint and Explorer wrappers.
+    #[must_use]
+    pub fn pending_split(&self) -> Option<(DojoId, SplintId, SplintId)> {
+        match self {
+            Self::Split {
+                dojo_id,
+                target,
+                pending: Some(pending),
+                ..
+            } => Some((*dojo_id, *target, *pending)),
+            Self::Endpoint { command, .. } | Self::ExplorerContext { command, .. } => {
+                command.pending_split()
+            }
+            _ => None,
+        }
+    }
+
     /// Whether this command waits while the Window is paused for a daemon
     /// handoff (Plan 0061 M3.12a): it changes the session, opens a prompt
     /// that only leads to such a change, or attaches panes, which a fenced
@@ -250,12 +433,15 @@ impl WindowTopologyCommand {
             | Self::RequestLairExplorer { .. }
             | Self::RequestSelector { .. }
             | Self::ActivateTab { .. }
+            | Self::ReconnectRemote { .. }
             // Listing and revoking access only read or reduce authority, so
             // the Window never holds them for a pause. While the Window waits
             // out a handoff, the topology manager abandons them like any
             // other daemon request, and a revoke says nothing was revoked.
             | Self::Access(_) => false,
-            Self::ExplorerContext { command, .. } => command.paused_during_handoff(),
+            Self::Endpoint { command, .. } | Self::ExplorerContext { command, .. } => {
+                command.paused_during_handoff()
+            }
             Self::OpenDojo { target, .. } => target.action != NavigationAction::ActivateDojo,
             Self::FocusSplint { target } => {
                 target.capability.action != NavigationAction::FocusSplint
@@ -283,12 +469,30 @@ impl WindowTopologyCommand {
             | Self::CloseTab { .. }
             | Self::CloseTabs { .. }
             | Self::ClearAgentStatus { .. }
-            | Self::ResetSplintTitle { .. } => true,
+            | Self::ResetSplintTitle { .. }
+            | Self::OpenRemoteProfile { .. }
+            | Self::SwapSplints { .. }
+            | Self::RotateDojo { .. }
+            | Self::TransposeSplit { .. }
+            | Self::EqualizeDojo { .. }
+            | Self::BreakSplintToDojo { .. }
+            | Self::JoinSplintIntoDojo { .. }
+            | Self::AddFloatingSplint { .. }
+            | Self::ToggleFloatingSplint { .. }
+            | Self::SetFloatingSplintRect { .. }
+            | Self::CloseFloatingSplint { .. }
+            | Self::OpenScrollbackInEditor { .. } => true,
         }
     }
 }
 
 pub enum WindowTopologyUpdate {
+    /// An optimistic edit was rejected before an authoritative snapshot was available.
+    SplitCancelled {
+        dojo_id: DojoId,
+        target: SplintId,
+        pending: SplintId,
+    },
     ShowExplorerPrompt {
         guard: ExplorerContextTarget,
         kind: LairPromptKind,
@@ -375,24 +579,101 @@ pub enum WindowTopologyUpdate {
     },
     Closed,
     Shutdown(String),
+    /// Tags any topology update with its originating local or remote [`EndpointId`].
+    Endpoint {
+        endpoint: EndpointId,
+        update: Box<WindowTopologyUpdate>,
+    },
+    /// Updates the floating scratchpad pane set for one Dojo.
+    FloatingUpdated {
+        endpoint: EndpointId,
+        topology_revision: TopologyRevision,
+        dojo_id: DojoId,
+        floating: Vec<FloatingSplint>,
+        added: Vec<WindowPaneOptions>,
+        removed: Vec<SplintId>,
+        focused: Option<SplintId>,
+    },
+    /// Reports live connection/reconnection status for a remote SSH endpoint slot.
+    RemoteStatus {
+        endpoint: EndpointId,
+        status: RemoteSessionStatus,
+    },
+    /// Restores a remote tab placeholder in exact tab order after a local ADR 0011
+    /// upgrade while non-interactive SSH reconnect is in progress.
+    RemoteTabPending {
+        endpoint: EndpointId,
+        lair_id: LairId,
+        dojo_id: DojoId,
+        focus: Option<SplintId>,
+        status: RemoteSessionStatus,
+    },
+    /// Reports a failure launching the scrollback-in-`$EDITOR` scratchpad capture.
+    ScrollbackEditorFailed(String),
 }
 
 impl WindowTopologyUpdate {
+    /// Wraps `self` with its originating [`EndpointId`].
+    #[must_use]
+    pub fn with_endpoint(self, endpoint: EndpointId) -> Self {
+        match self {
+            Self::Endpoint { update, .. } => Self::Endpoint { endpoint, update },
+            other => Self::Endpoint {
+                endpoint,
+                update: Box::new(other),
+            },
+        }
+    }
+
+    /// Only the launch endpoint sends updates without a wrapper.
+    #[must_use]
+    pub fn from_stream(self, primary: &EndpointId) -> (EndpointId, Self) {
+        match self {
+            Self::Endpoint { endpoint, update } => (endpoint, *update),
+            other => (primary.clone(), other),
+        }
+    }
+
+    /// Returns the explicit originating [`EndpointId`], defaulting to
+    /// [`EndpointId::Local`] for untagged updates.
+    #[must_use]
+    pub fn endpoint(&self) -> EndpointId {
+        match self {
+            Self::Endpoint { endpoint, .. }
+            | Self::FloatingUpdated { endpoint, .. }
+            | Self::RemoteStatus { endpoint, .. }
+            | Self::RemoteTabPending { endpoint, .. } => endpoint.clone(),
+            _ => EndpointId::Local,
+        }
+    }
+
+    /// Flush all earlier deferred pane replacements before input resumes.
+    #[must_use]
+    pub fn completes_reconnection(&self) -> bool {
+        match self {
+            Self::Endpoint { update, .. } => update.completes_reconnection(),
+            Self::Reconnected { .. } => true,
+            _ => false,
+        }
+    }
+
     /// Whether this update waits while the inline Dojo picker is open, so the
     /// picker never acts on a layout it did not show. A background tab
     /// (Plan 0067 M3) changes nothing the picker shows and is never deferred:
     /// the topology manager waits for its acknowledgement.
     #[must_use]
-    pub const fn defers_for_inline_picker(&self) -> bool {
-        matches!(
-            self,
+    pub fn defers_for_inline_picker(&self) -> bool {
+        match self {
+            Self::Endpoint { update, .. } => update.defers_for_inline_picker(),
             Self::Apply { .. }
-                | Self::OpenTab { activate: true, .. }
-                | Self::ActivateTab { .. }
-                | Self::ActivateSplint { .. }
-                | Self::RemoveTab { .. }
-                | Self::UpdateIdentity(_)
-        )
+            | Self::FloatingUpdated { .. }
+            | Self::OpenTab { activate: true, .. }
+            | Self::ActivateTab { .. }
+            | Self::ActivateSplint { .. }
+            | Self::RemoveTab { .. }
+            | Self::UpdateIdentity(_) => true,
+            _ => false,
+        }
     }
 }
 
@@ -444,6 +725,15 @@ mod tests {
             .defers_for_inline_picker()
         );
         assert!(!WindowTopologyUpdate::LairExplorerInvalidated.defers_for_inline_picker());
+        assert!(
+            WindowTopologyUpdate::Reconnected {
+                daemon_generation: 2,
+                reconnect_epoch: 4,
+                exited: Vec::new(),
+            }
+            .with_endpoint(EndpointId::remote("beta").unwrap())
+            .completes_reconnection()
+        );
     }
 
     #[test]

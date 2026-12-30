@@ -879,7 +879,10 @@ pub async fn resume_handed_off<A: WorkloadScopeAdopter>(
         });
         apply_captured_pixel_geometry(&mut terminal, size);
         drop(checkpoint);
-        pending.push((dojo_id, handed_off, terminal, config));
+        // A failed exec must recover by actual slice, including when the
+        // source Dojo disappeared from the layout after a join.
+        let slice = handed_off.evidence.workload_dojo_id.unwrap_or(dojo_id);
+        pending.push((slice, handed_off, terminal, config));
     }
 
     let identities = pending
@@ -910,17 +913,23 @@ pub async fn resume_handed_off<A: WorkloadScopeAdopter>(
     fleet.uncontained_dojos = failed_dojos.iter().copied().collect();
 
     for ((dojo_id, handed_off, terminal, config), scope) in pending.into_iter().zip(scopes) {
+        let uncontained = || {
+            handed_off.evidence.workload_dojo_id.map_or(
+                AdoptedPlacement::Uncontained,
+                AdoptedPlacement::UncontainedWithLaunchDojo,
+            )
+        };
         let placement = match scope {
             // Dropping the wrapper retains the scope: this manager keeps its
             // reference and never stops the slice under the Dojo's Splints.
             ResumeScope::Adopted(scope) if failed_dojos.contains(&dojo_id) => {
                 drop(scope);
-                AdoptedPlacement::Uncontained
+                uncontained()
             }
             ResumeScope::Adopted(mut scope) => scope
                 .take()
-                .map_or(AdoptedPlacement::Uncontained, AdoptedPlacement::Scope),
-            ResumeScope::Uncontained | ResumeScope::Failed => AdoptedPlacement::Uncontained,
+                .map_or_else(uncontained, AdoptedPlacement::Scope),
+            ResumeScope::Uncontained | ResumeScope::Failed => uncontained(),
         };
         let evidence = handed_off.evidence;
         match LiveSplintRuntime::adopt_staged(
@@ -1032,12 +1041,15 @@ fn restore_terminal(
         MAX_TERMINAL_CHECKPOINT_BYTES,
     )
     .ok()?;
-    let terminal = Terminal::restore_handoff_checkpoint(
+    let (terminal, decoded_schema) = Terminal::restore_handoff_checkpoint_with_schema(
         &bytes,
         budgets.image.clone(),
         budgets.kitty_upload.clone(),
     )
     .ok()?;
+    if decoded_schema != checkpoint.body().identity().schema {
+        return None;
+    }
     let dimensions = terminal
         .snapshot(splinterm_terminal::SnapshotRequest {
             max_scrollback_rows: 0,

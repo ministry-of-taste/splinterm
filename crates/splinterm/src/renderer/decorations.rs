@@ -10,11 +10,34 @@ use super::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DecorationMetrics {
+pub(crate) struct DecorationMetrics {
     pub(super) underline_position: i32,
     pub(super) underline_thickness: u32,
     pub(super) strike_position: i32,
     pub(super) strike_thickness: u32,
+}
+
+#[allow(dead_code, reason = "read-only accessors for Wave 2G/4A GPU backend")]
+impl DecorationMetrics {
+    #[must_use]
+    pub(crate) const fn underline_position(self) -> i32 {
+        self.underline_position
+    }
+
+    #[must_use]
+    pub(crate) const fn underline_thickness(self) -> u32 {
+        self.underline_thickness
+    }
+
+    #[must_use]
+    pub(crate) const fn strike_position(self) -> i32 {
+        self.strike_position
+    }
+
+    #[must_use]
+    pub(crate) const fn strike_thickness(self) -> u32 {
+        self.strike_thickness
+    }
 }
 
 impl From<CellMetrics> for DecorationMetrics {
@@ -29,7 +52,7 @@ impl From<CellMetrics> for DecorationMetrics {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) struct DecorationSpan {
+pub(crate) struct DecorationSpan {
     pub(super) column: u32,
     pub(super) row: u32,
     pub(super) cells: u32,
@@ -39,6 +62,54 @@ pub(super) struct DecorationSpan {
     pub(super) underline_uses_foreground: bool,
     pub(super) strike_color: [u8; 3],
     pub(super) metrics: DecorationMetrics,
+}
+
+#[allow(dead_code, reason = "read-only accessors for Wave 2G/4A GPU backend")]
+impl DecorationSpan {
+    #[must_use]
+    pub(crate) const fn column(self) -> u32 {
+        self.column
+    }
+
+    #[must_use]
+    pub(crate) const fn row(self) -> u32 {
+        self.row
+    }
+
+    #[must_use]
+    pub(crate) const fn cells(self) -> u32 {
+        self.cells
+    }
+
+    #[must_use]
+    pub(crate) const fn underline(self) -> UnderlineStyle {
+        self.underline
+    }
+
+    #[must_use]
+    pub(crate) const fn strikethrough(self) -> bool {
+        self.strikethrough
+    }
+
+    #[must_use]
+    pub(crate) const fn underline_color(self) -> [u8; 3] {
+        self.underline_color
+    }
+
+    #[must_use]
+    pub(crate) const fn underline_uses_foreground(self) -> bool {
+        self.underline_uses_foreground
+    }
+
+    #[must_use]
+    pub(crate) const fn strike_color(self) -> [u8; 3] {
+        self.strike_color
+    }
+
+    #[must_use]
+    pub(crate) const fn metrics(self) -> DecorationMetrics {
+        self.metrics
+    }
 }
 
 const PIXMAN_FIXED_ONE: i64 = 1 << 16;
@@ -322,7 +393,7 @@ fn paint_underline_style(
     }
 }
 
-fn underline_y_offset(
+pub(super) fn underline_y_offset(
     cell_height: u32,
     baseline: i32,
     metrics: DecorationMetrics,
@@ -338,6 +409,175 @@ fn underline_y_offset(
         .unwrap_or(i32::MAX)
         .saturating_sub(i32::try_from(bottom_reserve).unwrap_or(i32::MAX));
     natural.min(maximum)
+}
+
+/// Returns the deterministic A8 coverage mask for a curly underline span
+/// (`span_width` × `3 * thickness`) so GPU and CPU backends share one raster source.
+#[allow(dead_code, reason = "shared raster source for Wave 2G/4A GPU backend")]
+#[must_use]
+pub(crate) fn curly_underline_mask(span_width: u32, thickness: u32) -> Vec<u8> {
+    pixman_curly_a8_mask(span_width, thickness)
+}
+
+/// One colored solid rectangle emitted for an underline or strikethrough decoration.
+#[allow(
+    dead_code,
+    reason = "read-only render-plan DTO for Wave 2G/4A GPU backend"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DecorationRect {
+    pub(crate) rect: (i32, i32, u32, u32),
+    pub(crate) color: [u8; 4],
+}
+
+/// Resolved decoration geometry for one [`DecorationSpan`].
+#[allow(
+    dead_code,
+    reason = "read-only render-plan DTO for Wave 2G/4A GPU backend"
+)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedDecorationDraw {
+    pub(crate) rects: Vec<DecorationRect>,
+    pub(crate) curly: Option<CurlyUnderlineDraw>,
+}
+
+/// Placement and color for one curly underline A8 mask.
+#[allow(
+    dead_code,
+    reason = "read-only render-plan DTO for Wave 2G/4A GPU backend"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CurlyUnderlineDraw {
+    pub(crate) x: i32,
+    pub(crate) y: i32,
+    pub(crate) width: u32,
+    pub(crate) thickness: u32,
+    pub(crate) color: [u8; 4],
+}
+
+#[allow(
+    dead_code,
+    clippy::too_many_lines,
+    reason = "read-only render-plan helper keeps all Foot underline styles and strikethrough in one dispatch"
+)]
+pub(super) fn resolve_decoration_span(
+    frame: &SnapshotFrame,
+    geometry: &WindowGeometry,
+    span: &DecorationSpan,
+    foreground_override: Option<[u8; 3]>,
+) -> Option<ResolvedDecorationDraw> {
+    let (x, row_top, _, _) = frame.cell_rect(geometry, span.column, span.row)?;
+    let span_width = frame.cell_width.saturating_mul(span.cells);
+    let underline_rgb = if span.underline_uses_foreground {
+        foreground_override.unwrap_or(span.underline_color)
+    } else {
+        span.underline_color
+    };
+    let underline_color = [underline_rgb[0], underline_rgb[1], underline_rgb[2], 0xff];
+    let thickness = span.metrics.underline_thickness.max(1);
+    let underline_y = row_top
+        + underline_y_offset(
+            frame.cell_height,
+            frame.baseline,
+            span.metrics,
+            span.underline,
+        );
+    let mut rects = Vec::new();
+    let mut curly = None;
+    match span.underline {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => {
+            rects.push(DecorationRect {
+                rect: (x, underline_y, span_width, thickness),
+                color: underline_color,
+            });
+        }
+        UnderlineStyle::Double => {
+            rects.push(DecorationRect {
+                rect: (x, underline_y, span_width, thickness),
+                color: underline_color,
+            });
+            rects.push(DecorationRect {
+                rect: (
+                    x,
+                    underline_y + i32::try_from(thickness.saturating_mul(2)).unwrap_or(0),
+                    span_width,
+                    thickness,
+                ),
+                color: underline_color,
+            });
+        }
+        UnderlineStyle::Curly => {
+            curly = Some(CurlyUnderlineDraw {
+                x,
+                y: underline_y,
+                width: span_width,
+                thickness,
+                color: underline_color,
+            });
+        }
+        UnderlineStyle::Dotted => {
+            let mut per_cell = (frame.cell_width / thickness) / 2;
+            if per_cell == 0 {
+                per_cell = 1;
+            }
+            let mut spacing = vec![thickness; usize::try_from(per_cell).unwrap_or(1)];
+            let used = per_cell.saturating_mul(2).saturating_mul(thickness);
+            let mut remaining = frame.cell_width.saturating_sub(used);
+            let mut index = 0_usize;
+            while remaining > 0 {
+                spacing[index] = spacing[index].saturating_add(1);
+                remaining -= 1;
+                index = (index + 1) % spacing.len();
+            }
+            let mut dot_x = 0_u32;
+            for gap in spacing {
+                if dot_x >= span_width {
+                    break;
+                }
+                rects.push(DecorationRect {
+                    rect: (
+                        x + i32::try_from(dot_x).unwrap_or(0),
+                        underline_y,
+                        thickness.min(span_width - dot_x),
+                        thickness,
+                    ),
+                    color: underline_color,
+                });
+                dot_x = dot_x.saturating_add(thickness).saturating_add(gap);
+            }
+        }
+        UnderlineStyle::Dashed => {
+            let dash = span_width.div_ceil(3);
+            for offset in [0, dash.saturating_mul(2)] {
+                if offset < span_width {
+                    rects.push(DecorationRect {
+                        rect: (
+                            x + i32::try_from(offset).unwrap_or(0),
+                            underline_y,
+                            dash.min(span_width - offset),
+                            thickness,
+                        ),
+                        color: underline_color,
+                    });
+                }
+            }
+        }
+    }
+    if span.strikethrough {
+        let strike_rgb = foreground_override.unwrap_or(span.strike_color);
+        let strike_color = [strike_rgb[0], strike_rgb[1], strike_rgb[2], 0xff];
+        rects.push(DecorationRect {
+            rect: (
+                x,
+                row_top + frame.baseline - span.metrics.strike_position,
+                span_width,
+                span.metrics.strike_thickness,
+            ),
+            color: strike_color,
+        });
+    }
+    Some(ResolvedDecorationDraw { rects, curly })
 }
 
 pub(super) fn paint_decoration_span(

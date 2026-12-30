@@ -32,31 +32,36 @@ use splinterm::{
         DiagnosticErrorCode, DiagnosticEventCode, DiagnosticLevel, global as diagnostics_global,
         initialize_graphical, install_termination_signal_task,
     },
-    endpoint::ConnectionFactory,
+    endpoint::{ConnectionFactory, EndpointId},
     handoff_control::{CONTROL_RESTORE_WINDOW, TICKET_CLAIM_DEADLINE, claim_resume_ticket},
     handoff_status::RECONNECT_WINDOW,
     session_picker::dojo_has_fully_running_pane_layout,
+    tab::WindowTabKey,
 };
-use splinterm_core::{DojoId, SplintId};
-use splinterm_protocol::{Request, Response, window_resume::WindowResumeRecord};
+use splinterm_core::{DojoId, LairId, SplintId};
+use splinterm_protocol::{
+    Request, Response,
+    window_resume::{WindowResumeEndpoint, WindowResumeRecord},
+};
 
 use super::{
     cli::load_graphical_configuration,
     pane_bridge::{UNTRUSTED_AFTER_UPGRADE, layout_splint_ids, refused_as_untrusted},
-    window::{WindowResume, run_resumed_multipane_window},
+    window::{ResumedTabSpec, WindowResume, run_resumed_multipane_window},
 };
 use crate::handoff_acquire::AcquiredWindowResume;
 
-/// What a relaunched Window rebuilds from the daemon's topology.
+/// What a relaunched Window rebuilds from the daemon's topology (v2 mixed
+/// local+remote tabs preserved in exact recorded tab order).
 #[derive(Debug)]
 pub(super) struct WindowRestorePlan {
-    /// The first surviving tab, its default focus set to the recorded one.
+    /// The first surviving local tab, its default focus set to the recorded one.
     pub(super) first: splinterm_core::Dojo,
-    /// The other surviving tabs, in order, with their recorded focus.
-    pub(super) rest: Vec<(DojoId, Option<SplintId>)>,
+    /// All remaining tabs (local and remote) in their exact recorded order.
+    pub(super) rest: Vec<ResumedTabSpec>,
     /// The recorded active tab, or the nearest surviving tab after it, else
     /// the last one.
-    pub(super) active: DojoId,
+    pub(super) active: WindowTabKey,
 }
 
 impl WindowRestorePlan {
@@ -64,12 +69,16 @@ impl WindowRestorePlan {
         1 + self.rest.len()
     }
 
-    /// Every Splint of the tabs this plan restores, from the daemon's Lairs:
-    /// the panes that may present the resume ticket.
+    /// Every local Splint of the tabs this plan restores, from the daemon's
+    /// Lairs: the local panes that may present the resume ticket. Remote tabs
+    /// never receive local continuation tickets.
     fn splints(&self, lairs: &[splinterm_core::Lair]) -> Vec<SplintId> {
         let mut splints = Vec::new();
         layout_splint_ids(&self.first.root, &mut splints);
-        for (dojo_id, _) in &self.rest {
+        for tab in &self.rest {
+            let ResumedTabSpec::Local { dojo_id, .. } = tab else {
+                continue;
+            };
             if let Some(dojo) = lairs
                 .iter()
                 .flat_map(|lair| lair.dojos.iter())
@@ -82,44 +91,114 @@ impl WindowRestorePlan {
     }
 }
 
-/// Matches the record against the daemon's Lairs. A recorded Dojo that is
-/// gone, or no longer has every pane running, is skipped, as the ordinary
-/// reopen path would refuse it; a recorded focus that its Dojo no longer
-/// holds falls back to the Dojo's own default.
+/// Matches the record against the local daemon's Lairs while preserving remote
+/// tabs in exact recorded tab order. A local Dojo that is gone or no longer has
+/// every pane running is skipped; a recorded focus that its Dojo no longer
+/// holds falls back to the Dojo's own default. Remote tabs are retained for
+/// non-interactive background SSH reconnection.
 pub(super) fn plan_window_restore(
     record: &WindowResumeRecord,
     lairs: &[splinterm_core::Lair],
 ) -> Option<WindowRestorePlan> {
+    enum Entry {
+        Local(usize, splinterm_core::Dojo, Option<SplintId>),
+        Remote {
+            index: usize,
+            profile: String,
+            lair_id: LairId,
+            dojo_id: DojoId,
+            focus: Option<SplintId>,
+        },
+    }
+
+    impl Entry {
+        fn index(&self) -> usize {
+            match self {
+                Self::Local(index, ..) | Self::Remote { index, .. } => *index,
+            }
+        }
+
+        fn key(&self) -> WindowTabKey {
+            match self {
+                Self::Local(_, dojo, _) => WindowTabKey::local(dojo.id),
+                Self::Remote {
+                    profile, dojo_id, ..
+                } => WindowTabKey::new(
+                    EndpointId::remote(profile).unwrap_or(EndpointId::Local),
+                    *dojo_id,
+                ),
+            }
+        }
+    }
+
     let mut surviving = Vec::with_capacity(record.tabs.len());
     for (index, tab) in record.tabs.iter().enumerate() {
-        let Some(dojo) = lairs
-            .iter()
-            .flat_map(|lair| lair.dojos.iter())
-            .find(|dojo| dojo.id == tab.dojo_id)
-        else {
-            continue;
-        };
-        if !dojo_has_fully_running_pane_layout(dojo) {
-            continue;
+        match &tab.endpoint {
+            WindowResumeEndpoint::Local => {
+                let Some(dojo) = lairs
+                    .iter()
+                    .flat_map(|lair| lair.dojos.iter())
+                    .find(|dojo| dojo.id == tab.dojo_id)
+                else {
+                    continue;
+                };
+                if !dojo_has_fully_running_pane_layout(dojo) {
+                    continue;
+                }
+                let focus = tab
+                    .focus
+                    .filter(|focus| dojo.root.find_splint(*focus).is_some());
+                surviving.push(Entry::Local(index, dojo.clone(), focus));
+            }
+            WindowResumeEndpoint::Remote { profile } => {
+                surviving.push(Entry::Remote {
+                    index,
+                    profile: profile.clone(),
+                    lair_id: tab.lair_id,
+                    dojo_id: tab.dojo_id,
+                    focus: tab.focus,
+                });
+            }
         }
-        let focus = tab
-            .focus
-            .filter(|focus| dojo.root.find_splint(*focus).is_some());
-        surviving.push((index, dojo.clone(), focus));
     }
+    let first_local_pos = surviving
+        .iter()
+        .position(|entry| matches!(entry, Entry::Local(..)))?;
     let active = surviving
         .iter()
-        .find(|(index, ..)| *index >= record.active)
+        .find(|entry| entry.index() >= record.active)
         .or_else(|| surviving.last())
-        .map(|(_, dojo, _)| dojo.id)?;
-    let mut surviving = surviving.into_iter();
-    let (_, mut first, focus) = surviving.next()?;
+        .map(Entry::key)?;
+    let Entry::Local(_, mut first, focus) = surviving.remove(first_local_pos) else {
+        unreachable!("checked local entry at first_local_pos");
+    };
     if let Some(focus) = focus {
         first.default_focus = focus;
     }
+    let rest = surviving
+        .into_iter()
+        .map(|entry| match entry {
+            Entry::Local(_, dojo, focus) => ResumedTabSpec::Local {
+                dojo_id: dojo.id,
+                focus,
+            },
+            Entry::Remote {
+                profile,
+                lair_id,
+                dojo_id,
+                focus,
+                ..
+            } => ResumedTabSpec::Remote {
+                profile,
+                lair_id,
+                dojo_id,
+                focus,
+            },
+        })
+        .collect();
     Some(WindowRestorePlan {
         first,
-        rest: surviving.map(|(_, dojo, focus)| (dojo.id, focus)).collect(),
+        rest,
         active,
     })
 }
@@ -293,6 +372,7 @@ mod tests {
             lair_id: lair.id,
             dojo_id: dojo.id,
             focus,
+            endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
         }
     }
 
@@ -330,11 +410,60 @@ mod tests {
         assert_eq!(
             plan.rest,
             vec![
-                (dojos[1].id, None),
-                (dojos[2].id, Some(dojos[2].default_focus))
+                ResumedTabSpec::Local {
+                    dojo_id: dojos[1].id,
+                    focus: None,
+                },
+                ResumedTabSpec::Local {
+                    dojo_id: dojos[2].id,
+                    focus: Some(dojos[2].default_focus),
+                },
             ]
         );
-        assert_eq!(plan.active, dojos[1].id);
+        assert_eq!(plan.active, WindowTabKey::local(dojos[1].id));
+    }
+
+    #[test]
+    fn mixed_local_and_remote_tabs_restore_in_order_and_ticket_covers_only_local() {
+        let local_dojo = running_dojo("local");
+        let lair = lair_of(vec![local_dojo.clone()]);
+        let remote_lair = LairId::new();
+        let remote_dojo = DojoId::new();
+        let remote_focus = SplintId::new();
+        let plan = plan_window_restore(
+            &record(
+                vec![
+                    tab(&lair, &local_dojo, Some(local_dojo.default_focus)),
+                    WindowResumeTab::remote(
+                        "wintermute",
+                        remote_lair,
+                        remote_dojo,
+                        Some(remote_focus),
+                    ),
+                ],
+                1,
+            ),
+            std::slice::from_ref(&lair),
+        )
+        .unwrap();
+        assert_eq!(plan.first.id, local_dojo.id);
+        assert_eq!(
+            plan.rest,
+            vec![ResumedTabSpec::Remote {
+                profile: "wintermute".into(),
+                lair_id: remote_lair,
+                dojo_id: remote_dojo,
+                focus: Some(remote_focus),
+            }]
+        );
+        assert_eq!(
+            plan.active,
+            WindowTabKey::remote("wintermute", remote_dojo).unwrap()
+        );
+        assert_eq!(
+            plan.splints(std::slice::from_ref(&lair)),
+            vec![local_dojo.default_focus]
+        );
     }
 
     #[test]
@@ -364,7 +493,7 @@ mod tests {
         assert_eq!(plan.first.default_focus, dojos[0].default_focus);
         assert!(plan.rest.is_empty());
         // The active tab and every tab after it are gone: the last survivor.
-        assert_eq!(plan.active, dojos[0].id);
+        assert_eq!(plan.active, WindowTabKey::local(dojos[0].id));
 
         let unrelated = lair_of(vec![running_dojo("other")]);
         assert!(

@@ -144,6 +144,8 @@ pub fn phase4_benchmark_json(samples: usize) -> Result<serde_json::Value> {
                         row_id: Some(u64::try_from(row + 1).context("benchmark row ID fits u64")?),
                         linebreak: false,
                         cells: vec![cell.clone(); columns],
+                        prompt_mark: None,
+                        hyperlinks: Vec::new(),
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -156,6 +158,10 @@ pub fn phase4_benchmark_json(samples: usize) -> Result<serde_json::Value> {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         };
         let mut block_snapshot = snapshot.clone();
         for row in &mut block_snapshot.visible_rows {

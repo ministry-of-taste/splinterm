@@ -36,6 +36,7 @@ use std::{
     future::Future,
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd},
+    path::Path,
     sync::Arc,
     time::Duration,
 };
@@ -864,6 +865,10 @@ pub fn build_handoff_manifests(
     )
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "forward and rollback manifest construction share one validated descriptor table and Nix store prefix binding"
+)]
 fn build_manifests(
     authority: &ManifestAuthority<'_>,
     captures: &HandoffCaptures,
@@ -920,6 +925,16 @@ fn build_manifests(
         .collect();
     let revision = inputs.topology.revision().get();
     let negotiated = authority.negotiated;
+    let rollback_install_prefix = inputs.install_prefix.directory().to_path_buf();
+    let forward_install_prefix = authority
+        .snapshots
+        .forward()
+        .daemon()
+        .source()
+        .path
+        .parent()
+        .filter(|dir| crate::package_provenance::is_nix_store_bin_prefix(dir))
+        .map_or_else(|| rollback_install_prefix.clone(), Path::to_path_buf);
     let forward = HandoffManifestV1 {
         schema: HANDOFF_MANIFEST_SCHEMA_V1,
         kind: ManifestKind::Forward,
@@ -934,7 +949,7 @@ fn build_manifests(
         handoff_protocol: negotiated.handoff_protocol,
         terminal_checkpoint_schema: negotiated.terminal_checkpoint,
         descriptor_manifest_schema: negotiated.descriptor_manifest,
-        install_prefix: inputs.install_prefix.directory().to_path_buf(),
+        install_prefix: forward_install_prefix,
         executable_pairs: ExecutablePairSetEvidence::from_verified(
             authority.snapshots,
             &authority.reports,
@@ -952,6 +967,7 @@ fn build_manifests(
         target_generation: forward.source_generation,
         source_daemon_generation: forward.target_daemon_generation,
         target_daemon_generation: forward.source_daemon_generation,
+        install_prefix: rollback_install_prefix,
         counterpart_manifest_slot: HandoffDescriptorSlot::CheckpointManifest,
         ..forward.clone()
     };
@@ -1219,6 +1235,7 @@ fn manifest_splint(
     Ok(ManifestSplint {
         lair_id,
         dojo_id,
+        workload_dojo_id: evidence.workload_dojo_id.filter(|id| *id != dojo_id),
         splint_id,
         incarnation: evidence.incarnation.value(),
         pty: ManifestPtyIdentity {
@@ -1257,6 +1274,7 @@ fn manifest_excluded_splint(
     Some(ManifestExcludedSplint {
         lair_id,
         dojo_id,
+        workload_dojo_id: handle.workload_dojo_id().filter(|id| *id != dojo_id),
         splint_id: handle.splint_id,
         incarnation: handle.incarnation.value(),
         child_pid: handle.child_pid(),
@@ -1276,7 +1294,12 @@ fn placement(topology: &Topology, splint_id: SplintId) -> Option<(LairId, DojoId
     topology.lairs().find_map(|lair| {
         lair.dojos
             .iter()
-            .find(|dojo| dojo.root.find_splint(splint_id).is_some())
+            .find(|dojo| {
+                dojo.root.find_splint(splint_id).is_some()
+                    || topology
+                        .find_floating_splint(splint_id)
+                        .is_some_and(|(dojo_id, _)| dojo_id == dojo.id)
+            })
             .map(|dojo| (lair.id, dojo.id))
     })
 }
@@ -1310,7 +1333,7 @@ pub(crate) mod tests {
     };
 
     use splinterm_pty::{LinuxPtyBackend, PtyCommand};
-    use splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2;
+    use splinterm_terminal::{TERMINAL_CHECKPOINT_SCHEMA_V2, TERMINAL_CHECKPOINT_SCHEMA_V3};
     use tokio::sync::Barrier;
 
     use super::*;
@@ -1366,7 +1389,7 @@ pub(crate) mod tests {
         handle.prepare_pty_handoff_within(&budget).await
     }
 
-    /// Real PTY Splints, each the default focus of its own Lair.
+    /// Real PTY Splints and the topology the daemon persists before exec.
     struct Fleet {
         topology: Topology,
         runtimes: Vec<LiveSplintRuntime>,
@@ -1394,6 +1417,84 @@ pub(crate) mod tests {
                         .unwrap(),
                 );
             }
+            Self { topology, runtimes }
+        }
+
+        async fn with_floating_splints(config: &LiveSplintConfig) -> Self {
+            use splinterm_core::{FloatingRect, Splint, SplintState};
+            let mut fleet = Self::spawn_with(&[CAT], config).await;
+            let dojo = fleet.topology.lairs().next().unwrap().dojos[0].id;
+            let mut live = Splint::shell("/tmp".into());
+            let id = live.id;
+            live.state = SplintState::Running;
+            let command = PtyCommand::new("/bin/sh", "/tmp").args(["-c", CAT]);
+            fleet.runtimes.push(
+                LiveSplintRuntime::spawn(id, backend(), command, config.clone())
+                    .await
+                    .unwrap(),
+            );
+            // The newest recorded incarnation belongs to a process that
+            // exited before the handoff and has no descriptor to carry.
+            let mut exited = Splint::shell("/tmp".into());
+            exited.state = SplintState::Exited(0);
+            exited.last_incarnation = Some(crate::ProcessIncarnation::allocate().value() + 1024);
+            for pane in [live, exited] {
+                fleet
+                    .topology
+                    .add_floating_splint_at(
+                        fleet.topology.revision(),
+                        dojo,
+                        pane,
+                        false,
+                        FloatingRect::default(),
+                    )
+                    .unwrap();
+            }
+            fleet
+        }
+
+        async fn moved_in_systemd(
+            units: &crate::cgroup::WorkloadUnitManager,
+            config: &LiveSplintConfig,
+        ) -> Self {
+            use splinterm_core::{Axis, Splint, SplitRatio, SplitSide};
+            let mut topology = Topology::new();
+            let dojo = &topology
+                .create_lair("movement", "/tmp".into())
+                .unwrap()
+                .dojos[0];
+            let launch = dojo.id;
+            let witness = dojo.default_focus;
+            let second = Splint::shell("/tmp".into());
+            let moving = second.id;
+            topology
+                .split_splint(
+                    witness,
+                    second,
+                    Axis::Vertical,
+                    SplitSide::Second,
+                    SplitRatio::new(500).unwrap(),
+                )
+                .unwrap();
+            let mut runtimes = Vec::new();
+            for id in [witness, moving] {
+                let incarnation = crate::ProcessIncarnation::allocate();
+                let prepared = units.prepare(launch, id, incarnation.value()).unwrap();
+                let runtime = LiveSplintRuntime::spawn_with_placement(
+                    id,
+                    incarnation,
+                    backend(),
+                    PtyCommand::new("/bin/sh", "/tmp").args(["-c", CAT]),
+                    config.clone(),
+                    move |identity| prepared.place(identity),
+                )
+                .await
+                .unwrap();
+                runtimes.push(runtime);
+            }
+            topology
+                .break_splint_to_dojo_at(topology.revision(), moving, None)
+                .unwrap();
             Self { topology, runtimes }
         }
 
@@ -1441,7 +1542,11 @@ pub(crate) mod tests {
         HandoffCapabilities {
             private_protocol: exact(1),
             handoff_protocol: exact(1),
-            terminal_checkpoint: exact(TERMINAL_CHECKPOINT_SCHEMA_V2),
+            terminal_checkpoint: VersionRange::new(
+                TERMINAL_CHECKPOINT_SCHEMA_V2,
+                TERMINAL_CHECKPOINT_SCHEMA_V3,
+            )
+            .unwrap(),
             descriptor_manifest: exact(HANDOFF_MANIFEST_SCHEMA_V1),
         }
     }
@@ -2283,6 +2388,7 @@ pub(crate) mod tests {
         let recorded = ManifestExcludedSplint {
             lair_id,
             dojo_id,
+            workload_dojo_id: None,
             splint_id: exited,
             incarnation: handle.incarnation.value(),
             child_pid: handle.child_pid(),
@@ -2627,6 +2733,7 @@ pub(crate) mod tests {
     /// The fixture keeps the sealed executable pairs and the install prefix
     /// alive.
     pub(crate) struct OldSideHandoff {
+        pub(crate) forward_daemon: OwnedFd,
         pub(crate) forward_client: OwnedFd,
         pub(crate) rollback_daemon: OwnedFd,
         pub(crate) rollback_client: OwnedFd,
@@ -2640,13 +2747,19 @@ pub(crate) mod tests {
         _fixture: AuthorityFixture,
     }
 
+    pub(crate) enum TestFleet<'a> {
+        Scripts(&'a [&'a str]),
+        Floating,
+        MovedInSystemd(&'a crate::cgroup::WorkloadUnitManager),
+    }
+
     /// Spawns one real PTY Splint per script with the daemon's shared budgets,
     /// which a handoff checkpoint records ([`ADOPTION_BUDGET_BYTES`] each),
     /// waits until each printed `ready`, captures them all, builds the
     /// manifests as daemon generation 1 naming `listeners`, and ends every
     /// actor for handoff.
     pub(crate) async fn hand_off_fleet(
-        scripts: &[&str],
+        source: TestFleet<'_>,
         listeners: ListenerDescriptors,
     ) -> OldSideHandoff {
         let mut adoptable = config();
@@ -2656,7 +2769,11 @@ pub(crate) mod tests {
         adoptable.terminal.shared_kitty_upload_budget = Some(
             splinterm_terminal::SharedKittyUploadBudget::new(ADOPTION_BUDGET_BYTES),
         );
-        let mut fleet = Fleet::spawn_with(scripts, &adoptable).await;
+        let mut fleet = match source {
+            TestFleet::Scripts(scripts) => Fleet::spawn_with(scripts, &adoptable).await,
+            TestFleet::Floating => Fleet::with_floating_splints(&adoptable).await,
+            TestFleet::MovedInSystemd(units) => Fleet::moved_in_systemd(units, &adoptable).await,
+        };
         for handle in fleet.handles() {
             // The daemon records each spawned incarnation in the Topology.
             assert!(
@@ -2706,6 +2823,7 @@ pub(crate) mod tests {
         }
         let duplicate = |descriptor: BorrowedFd<'_>| descriptor.try_clone_to_owned().unwrap();
         OldSideHandoff {
+            forward_daemon: duplicate(fixture.snapshots.forward().daemon().descriptor()),
             forward_client: duplicate(fixture.snapshots.forward().client().descriptor()),
             rollback_daemon: duplicate(fixture.snapshots.rollback().daemon().descriptor()),
             rollback_client: duplicate(fixture.snapshots.rollback().client().descriptor()),
@@ -2717,5 +2835,85 @@ pub(crate) mod tests {
             handed_off,
             _fixture: fixture,
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn negotiated_v2_and_v3_terminal_checkpoints_round_trip_cleanly() {
+        let mut cfg = config();
+        let image_budget = splinterm_terminal::SharedImageBudget::new(ADOPTION_BUDGET_BYTES);
+        let kitty_budget = splinterm_terminal::SharedKittyUploadBudget::new(ADOPTION_BUDGET_BYTES);
+        cfg.terminal.shared_image_budget = Some(image_budget.clone());
+        cfg.terminal.shared_kitty_upload_budget = Some(kitty_budget.clone());
+        let fleet = Fleet::spawn_with(&[CAT], &cfg).await;
+        let handle = fleet.runtimes[0].handle();
+        handle.input(b"checkpoint-line\n".to_vec()).await.unwrap();
+        time::timeout(Duration::from_secs(5), async {
+            while !snapshot_text(&handle.snapshot().await.unwrap()).contains("checkpoint-line") {
+                time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("output arrived before capture");
+
+        let budget = HandoffCheckpointBudget::new(MAX_HANDOFF_CHECKPOINT_AGGREGATE_BYTES);
+        for schema in [TERMINAL_CHECKPOINT_SCHEMA_V2, TERMINAL_CHECKPOINT_SCHEMA_V3] {
+            let mut lease = handle
+                .prepare_pty_handoff_within_schema(&budget, schema)
+                .await
+                .unwrap();
+            let body = lease
+                .take_checkpoint_body()
+                .expect("sealed checkpoint body");
+            assert_eq!(body.identity().schema, schema);
+            let dup = rustix::io::fcntl_dupfd_cloexec(body.descriptor(), 3).unwrap();
+            let mapped = splinterm_filemap::ReadOnlyFileMap::from_sealed_fd(
+                dup,
+                usize::try_from(body.identity().size).unwrap(),
+            )
+            .unwrap();
+            let (restored, decoded_schema) =
+                splinterm_terminal::Terminal::restore_handoff_checkpoint_with_schema(
+                    &mapped,
+                    image_budget.clone(),
+                    kitty_budget.clone(),
+                )
+                .unwrap();
+            assert_eq!(decoded_schema, schema);
+            let snap = restored.snapshot(splinterm_terminal::SnapshotRequest {
+                max_scrollback_rows: 16,
+            });
+            let text = snap
+                .visible_rows()
+                .map(|row| {
+                    row.cells()
+                        .map(|c| match c.content() {
+                            splinterm_terminal::CellSnapshotContent::Scalar(ch) => ch.to_string(),
+                            splinterm_terminal::CellSnapshotContent::Composed(chs) => {
+                                chs.iter().collect()
+                            }
+                            splinterm_terminal::CellSnapshotContent::Empty
+                            | splinterm_terminal::CellSnapshotContent::Spacer { .. } => {
+                                String::new()
+                            }
+                        })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                text.contains("checkpoint-line"),
+                "restored schema v{schema} terminal lost text: {text:?}"
+            );
+            let linked = LinkedCheckpointBody::new(0, body).unwrap();
+            linked.manifest_descriptor(schema).unwrap();
+            let other = if schema == TERMINAL_CHECKPOINT_SCHEMA_V2 {
+                TERMINAL_CHECKPOINT_SCHEMA_V3
+            } else {
+                TERMINAL_CHECKPOINT_SCHEMA_V2
+            };
+            assert!(linked.manifest_descriptor(other).is_err());
+            lease.resume().await.unwrap();
+        }
+        fleet.shutdown().await;
     }
 }

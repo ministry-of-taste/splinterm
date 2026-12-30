@@ -55,7 +55,19 @@
         "access_revoke",
         "access_revoke_all",
         "mcp_setup",
-        "mcp_remove"
+        "mcp_remove",
+        "swap_splints",
+        "rotate_dojo",
+        "transpose_split",
+        "equalize_dojo",
+        "break_splint_to_dojo",
+        "join_splint_into_dojo",
+        "add_floating_splint",
+        "toggle_floating_splint",
+        "set_floating_splint_rect",
+        "close_floating_splint",
+        "jump_prompt",
+        "last_command_output"
       ]
     },
     "ok": {
@@ -2184,6 +2196,331 @@
           ]
         }
       }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "enum": [
+              "swap_splints",
+              "transpose_split",
+              "break_splint_to_dojo",
+              "join_splint_into_dojo",
+              "toggle_floating_splint",
+              "set_floating_splint_rect"
+            ]
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/mutation_result"
+                },
+                "truncated": {
+                  "const": false
+                }
+              },
+              "required": [
+                "resource"
+              ]
+            },
+            "else": {
+              "properties": {
+                "error": {
+                  "$ref": "#/$defs/error"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "resource": {
+            "$ref": "#/$defs/resource_splint_topology"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "enum": [
+              "rotate_dojo",
+              "equalize_dojo"
+            ]
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/mutation_result"
+                },
+                "truncated": {
+                  "const": false
+                }
+              },
+              "required": [
+                "resource"
+              ]
+            },
+            "else": {
+              "properties": {
+                "error": {
+                  "$ref": "#/$defs/error"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "resource": {
+            "$ref": "#/$defs/resource_dojo_topology"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "add_floating_splint"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/created_result"
+                },
+                "truncated": {
+                  "const": false
+                }
+              },
+              "required": [
+                "resource"
+              ]
+            },
+            "else": {
+              "properties": {
+                "error": {
+                  "$ref": "#/$defs/error"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "resource": {
+            "$ref": "#/$defs/resource_live_splint"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "close_floating_splint"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/confirmed_mutation_result"
+                },
+                "truncated": {
+                  "const": false
+                }
+              },
+              "required": [
+                "resource"
+              ]
+            },
+            "else": {
+              "properties": {
+                "error": {
+                  "$ref": "#/$defs/error"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "resource": {
+            "$ref": "#/$defs/resource_splint_topology"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "jump_prompt"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/prompt_jump_result"
+                },
+                "truncated": {
+                  "const": false
+                }
+              },
+              "required": [
+                "resource"
+              ]
+            },
+            "else": {
+              "properties": {
+                "error": {
+                  "$ref": "#/$defs/error"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "resource": {
+            "$ref": "#/$defs/resource_authorization"
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "operation": {
+            "const": "last_command_output"
+          }
+        },
+        "required": [
+          "operation"
+        ]
+      },
+      "then": {
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "ok": {
+                  "const": true
+                }
+              },
+              "required": [
+                "ok"
+              ]
+            },
+            "then": {
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/last_command_output_result"
+                }
+              },
+              "required": [
+                "resource"
+              ]
+            },
+            "else": {
+              "properties": {
+                "error": {
+                  "$ref": "#/$defs/error"
+                }
+              }
+            }
+          }
+        ],
+        "properties": {
+          "resource": {
+            "$ref": "#/$defs/resource_authorization"
+          }
+        }
+      }
     }
   ],
   "$defs": {
@@ -4215,7 +4552,27 @@
             "answer_consent_offer",
             "claim_dojo_presentation",
             "clipboard_set",
-            "clipboard_query"
+            "clipboard_query",
+            "request_lair_access",
+            "resolve_launch_directory",
+            "read_graphical_focus",
+            "publish_graphical_focus",
+            "set_lair_retention",
+            "materialize_preset",
+            "terminate_lair",
+            "swap_splints",
+            "rotate_dojo",
+            "transpose_split",
+            "equalize_dojo",
+            "break_splint_to_dojo",
+            "join_splint_into_dojo",
+            "add_floating_splint",
+            "toggle_floating_splint",
+            "set_floating_splint_rect",
+            "close_floating_splint",
+            "jump_prompt",
+            "last_command_output",
+            "terminal_notification"
           ]
         },
         "resource": {
@@ -5124,6 +5481,80 @@
               "config_format": {
                 "const": "jsonc"
               }
+            }
+          }
+        }
+      ]
+    },
+    "prompt_jump_result": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "row_id"
+      ],
+      "properties": {
+        "row_id": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/decimal_id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "last_command_output_result": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "found",
+            "start_row_id",
+            "end_row_id",
+            "row_count",
+            "exit_code",
+            "finished",
+            "truncated"
+          ],
+          "properties": {
+            "found": {
+              "const": true
+            },
+            "start_row_id": {
+              "$ref": "#/$defs/decimal_id"
+            },
+            "end_row_id": {
+              "$ref": "#/$defs/decimal_id"
+            },
+            "row_count": {
+              "$ref": "#/$defs/nonnegative"
+            },
+            "exit_code": {
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "finished": {
+              "type": "boolean"
+            },
+            "truncated": {
+              "type": "boolean"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "found"
+          ],
+          "properties": {
+            "found": {
+              "const": false
             }
           }
         }

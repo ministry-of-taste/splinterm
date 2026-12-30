@@ -201,6 +201,16 @@ Known limits:
 | `colors.explorer-alpha` | docked Lair Explorer panel coverage | 0.0–1.0; unset (terminal background alpha) |
 | `colors.<role>` | a semantic chrome role's colour, such as `colors.accent` or `colors.status-working`; `[colors-dark]` and `[colors-light]` take the same keys for one appearance ([Role overrides](#role-overrides)) | `#RRGGBB`, `0xRRGGBB`, `color0`–`color15` or `auto`; unset (theme-owned) |
 | `scrollback.lines` | daemon terminal history budget | 0–1,000,000; 1000 |
+| `scrollback.editor` | optional direct-argv editor command for **Open scrollback in `$EDITOR`** (`history.edit-scrollback`); parsed with the closed compatibility lexer (never `sh -c`); when unset, falls back to `$VISUAL`, then `$EDITOR` | unset |
+| `renderer.backend` | surface rendering backend: `auto` (probes hardware Vulkan/GLES adapter via `splinterm-gpu`, rejects software rasterizers, falls back cleanly to CPU SHM), `cpu` (always deterministic CPU SHM), or `gpu` (request hardware GPU, still falling back safely on unavailable hardware/surface loss). Overridable with `SPLINTERM_RENDERER` | `auto`, `cpu`, or `gpu`; auto |
+| `remote.images` | enable SPGR v2 `BinaryChunks`-only remote terminal images over bounded `OpenImageChannel` (never `SealedMemfd`); older SPGR v1 relays automatically disable images | strict boolean; yes |
+| `remote.osc52` | what programs on remote endpoints may do with the local clipboard through OSC 52: `copy` sets only (default, preventing silent remote clipboard reads), `off` refuses both, or `copy-paste` sets and reads; enforced per tab's `EndpointId` separately from local `clipboard.osc52` | `copy`, `off`, or `copy-paste`; copy |
+| `bar.tab-template` | optional declarative tab label template using the closed 15-token set (max 256 bytes, 32 tokens, conditional depth ≤ 4); remote tab origin pills remain fixed and unforgeable | unset (built-in tab format) |
+| `status.enabled` | show the optional declarative status bar across the Window | strict boolean; no |
+| `status.position` | vertical placement of the optional status bar when enabled | `top` or `bottom`; bottom |
+| `status.left`, `status.center`, `status.right` | declarative status bar slot templates using the closed 15-token set | unset |
+| `hints.alphabet` | home-row alphabet used to generate strictly prefix-free Quick-Select (`history.quick-select`) hint labels | built-in home-row alphabet |
+| `hints.pattern`, `hints.pattern.<name>` | bounded custom `regex-lite` patterns (64 KiB NFA cap, at most 16 custom patterns) scanned alongside built-in URLs, OSC 8 hyperlinks, paths, git SHAs, IPv4/IPv6 addresses, and UUIDs | empty |
 | `clipboard.image-directory` | explicit absolute private directory for user-requested local clipboard PNG saves | unset; no temporary fallback |
 | `clipboard.middle-click-paste` | a middle click pastes the primary selection into the terminal; `no` makes it an ordinary button, reported to a program that tracks the mouse ([Pointer, selection, clipboard, and URLs](usage.md#pointer-selection-clipboard-and-urls)); configuration reload applies it | strict boolean; yes |
 | `clipboard.osc52` | what programs in a pane may do with the clipboard and primary selection through OSC 52: `copy-paste` sets and reads them, `copy` only sets them, `off` neither; a refused read gets an empty answer ([Programs and the clipboard](#programs-and-the-clipboard-osc-52)); configuration reload applies it | `copy-paste`, `copy`, or `off`; copy-paste |
@@ -488,13 +498,17 @@ unchanged; shell, login-shell, scrollback, and command settings are unchanged.
 
 `Prefix+[` enters copy mode at the live cursor or current history viewport.
 `h/j/k/l` and arrows move over visible and loaded historical rows; `w`, `b`, and
-`e` move by Vim-style words; `0`/`$` (or Home/End) move to line edges; and
-PageUp/PageDown page within bounded loaded history while
-requesting older bounded pages when needed. `v` anchors a selection, `y` copies
-it to the Wayland clipboard with the triggering keyboard serial and exits, and
-Escape cancels. Copy mode isolates terminal input, paste, pointer actions, IME,
-and application mouse reporting, and cancels safely on focus, topology, pane
-identity, or history-generation changes.
+`e` move by Vim-style words; `0`/`^`/`$` (or Home/End) move to line edges or
+first non-blank cell; `gg`/`G` jump to the top/bottom of loaded history;
+`H`/`M`/`L` jump to the top, middle, and bottom of the viewport; and
+PageUp/PageDown page within bounded loaded history while requesting older
+bounded pages when needed. `v` anchors a character selection, `V` anchors a
+linewise selection, `Ctrl+V` anchors a rectangular block selection, `/` and `?`
+run forward/backward scrollback search (`n`/`N` step matches), `y` copies the
+selection to the Wayland clipboard with the triggering keyboard serial and
+exits, and Escape cancels. Copy mode isolates terminal input, paste, pointer
+actions, IME, and application mouse reporting, and cancels safely on focus,
+topology, pane identity, or history-generation changes.
 
 `Prefix+?` opens help for the effective resolved keymap. Type to search action
 labels, configuration names, shortcuts, sources, and closed keywords; use
@@ -579,6 +593,8 @@ dojo.select-4             dojo.select-5
 dojo.select-6             dojo.select-7
 dojo.select-8             dojo.select-9
 dojo.move-left            dojo.move-right
+dojo.rotate-forward       dojo.rotate-backward
+dojo.equalize             dojo.open-remote-tab
 lair.new                  lair.rename
 lair.save                 lair.pin-toggle
 lair.preview              lair.restore
@@ -591,16 +607,86 @@ pane.close                pane.resize-smaller
 pane.resize-larger        pane.resize-left-5
 pane.resize-right-5       pane.resize-up-5
 pane.resize-down-5        pane.zoom-toggle
+pane.swap-prev            pane.swap-next
+pane.transpose            pane.break-to-dojo
+pane.join-into-dojo       pane.scratchpad-toggle
+pane.floating-new         pane.floating-close
+pane.sync-input-toggle
 view.toggle-tab-strip     app.binding-help
 app.config-reload
 copy-mode.enter           terminal.send-prefix      history.search
 history.page-up           history.page-down
-history.return-live       view.zoom-in
-view.zoom-out             view.zoom-reset
+history.return-live       history.prev-prompt
+history.next-prompt       history.copy-last-output
+history.quick-select      history.edit-scrollback
+view.zoom-in              view.zoom-out             view.zoom-reset
 control.request           control.release
 control.force             control.accept-transfer
 control.deny-transfer     access.revoke-all
 ```
+
+## Declarative tab/status templates, Quick-Select hints, and renderer backend
+
+### Renderer backend (`[renderer]`)
+
+```ini
+[renderer]
+backend=auto
+```
+
+- `auto` (default) probes a hardware Vulkan or GLES adapter through the
+  optional audited `splinterm-gpu` crate, explicitly rejects software
+  rasterizers (`DeviceType::Cpu`, `llvmpipe`, `lavapipe`), and falls back
+  transparently to the deterministic CPU SHM renderer on unavailable hardware
+  or mid-session surface loss.
+- `cpu` always uses the CPU SHM renderer (with `0.4.0` bit-exact fast paths).
+- `gpu` requests hardware GPU rendering while still falling back safely to CPU
+  SHM if no hardware adapter is available or the surface is lost.
+- Setting `SPLINTERM_RENDERER=auto|cpu|gpu` in the environment overrides
+  `[renderer] backend` for that client process.
+
+### Declarative tab and status bar templates (`[bar]` and `[status]`)
+
+```ini
+[bar]
+tab-template={index}: {dojo}{?zoom} [Z]{/zoom}{?sync} [SYNC]{/sync}
+
+[status]
+enabled=yes
+position=bottom
+left={lair} / {dojo}
+center={title:32}
+right={cwd_short}{?progress} {progress}{/progress}
+```
+
+Templates use a closed, non-executable 15-token grammar (at most 256 bytes, 32
+tokens, conditional nesting depth ≤ 4, and `{token:width}` truncation between 1
+and 256 cells):
+
+`{index}`, `{dojo}`, `{lair}`, `{title}`, `{cwd}`, `{cwd_short}`, `{app}`,
+`{panes}`, `{zoom}`, `{sync}`, `{agent}`, `{remote}`, `{progress}`, `{mode}`,
+and `{host}`.
+
+Conditional sections use `{?flag}...{/flag}`. All untrusted values (such as
+terminal titles, OSC 7 CWD hints, and remote hostnames) have control and
+bidirectional formatting characters stripped before rendering, and every remote
+tab retains its unforgeable fixed-position origin pill regardless of
+`[bar] tab-template`.
+
+### Quick-Select hints (`[hints]`)
+
+```ini
+[hints]
+alphabet=asdfghjklqwertyuiopzxcvbnm
+pattern.ticket=PROJ-[0-9]+
+```
+
+Quick-Select (`history.quick-select`, default `Ctrl+Shift+Space`) scans visible
+rows and OSC 8 hyperlinks for built-in URLs (restricted strictly to `http://`,
+`https://`, and `mailto:` — `file://`, `javascript:`, `data:`, and `ssh://` are
+rejected), file paths, git SHAs, IPv4/IPv6 addresses, UUIDs, and up to 16
+bounded `regex-lite` custom patterns (64 KiB NFA compile cap each), assigning
+deterministic strictly prefix-free labels from `hints.alphabet`.
 
 Local inspection never contacts `splinterd`:
 

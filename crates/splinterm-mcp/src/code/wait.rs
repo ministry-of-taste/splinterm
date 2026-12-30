@@ -62,6 +62,7 @@ impl Wait {
                 splint_id: splint,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             })
             .await?
         else {
@@ -267,7 +268,9 @@ impl Api<'_> {
                 return Err(DispatchFailure::internal());
             }
             match event {
-                SubscriptionEvent::HandoffStatus { .. } => continue,
+                SubscriptionEvent::HandoffStatus { .. }
+                | SubscriptionEvent::SemanticPrompt { .. }
+                | SubscriptionEvent::TerminalNotification { .. } => continue,
                 SubscriptionEvent::AccessRevoked { .. } => {
                     return Err(DispatchFailure::new(
                         "unauthorized",

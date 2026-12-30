@@ -356,16 +356,19 @@ mod tests {
     }
 
     fn tab_menu(active: bool) -> TabContextMenuUi {
-        TabContextMenuUi::new(TabMenuContext {
-            lair_id: LairId::new(),
-            source_splint_id: SplintId::new(),
-            dojo_id: DojoId::new(),
-            dojo_name: "Dojo 1".to_owned(),
-            pane_count: 2,
-            splints: vec![(SplintId::new(), 1), (SplintId::new(), 2)],
-            active,
-            other_dojo_ids: vec![DojoId::new()],
-        })
+        TabContextMenuUi::new(
+            crate::endpoint::EndpointId::Local,
+            TabMenuContext {
+                lair_id: LairId::new(),
+                source_splint_id: SplintId::new(),
+                dojo_id: DojoId::new(),
+                dojo_name: "Dojo 1".to_owned(),
+                pane_count: 2,
+                splints: vec![(SplintId::new(), 1), (SplintId::new(), 2)],
+                active,
+                other_tabs: vec![crate::tab::WindowTabKey::local(DojoId::new())],
+            },
+        )
     }
 
     /// Every label and its chips fit their row whole, at every scale and

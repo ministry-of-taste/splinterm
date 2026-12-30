@@ -8,6 +8,7 @@ use crate::navigation_projection::{
     NavigationAction, NavigationExplorerView, NavigationLifecycle, NavigationNodeId,
     WindowAttachment,
 };
+use crate::{endpoint::EndpointId, tab::WindowTabKey};
 
 use super::{
     LairDirection, LairPromptKind, LairPromptTarget, SelectorKind, WindowTopologyCommand,
@@ -653,7 +654,7 @@ pub(crate) struct TabMenuContext {
     pub(crate) pane_count: usize,
     pub(crate) splints: Vec<(SplintId, u64)>,
     pub(crate) active: bool,
-    pub(crate) other_dojo_ids: Vec<DojoId>,
+    pub(crate) other_tabs: Vec<WindowTabKey>,
 }
 
 impl TabMenuContext {
@@ -700,16 +701,16 @@ pub(crate) const TAB_MENU_ACTIONS: [TabMenuActionDescriptor; 6] = [
     },
 ];
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum TabMenuRightPress {
-    Retarget(DojoId),
-    RetargetExplorer(ExplorerContextTarget),
+    Retarget(WindowTabKey),
+    RetargetExplorer((EndpointId, ExplorerContextTarget)),
     Dismiss,
 }
 
-pub(crate) const fn tab_menu_right_press(
-    target: Option<DojoId>,
-    explorer: Option<ExplorerContextTarget>,
+pub(crate) fn tab_menu_right_press(
+    target: Option<WindowTabKey>,
+    explorer: Option<(EndpointId, ExplorerContextTarget)>,
 ) -> TabMenuRightPress {
     if let Some(target) = explorer {
         return TabMenuRightPress::RetargetExplorer(target);
@@ -735,7 +736,7 @@ pub(crate) fn tab_menu_action_enabled(id: TabMenuActionId, context: &TabMenuCont
         | TabMenuActionId::UseAppName
         | TabMenuActionId::CloseSplint => false,
         TabMenuActionId::ActivateTab => !context.active,
-        TabMenuActionId::CloseOtherTabs => !context.other_dojo_ids.is_empty(),
+        TabMenuActionId::CloseOtherTabs => !context.other_tabs.is_empty(),
         TabMenuActionId::RenameTab
         | TabMenuActionId::NewDojo
         | TabMenuActionId::CloseTab
@@ -760,6 +761,7 @@ enum ContextMenuTarget {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TabContextMenuUi {
+    pub(crate) endpoint: EndpointId,
     context: ContextMenuTarget,
     selected: usize,
     hovered: Option<TabMenuActionId>,
@@ -769,12 +771,13 @@ pub(crate) struct TabContextMenuUi {
 }
 
 impl TabContextMenuUi {
-    pub(crate) fn new(context: TabMenuContext) -> Self {
+    pub(crate) fn new(endpoint: EndpointId, context: TabMenuContext) -> Self {
         let selected = TAB_MENU_ACTIONS
             .iter()
             .position(|action| tab_menu_action_enabled(action.id, &context))
             .unwrap_or(0);
         Self {
+            endpoint,
             context: ContextMenuTarget::Tab(context),
             selected,
             hovered: None,
@@ -817,9 +820,7 @@ impl TabContextMenuUi {
         pane_controlled: bool,
         has_tab_capacity: bool,
     ) -> Option<Self> {
-        if view.freshness != crate::navigation_projection::EndpointFreshness::Current {
-            return None;
-        }
+        let (endpoint, topology_revision) = view.action_origin(node)?;
         let lair_id = match node {
             NavigationNodeId::Lair(id) => id,
             NavigationNodeId::Dojo { lair_id, .. } | NavigationNodeId::Splint { lair_id, .. } => {
@@ -831,7 +832,7 @@ impl TabContextMenuUi {
             .iter()
             .find(|lair| lair.id == NavigationNodeId::Lair(lair_id))?;
         let mut target = ExplorerContextTarget {
-            topology_revision: view.topology_revision,
+            topology_revision,
             node,
             live_incarnation: None,
         };
@@ -861,7 +862,7 @@ impl TabContextMenuUi {
                     entries.push((
                         TabMenuActionId::NewDojo,
                         WindowTopologyCommand::PickerNewDojo {
-                            topology_revision: view.topology_revision,
+                            topology_revision,
                             lair_id,
                             source_splint_id,
                         },
@@ -961,7 +962,7 @@ impl TabContextMenuUi {
                         TabMenuActionId::ActivateTab,
                         WindowTopologyCommand::OpenDojo {
                             target: SessionPickerTarget {
-                                topology_revision: view.topology_revision,
+                                topology_revision,
                                 lair_id,
                                 dojo_id,
                                 action: capability.action,
@@ -1110,6 +1111,7 @@ impl TabContextMenuUi {
             })
             .unzip();
         Some(Self {
+            endpoint: endpoint.clone(),
             context: ContextMenuTarget::Explorer {
                 target,
                 title,
@@ -1251,11 +1253,11 @@ pub(crate) enum TabMenuDispatch {
 
 pub(crate) fn close_other_tabs_command(
     retain_dojo_id: DojoId,
-    dojo_ids: Vec<DojoId>,
+    targets: Vec<WindowTabKey>,
 ) -> Option<WindowTopologyCommand> {
-    (!dojo_ids.is_empty()).then_some(WindowTopologyCommand::CloseTabs {
+    (!targets.is_empty()).then_some(WindowTopologyCommand::CloseTabs {
         retain_dojo_id,
-        dojo_ids,
+        targets,
     })
 }
 
@@ -1297,7 +1299,7 @@ pub(crate) fn tab_menu_dispatch(
             }))
         }
         TabMenuActionId::CloseOtherTabs => Some(TabMenuDispatch::Topology(
-            close_other_tabs_command(context.dojo_id, context.other_dojo_ids.clone())?,
+            close_other_tabs_command(context.dojo_id, context.other_tabs.clone())?,
         )),
         TabMenuActionId::TerminateDojo => {
             Some(TabMenuDispatch::ConfirmTermination(context.action_target()))
@@ -1611,6 +1613,7 @@ impl CommandTabMoveAvailability {
     reason = "independent captured availability flags and the explicit identity suffixes keep domain identifiers and captured destinations unambiguous"
 )]
 pub(crate) struct CommandPaletteContext {
+    pub(crate) endpoint: EndpointId,
     pub(crate) lair_id: LairId,
     pub(crate) lair_retention: LairRetention,
     pub(crate) dojo_id: DojoId,
@@ -1618,9 +1621,9 @@ pub(crate) struct CommandPaletteContext {
     pub(crate) pane_count: usize,
     pub(crate) splint_id: SplintId,
     pub(crate) dojo_splints: Vec<(SplintId, u64)>,
-    pub(crate) other_dojo_ids: Vec<DojoId>,
-    pub(crate) previous_dojo_id: Option<DojoId>,
-    pub(crate) next_dojo_id: Option<DojoId>,
+    pub(crate) other_tabs: Vec<WindowTabKey>,
+    pub(crate) previous_tab: Option<WindowTabKey>,
+    pub(crate) next_tab: Option<WindowTabKey>,
     pub(crate) tab_move: CommandTabMoveAvailability,
     pub(crate) focus_left: Option<SplintId>,
     pub(crate) focus_right: Option<SplintId>,
@@ -1685,6 +1688,7 @@ pub(crate) enum BuiltInCommandDispatch {
     SaveClipboardImage,
     ToggleFocusedPaneZoom,
     MoveDojo {
+        endpoint: EndpointId,
         dojo_id: DojoId,
         delta: isize,
     },
@@ -2399,8 +2403,8 @@ pub(crate) const fn tab_menu_action_paused_during_handoff(id: TabMenuActionId) -
 pub(crate) fn command_enabled(id: BuiltInCommandId, context: &CommandPaletteContext) -> bool {
     match id {
         BuiltInCommandId::SaveClipboardImage => context.clipboard_image_available,
-        BuiltInCommandId::PreviousDojo => context.previous_dojo_id.is_some(),
-        BuiltInCommandId::NextDojo => context.next_dojo_id.is_some(),
+        BuiltInCommandId::PreviousDojo => context.previous_tab.is_some(),
+        BuiltInCommandId::NextDojo => context.next_tab.is_some(),
         BuiltInCommandId::MoveDojoLeft => context.tab_move.can_move_left(),
         BuiltInCommandId::SaveCurrentLair => context.lair_retention == LairRetention::Disposable,
         BuiltInCommandId::PinCurrentLair => context.lair_retention != LairRetention::Pinned,
@@ -2413,7 +2417,7 @@ pub(crate) fn command_enabled(id: BuiltInCommandId, context: &CommandPaletteCont
         BuiltInCommandId::FocusRight => context.focus_right.is_some(),
         BuiltInCommandId::FocusUp => context.focus_up.is_some(),
         BuiltInCommandId::FocusDown => context.focus_down.is_some(),
-        BuiltInCommandId::CloseOtherTabs => !context.other_dojo_ids.is_empty(),
+        BuiltInCommandId::CloseOtherTabs => !context.other_tabs.is_empty(),
         BuiltInCommandId::ToggleFocusedPaneZoom => context.pane_count > 1,
         BuiltInCommandId::ReturnToLive => context.viewport_detached,
         BuiltInCommandId::RequestControl => !context.controller_active,
@@ -2770,20 +2774,30 @@ pub(crate) fn command_dispatch(
             })
         }
         BuiltInCommandId::PreviousDojo => {
-            BuiltInCommandDispatch::Topology(WindowTopologyCommand::ActivateTab {
-                dojo_id: context.previous_dojo_id?,
-            })
+            let key = context.previous_tab.as_ref()?;
+            BuiltInCommandDispatch::Topology(
+                WindowTopologyCommand::ActivateTab {
+                    dojo_id: key.dojo_id,
+                }
+                .with_endpoint(key.endpoint.clone()),
+            )
         }
         BuiltInCommandId::NextDojo => {
-            BuiltInCommandDispatch::Topology(WindowTopologyCommand::ActivateTab {
-                dojo_id: context.next_dojo_id?,
-            })
+            let key = context.next_tab.as_ref()?;
+            BuiltInCommandDispatch::Topology(
+                WindowTopologyCommand::ActivateTab {
+                    dojo_id: key.dojo_id,
+                }
+                .with_endpoint(key.endpoint.clone()),
+            )
         }
         BuiltInCommandId::MoveDojoLeft => BuiltInCommandDispatch::MoveDojo {
+            endpoint: context.endpoint.clone(),
             dojo_id: context.dojo_id,
             delta: -1,
         },
         BuiltInCommandId::MoveDojoRight => BuiltInCommandDispatch::MoveDojo {
+            endpoint: context.endpoint.clone(),
             dojo_id: context.dojo_id,
             delta: 1,
         },
@@ -2793,7 +2807,7 @@ pub(crate) fn command_dispatch(
             })
         }
         BuiltInCommandId::CloseOtherTabs => BuiltInCommandDispatch::Topology(
-            close_other_tabs_command(context.dojo_id, context.other_dojo_ids.clone())?,
+            close_other_tabs_command(context.dojo_id, context.other_tabs.clone())?,
         ),
         BuiltInCommandId::TerminateCurrentDojo => {
             BuiltInCommandDispatch::ConfirmTermination(context.action_target())
@@ -2989,6 +3003,7 @@ mod tests {
     fn palette() -> CommandPaletteUi {
         let splint_id = SplintId::new();
         CommandPaletteUi::new(CommandPaletteContext {
+            endpoint: EndpointId::Local,
             lair_id: LairId::new(),
             lair_retention: LairRetention::Disposable,
             dojo_id: DojoId::new(),
@@ -2996,9 +3011,12 @@ mod tests {
             pane_count: 3,
             splint_id,
             dojo_splints: vec![(splint_id, 1), (SplintId::new(), 2), (SplintId::new(), 3)],
-            other_dojo_ids: vec![DojoId::new(), DojoId::new()],
-            previous_dojo_id: Some(DojoId::new()),
-            next_dojo_id: Some(DojoId::new()),
+            other_tabs: vec![
+                crate::tab::WindowTabKey::local(DojoId::new()),
+                crate::tab::WindowTabKey::local(DojoId::new()),
+            ],
+            previous_tab: Some(WindowTabKey::remote("alpha", DojoId::new()).unwrap()),
+            next_tab: Some(WindowTabKey::remote("alpha", DojoId::new()).unwrap()),
             tab_move: CommandTabMoveAvailability::Both,
             focus_left: Some(SplintId::new()),
             focus_right: Some(SplintId::new()),
@@ -3169,6 +3187,51 @@ mod tests {
         assert!(!prompt.move_selection());
         assert!(!prompt.select(TerminationDecision::Terminate));
         assert_eq!(prompt.command(), None);
+    }
+
+    #[test]
+    fn explorer_actions_use_the_sections_identity_and_revision_and_refuse_ambiguous_rows() {
+        use splinterm_core::TopologyRevision;
+        let mut remote = super::super::lair_explorer::tests::view();
+        let mut local = remote.clone();
+        local.lairs.clear();
+        local.topology_revision = TopologyRevision::new(88);
+        let alpha = EndpointId::remote("alpha").unwrap();
+        remote.endpoint = alpha.clone();
+        remote.endpoint_namespace = "remote-alpha".into();
+        let mut beta = remote.clone();
+        beta.endpoint = EndpointId::remote("beta").unwrap();
+        let node = remote.lairs[0].id;
+        let revision = remote.topology_revision;
+        let menu = |view: &NavigationExplorerView| {
+            TabContextMenuUi::for_explorer(view, node, Some(SplintId::new()), false, true)
+        };
+        let merged = NavigationExplorerView::merge_endpoints(vec![remote.clone(), local]).unwrap();
+        assert_ne!(merged.topology_revision, revision);
+        let captured = menu(&merged).unwrap();
+        assert_eq!(captured.endpoint, alpha);
+        assert_eq!(
+            captured.explorer_target().unwrap().topology_revision,
+            revision
+        );
+        let Some(TabMenuDispatch::Topology(command)) = captured.dispatch(TabMenuActionId::NewDojo)
+        else {
+            panic!("missing creation action")
+        };
+        let command = command
+            .with_endpoint(captured.endpoint)
+            .for_active_endpoint(&EndpointId::Local);
+        let (endpoint, inner) = command.unwrap_endpoint();
+        assert_eq!(endpoint, Some(alpha));
+        let WindowTopologyCommand::ExplorerContext { target, command } = inner else {
+            panic!("missing Explorer capture")
+        };
+        assert_eq!(target.topology_revision, revision);
+        assert!(
+            matches!(*command, WindowTopologyCommand::PickerNewDojo { topology_revision, .. } if topology_revision == revision)
+        );
+        let ambiguous = NavigationExplorerView::merge_endpoints(vec![remote, beta]).unwrap();
+        assert!(menu(&ambiguous).is_none());
     }
 
     #[test]
@@ -3412,10 +3475,14 @@ mod tests {
 
     #[test]
     fn right_press_retargets_only_visible_tabs_and_otherwise_dismisses() {
-        let dojo_id = DojoId::new();
+        let key = WindowTabKey::remote("alpha", DojoId::new()).unwrap();
         assert_eq!(
-            tab_menu_right_press(Some(dojo_id), None),
-            TabMenuRightPress::Retarget(dojo_id)
+            tab_menu_right_press(Some(key.clone()), None),
+            TabMenuRightPress::Retarget(key.clone())
+        );
+        assert_ne!(
+            tab_menu_right_press(Some(WindowTabKey::local(key.dojo_id)), None),
+            TabMenuRightPress::Retarget(key.clone())
         );
         assert_eq!(tab_menu_right_press(None, None), TabMenuRightPress::Dismiss);
         let target = ExplorerContextTarget {
@@ -3424,14 +3491,17 @@ mod tests {
             live_incarnation: None,
         };
         assert_eq!(
-            tab_menu_right_press(None, Some(target)),
-            TabMenuRightPress::RetargetExplorer(target)
+            tab_menu_right_press(None, Some((key.endpoint.clone(), target))),
+            TabMenuRightPress::RetargetExplorer((key.endpoint, target))
         );
     }
 
     #[test]
     fn tab_menu_skips_disabled_and_dispatches_exact_captured_identity() {
-        let other_dojo_ids = vec![DojoId::new(), DojoId::new()];
+        let other_tabs = vec![
+            crate::tab::WindowTabKey::local(DojoId::new()),
+            crate::tab::WindowTabKey::local(DojoId::new()),
+        ];
         let context = TabMenuContext {
             lair_id: LairId::new(),
             source_splint_id: SplintId::new(),
@@ -3444,9 +3514,9 @@ mod tests {
                 (SplintId::new(), 6),
             ],
             active: false,
-            other_dojo_ids: other_dojo_ids.clone(),
+            other_tabs: other_tabs.clone(),
         };
-        let mut menu = TabContextMenuUi::new(context.clone());
+        let mut menu = TabContextMenuUi::new(EndpointId::Local, context.clone());
         assert_eq!(
             menu.dispatch(TabMenuActionId::NewDojo),
             Some(TabMenuDispatch::Topology(WindowTopologyCommand::NewDojo {
@@ -3472,15 +3542,15 @@ mod tests {
             Some(TabMenuDispatch::Topology(
                 WindowTopologyCommand::CloseTabs {
                     retain_dojo_id: context.dojo_id,
-                    dojo_ids: other_dojo_ids.clone(),
+                    targets: other_tabs.clone(),
                 }
             ))
         );
         assert_eq!(
-            close_other_tabs_command(context.dojo_id, other_dojo_ids),
+            close_other_tabs_command(context.dojo_id, other_tabs),
             Some(WindowTopologyCommand::CloseTabs {
                 retain_dojo_id: context.dojo_id,
-                dojo_ids: context.other_dojo_ids.clone(),
+                targets: context.other_tabs.clone(),
             })
         );
         assert_eq!(close_other_tabs_command(context.dojo_id, Vec::new()), None);
@@ -3495,11 +3565,14 @@ mod tests {
             }))
         );
 
-        let mut active = TabContextMenuUi::new(TabMenuContext {
-            active: true,
-            other_dojo_ids: Vec::new(),
-            ..context
-        });
+        let mut active = TabContextMenuUi::new(
+            EndpointId::Local,
+            TabMenuContext {
+                active: true,
+                other_tabs: Vec::new(),
+                ..context
+            },
+        );
         assert_eq!(active.selected_action(), TabMenuActionId::RenameTab);
         assert!(!active.action_enabled(TabMenuActionId::ActivateTab));
         assert!(!active.action_enabled(TabMenuActionId::CloseOtherTabs));
@@ -3516,9 +3589,9 @@ mod tests {
             pane_count: 1,
             splints: vec![(SplintId::new(), 4)],
             active: true,
-            other_dojo_ids: Vec::new(),
+            other_tabs: Vec::new(),
         };
-        let tab = TabContextMenuUi::new(context);
+        let tab = TabContextMenuUi::new(EndpointId::Local, context);
         assert_eq!(tab.title(), "Dojo 1");
         let titles = tab
             .actions()
@@ -3914,8 +3987,8 @@ mod tests {
         );
 
         let context = CommandPaletteContext {
-            previous_dojo_id: None,
-            next_dojo_id: None,
+            previous_tab: None,
+            next_tab: None,
             tab_move: CommandTabMoveAvailability::Neither,
             focus_left: None,
             focus_right: None,
@@ -4191,8 +4264,21 @@ mod tests {
         assert_eq!(
             command_dispatch(BuiltInCommandId::MoveDojoLeft, &context),
             Some(BuiltInCommandDispatch::MoveDojo {
+                endpoint: context.endpoint.clone(),
                 dojo_id: context.dojo_id,
                 delta: -1,
+            })
+        );
+        let remote_context = CommandPaletteContext {
+            endpoint: EndpointId::remote("alpha").unwrap(),
+            ..context.clone()
+        };
+        assert_eq!(
+            command_dispatch(BuiltInCommandId::MoveDojoRight, &remote_context),
+            Some(BuiltInCommandDispatch::MoveDojo {
+                endpoint: EndpointId::remote("alpha").unwrap(),
+                dojo_id: remote_context.dojo_id,
+                delta: 1,
             })
         );
         assert_eq!(
@@ -4283,8 +4369,9 @@ mod tests {
             command_dispatch(BuiltInCommandId::PreviousDojo, &context),
             Some(BuiltInCommandDispatch::Topology(
                 WindowTopologyCommand::ActivateTab {
-                    dojo_id: context.previous_dojo_id.unwrap(),
+                    dojo_id: context.previous_tab.as_ref().unwrap().dojo_id,
                 }
+                .with_endpoint(EndpointId::remote("alpha").unwrap())
             ))
         );
         assert_eq!(
@@ -4337,7 +4424,7 @@ mod tests {
             command_dispatch(
                 BuiltInCommandId::NextDojo,
                 &CommandPaletteContext {
-                    next_dojo_id: None,
+                    next_tab: None,
                     ..context.clone()
                 }
             ),
@@ -4445,9 +4532,9 @@ mod tests {
             pane_count: 1,
             splints: vec![(SplintId::new(), 4)],
             active: false,
-            other_dojo_ids: vec![DojoId::new()],
+            other_tabs: vec![crate::tab::WindowTabKey::local(DojoId::new())],
         };
-        let mut menu = TabContextMenuUi::new(context);
+        let mut menu = TabContextMenuUi::new(EndpointId::Local, context);
         assert_eq!(menu.selected_action(), TabMenuActionId::RenameTab);
         assert!(menu.set_mutations_paused(true));
         for id in [
@@ -4514,6 +4601,7 @@ mod agent_access_palette_tests {
     fn tests_context() -> CommandPaletteContext {
         let splint_id = SplintId::new();
         CommandPaletteContext {
+            endpoint: EndpointId::Local,
             lair_id: LairId::new(),
             lair_retention: LairRetention::Disposable,
             dojo_id: DojoId::new(),
@@ -4521,9 +4609,9 @@ mod agent_access_palette_tests {
             pane_count: 1,
             splint_id,
             dojo_splints: vec![(splint_id, 1)],
-            other_dojo_ids: Vec::new(),
-            previous_dojo_id: None,
-            next_dojo_id: None,
+            other_tabs: Vec::new(),
+            previous_tab: None,
+            next_tab: None,
             tab_move: CommandTabMoveAvailability::Neither,
             focus_left: None,
             focus_right: None,

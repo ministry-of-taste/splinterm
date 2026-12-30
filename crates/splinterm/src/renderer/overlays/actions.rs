@@ -762,6 +762,7 @@ mod tests {
 
     fn palette_context() -> CommandPaletteContext {
         CommandPaletteContext {
+            endpoint: crate::endpoint::EndpointId::Local,
             lair_id: LairId::new(),
             lair_retention: splinterm_core::LairRetention::Disposable,
             dojo_id: DojoId::new(),
@@ -769,9 +770,9 @@ mod tests {
             pane_count: 1,
             splint_id: SplintId::new(),
             dojo_splints: vec![(SplintId::new(), 1)],
-            other_dojo_ids: Vec::new(),
-            previous_dojo_id: None,
-            next_dojo_id: None,
+            other_tabs: Vec::new(),
+            previous_tab: None,
+            next_tab: None,
             tab_move: CommandTabMoveAvailability::Neither,
             focus_left: None,
             focus_right: None,

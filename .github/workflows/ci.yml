@@ -77,7 +77,7 @@ jobs:
           # --no-renames lists both sides of a move; a failed diff fails closed.
           git diff --no-renames --name-only "$BASE_SHA...$HEAD_SHA" >changed-paths.txt
           cat changed-paths.txt
-          if grep -Eq '^(nix/|packaging/|dist/|config/|tools/automation/|tools/package/)|^(flake\.nix|flake\.lock|Cargo\.lock|rust-toolchain.*|\.github/workflows/ci\.yml|crates/splinterm/src/(app/local_service|remote|renderer/fonts|wayland)\.rs)$|(^|/)Cargo\.toml$' changed-paths.txt; then
+          if grep -Eq '^(nix/|packaging/|dist/|config/|tools/automation/|tools/package/)|^(flake\.nix|flake\.lock|Cargo\.lock|rust-toolchain.*|\.github/workflows/ci\.yml|crates/splinterm/src/(app/local_service|remote|renderer/fonts|wayland/features)\.rs)$|(^|/)Cargo\.toml$' changed-paths.txt; then
             echo 'nix=true' >>"$GITHUB_OUTPUT"
           else
             echo 'nix=false' >>"$GITHUB_OUTPUT"
@@ -95,7 +95,7 @@ jobs:
           components: clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - run: cargo fmt --all --check
@@ -111,7 +111,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y dbus fonts-noto-cjk libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y dbus fonts-noto-cjk libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Install pinned renderer test fonts
@@ -168,7 +168,7 @@ jobs:
             cargo test --frozen -p splinterm-relay --test stdio -- --test-threads=1
             cargo test --frozen -p splinterm-terminal \
               --test checkpoint --test images --test iterm --test kitty --test memory_layout \
-              --test oracle_fixtures --test snapshot -- --test-threads=1
+              --test oracle_fixtures --test osc_protocols --test snapshot -- --test-threads=1
             cargo test --frozen -p splinterm \
               --test approvals_cli --test automation_cli --test diagnostics_subprocess --test keymap_cli --test mcp_setup_cli \
               --test policy_cli --test preset_schema --test remote_askpass --test remote_cli \
@@ -193,7 +193,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Build the PTY child helper and relay required by daemon integration tests
@@ -223,7 +223,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Run MCP integration targets without retry
@@ -278,6 +278,7 @@ jobs:
             tools/package/test_release_manifest.py \
             tools/package/test_installer_safety.py \
             tools/package/test_package_provenance.py \
+            tools/package/test_distro_packaging.py \
             tools/package/test_omarchy_screensaver_integration.py \
             tools/package/test_generate_omarchy_theme.py \
             tools/package/test_systemd_unit.py \
@@ -349,6 +350,60 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  packaging-lint:
+    name: Distro packaging spec, Debian metadata, and AppStream checks
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install non-graphical RPM, Debian, and desktop metadata validators
+        run: >-
+          sudo apt-get update && sudo apt-get install -y
+          appstream debhelper desktop-file-utils dpkg-dev rpm
+      - name: Validate Fedora RPM spec, Debian packaging files, and desktop metadata
+        run: |
+          set -euo pipefail
+          {
+            for target in x86_64-redhat-linux aarch64-redhat-linux; do
+              rpmspec --parse --target "$target" packaging/rpm/splinterm.spec >/dev/null
+            done
+            dpkg-parsechangelog -l packaging/debian/changelog >/dev/null
+            python3 - <<'PY'
+          from email.parser import Parser
+          from pathlib import Path
+
+          text = Path("packaging/debian/control").read_text(encoding="utf-8")
+          stanzas = [
+              Parser().parsestr(block)
+              for block in text.strip().split("\n\n")
+              if block.strip()
+          ]
+          assert [s.get("Package") for s in stanzas[1:]] == ["splinterm", "splinterm-mcp"]
+          assert stanzas[0].get("Source") == "splinterm"
+          PY
+            tmp_deb=$(mktemp -d)
+            trap 'rm -rf "$tmp_deb"' EXIT
+            ln -s "$PWD/packaging/debian" "$tmp_deb/debian"
+            for deb_arch in amd64 arm64; do
+              (cd "$tmp_deb" && make -n -f debian/rules "DEB_HOST_ARCH=$deb_arch" override_dh_strip >/dev/null)
+            done
+            desktop-file-validate \
+              dist/applications/com.oldjobobo.splinterm.desktop \
+              dist/applications/com.oldjobobo.splinterm.remotes.desktop
+            appstreamcli validate --no-net dist/metainfo/com.oldjobobo.splinterm.metainfo.xml
+            python3 -m unittest tools/package/test_distro_packaging.py -v
+          } 2>&1 | tee packaging-lint.log
+      - name: Upload focused packaging-lint failure evidence
+        if: ${{ failure() && hashFiles('packaging-lint.log') != '' }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: packaging-lint-failure-${{ github.run_id }}
+          path: packaging-lint.log
+          if-no-files-found: error
+          retention-days: 14
+
   nix:
     name: NixOS packages and headless lifecycle
     needs: [preflight, changes]
@@ -390,7 +445,7 @@ jobs:
     container: archlinux:base-devel
     steps:
       - name: Install current Arch compiler and native dependencies
-        run: pacman -Syu --noconfirm --needed git rust fontconfig freetype2 pixman libxkbcommon pkgconf
+        run: pacman -Syu --noconfirm --needed git rust fontconfig freetype2 pixman libxkbcommon wayland pkgconf
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
@@ -416,6 +471,7 @@ jobs:
       - mcp-tests
       - package-automation
       - renderer-contracts
+      - packaging-lint
       - nix
       - arch-warning-check
     runs-on: ubuntu-latest
@@ -423,10 +479,10 @@ jobs:
       # Only a pull request whose changes job reported exactly nix=false may
       # skip nix; any other skipped, cancelled, or failed boundary fails.
       - name: Fail closed unless every mandatory boundary succeeded
-        if: ${{ needs.preflight.result != 'success' || needs.changes.result != 'success' || needs.static.result != 'success' || needs.workspace-tests.result != 'success' || needs.daemon-tests.result != 'success' || needs.mcp-tests.result != 'success' || needs.package-automation.result != 'success' || needs.renderer-contracts.result != 'success' || (needs.nix.result != 'success' && !(github.event_name == 'pull_request' && needs.changes.outputs.nix == 'false' && needs.nix.result == 'skipped')) || needs.arch-warning-check.result != 'success' }}
+        if: ${{ needs.preflight.result != 'success' || needs.changes.result != 'success' || needs.static.result != 'success' || needs.workspace-tests.result != 'success' || needs.daemon-tests.result != 'success' || needs.mcp-tests.result != 'success' || needs.package-automation.result != 'success' || needs.renderer-contracts.result != 'success' || needs.packaging-lint.result != 'success' || (needs.nix.result != 'success' && !(github.event_name == 'pull_request' && needs.changes.outputs.nix == 'false' && needs.nix.result == 'skipped')) || needs.arch-warning-check.result != 'success' }}
         run: |
           echo 'One or more mandatory CI boundaries failed, were cancelled, or were skipped.' >&2
           exit 1
       - name: Confirm complete CI coverage
-        if: ${{ needs.preflight.result == 'success' && needs.changes.result == 'success' && needs.static.result == 'success' && needs.workspace-tests.result == 'success' && needs.daemon-tests.result == 'success' && needs.mcp-tests.result == 'success' && needs.package-automation.result == 'success' && needs.renderer-contracts.result == 'success' && (needs.nix.result == 'success' || (github.event_name == 'pull_request' && needs.changes.outputs.nix == 'false' && needs.nix.result == 'skipped')) && needs.arch-warning-check.result == 'success' }}
+        if: ${{ needs.preflight.result == 'success' && needs.changes.result == 'success' && needs.static.result == 'success' && needs.workspace-tests.result == 'success' && needs.daemon-tests.result == 'success' && needs.mcp-tests.result == 'success' && needs.package-automation.result == 'success' && needs.renderer-contracts.result == 'success' && needs.packaging-lint.result == 'success' && (needs.nix.result == 'success' || (github.event_name == 'pull_request' && needs.changes.outputs.nix == 'false' && needs.nix.result == 'skipped')) && needs.arch-warning-check.result == 'success' }}
         run: echo 'Every mandatory CI boundary succeeded.'

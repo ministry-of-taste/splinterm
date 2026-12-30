@@ -21,6 +21,8 @@ pub enum Op {
     Screen,
     Scrollback,
     Search,
+    JumpPrompt,
+    LastCommandOutput,
     WaitFor,
     WaitNext,
     WaitEnd,
@@ -38,6 +40,7 @@ pub enum Op {
     Revoke,
     Close,
     CloseDojo,
+    CloseFloatingSplint,
     Status,
     Relaunch,
     Restore,
@@ -51,6 +54,15 @@ pub enum Op {
     RenameLair,
     SetRatio,
     SetDefaultFocus,
+    SwapSplints,
+    RotateDojo,
+    TransposeSplit,
+    EqualizeDojo,
+    BreakSplintToDojo,
+    JoinSplintIntoDojo,
+    AddFloatingSplint,
+    ToggleFloatingSplint,
+    SetFloatingSplintRect,
 }
 
 #[derive(Debug, Deserialize)]

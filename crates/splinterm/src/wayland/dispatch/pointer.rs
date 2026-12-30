@@ -1,9 +1,9 @@
 use super::super::{
     App, BTN_LEFT, Connection, ModalPointerFrame, MouseAction, MouseTracking, PasteTarget,
     PointerEvent, PointerEventKind, PointerHandler, PressOwner, QueueHandle, WaylandSurface,
-    WindowCommand, application_motion, classify_press, history_return_to_live_hit,
-    local_selection_owner, mouse_report, pending_selection_drag_anchor, pointer_axis_focus_target,
-    take_press_owner, url_at, wl_pointer,
+    application_motion, classify_press, history_return_to_live_hit, local_selection_owner,
+    mouse_report, pending_selection_drag_anchor, pointer_axis_focus_target, take_press_owner,
+    url_at, wl_pointer,
 };
 
 impl PointerHandler for App {
@@ -30,6 +30,19 @@ impl PointerHandler for App {
             if &event.surface != self.surface.window.wl_surface() {
                 continue;
             }
+            if let PointerEventKind::Enter { serial } = event.kind {
+                self.input.last_pointer_serial = Some(serial);
+            } else if let PointerEventKind::Leave { .. } = event.kind {
+                self.input.last_cursor_shape = None;
+            }
+            if self.handle_csd_pointer(event) {
+                pane_divider_changed = true;
+                continue;
+            }
+            if self.handle_remote_reconnect_pointer(event) {
+                pane_divider_changed = true;
+                continue;
+            }
             if modal_frame.owns_event(self.modal.input_modal_open()) {
                 // A prompt can stand above the palette (a revoke from the
                 // access list); the topmost layer takes the pointer.
@@ -50,6 +63,9 @@ impl PointerHandler for App {
             }
             match self.handle_pane_divider_pointer(event) {
                 Ok(true) => {
+                    if let Some(serial) = self.input.last_pointer_serial {
+                        self.update_pointer_cursor(event.position, serial);
+                    }
                     pane_divider_changed = true;
                     continue;
                 }
@@ -61,6 +77,9 @@ impl PointerHandler for App {
             }
             match self.handle_tab_strip_pointer(event) {
                 Ok(true) => {
+                    if let Some(serial) = self.input.last_pointer_serial {
+                        self.update_pointer_cursor(event.position, serial);
+                    }
                     picker_changed |= self.modal.input_modal_open();
                     continue;
                 }
@@ -69,6 +88,13 @@ impl PointerHandler for App {
                     self.scheduling.fail(error);
                     return;
                 }
+            }
+            if let PointerEventKind::Enter { serial } = event.kind {
+                self.update_pointer_cursor(event.position, serial);
+            } else if matches!(event.kind, PointerEventKind::Motion { .. })
+                && let Some(serial) = self.input.last_pointer_serial
+            {
+                self.update_pointer_cursor(event.position, serial);
             }
             let previous_hover = self.panes.pane.hovered_url.clone();
             let mut cell = self.pointer_cell_at(event.position);
@@ -241,7 +267,7 @@ impl PointerHandler for App {
                                     sgr,
                                 )
                             {
-                                self.send_command(WindowCommand::Input(report));
+                                self.send_input(report);
                             }
                         }
                         PressOwner::Selection => {
@@ -283,7 +309,7 @@ impl PointerHandler for App {
                                     sgr,
                                 )
                             {
-                                self.send_command(WindowCommand::Input(report));
+                                self.send_input(report);
                             }
                         }
                         PressOwner::Selection => {

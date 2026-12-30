@@ -82,10 +82,13 @@ const MAX_LOGGED_INHERITABLE_DESCRIPTORS: usize = 16;
 const MAX_LOGGED_DESCRIPTOR_TARGET_BYTES: usize = 256;
 const HANDOFF_PROTOCOL_VERSION: u16 = 1;
 // A literal, because package tooling reads it from source; the assertion keeps
-// it equal to the schema the terminal crate writes.
-const TERMINAL_CHECKPOINT_VERSION: u16 = 2;
+// it equal to the highest schema the terminal crate writes.
+const TERMINAL_CHECKPOINT_MIN_VERSION: u16 = 2;
+const TERMINAL_CHECKPOINT_VERSION: u16 = 3;
+const _: () = assert!(TERMINAL_CHECKPOINT_MIN_VERSION == splinterm_terminal::CHECKPOINT_SCHEMA_MIN);
+const _: () = assert!(TERMINAL_CHECKPOINT_VERSION == splinterm_terminal::CHECKPOINT_SCHEMA_MAX);
 const _: () =
-    assert!(TERMINAL_CHECKPOINT_VERSION == splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2);
+    assert!(TERMINAL_CHECKPOINT_VERSION == splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V3);
 const DESCRIPTOR_MANIFEST_VERSION: u16 = 1;
 #[cfg(test)]
 const TEST_EXEC_NAME: &str =
@@ -653,10 +656,16 @@ fn compiled_contract() -> Result<(BuildIdentity, BuildVersion, HandoffCapabiliti
 {
     let exact =
         |version| VersionRange::new(version, version).map_err(|_| PreflightError::InvalidFrame);
+    let range = |minimum, maximum| {
+        VersionRange::new(minimum, maximum).map_err(|_| PreflightError::InvalidFrame)
+    };
     let capabilities = HandoffCapabilities {
-        private_protocol: exact(splinterm_protocol::PROTOCOL_VERSION)?,
+        private_protocol: range(
+            splinterm_protocol::MIN_COMPATIBLE_PROTOCOL_VERSION,
+            splinterm_protocol::PROTOCOL_VERSION,
+        )?,
         handoff_protocol: exact(HANDOFF_PROTOCOL_VERSION)?,
-        terminal_checkpoint: exact(TERMINAL_CHECKPOINT_VERSION)?,
+        terminal_checkpoint: range(TERMINAL_CHECKPOINT_MIN_VERSION, TERMINAL_CHECKPOINT_VERSION)?,
         descriptor_manifest: exact(DESCRIPTOR_MANIFEST_VERSION)?,
     };
     let provenance =
@@ -1304,12 +1313,23 @@ mod tests {
         let second = compiled_contract().unwrap();
         assert_eq!(first, second);
         assert_ne!(first.0.as_bytes(), [0; 32]);
-        for range in [
-            first.2.private_protocol,
-            first.2.handoff_protocol,
-            first.2.terminal_checkpoint,
-            first.2.descriptor_manifest,
-        ] {
+        assert_eq!(
+            first.2.private_protocol.minimum(),
+            splinterm_protocol::MIN_COMPATIBLE_PROTOCOL_VERSION
+        );
+        assert_eq!(
+            first.2.private_protocol.maximum(),
+            splinterm_protocol::PROTOCOL_VERSION
+        );
+        assert_eq!(
+            first.2.terminal_checkpoint.minimum(),
+            TERMINAL_CHECKPOINT_MIN_VERSION
+        );
+        assert_eq!(
+            first.2.terminal_checkpoint.maximum(),
+            TERMINAL_CHECKPOINT_VERSION
+        );
+        for range in [first.2.handoff_protocol, first.2.descriptor_manifest] {
             assert_eq!(range.minimum(), range.maximum());
             assert_ne!(range.minimum(), 0);
         }

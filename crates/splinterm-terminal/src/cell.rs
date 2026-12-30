@@ -8,6 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::{HyperlinkId, hyperlink::HyperlinkTable};
+
 const COLOR_MASK: u32 = 0x00ff_ffff;
 const COMPOSED_BASE: u32 = 0x0020_0000;
 const COMPOSED_KEY_MAX: u32 = 0x3fff_ffff;
@@ -277,6 +279,8 @@ pub enum CellContent {
 pub struct Cell {
     content: u32,
     attributes: Attributes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hyperlink: Option<HyperlinkId>,
 }
 
 impl Cell {
@@ -351,13 +355,28 @@ impl Cell {
         self.attributes = attributes;
     }
 
+    /// Returns the optional OSC 8 hyperlink identifier attached to this cell.
+    #[must_use]
+    pub const fn hyperlink(self) -> Option<HyperlinkId> {
+        self.hyperlink
+    }
+
+    /// Sets or clears the OSC 8 hyperlink identifier attached to this cell.
+    pub fn set_hyperlink(&mut self, hyperlink: Option<HyperlinkId>) {
+        self.hyperlink = hyperlink;
+    }
+
     /// Returns whether this is a wide-cell continuation.
     #[must_use]
     pub const fn is_spacer(self) -> bool {
         self.content >= SPACER_BASE
     }
 
-    pub(crate) fn checkpoint_is_valid(self, composed_entries: usize) -> bool {
+    pub(crate) fn checkpoint_is_valid(
+        self,
+        composed_entries: usize,
+        hyperlinks: &HyperlinkTable,
+    ) -> bool {
         let content_is_valid = match self.content {
             0 => true,
             value if value < COMPOSED_BASE => char::from_u32(value).is_some(),
@@ -366,7 +385,9 @@ impl Cell {
             }
             _ => true,
         };
-        content_is_valid && self.attributes.checkpoint_is_valid()
+        content_is_valid
+            && self.attributes.checkpoint_is_valid()
+            && self.hyperlink.is_none_or(|id| hyperlinks.contains(id))
     }
 
     /// Appends this cell's fixed-width checkpoint encoding.
@@ -416,6 +437,7 @@ impl Cell {
                     value: word(14),
                 },
             },
+            hyperlink: None,
         })
     }
 }
@@ -543,6 +565,17 @@ mod tests {
     fn compact_types_match_the_phase_ten_underline_baseline() {
         assert_eq!(size_of::<ColorSource>(), 1);
         assert_eq!(size_of::<Attributes>(), 20);
-        assert_eq!(size_of::<Cell>(), 24);
+        assert_eq!(size_of::<Cell>(), 28);
+    }
+
+    #[test]
+    fn cell_hyperlink_id_sets_and_clears_independently() {
+        let mut cell = Cell::new(CellContent::Scalar('a'));
+        assert_eq!(cell.hyperlink(), None);
+        let id = HyperlinkId::new(std::num::NonZeroU32::new(7).unwrap());
+        cell.set_hyperlink(Some(id));
+        assert_eq!(cell.hyperlink(), Some(id));
+        cell.set_hyperlink(None);
+        assert_eq!(cell.hyperlink(), None);
     }
 }

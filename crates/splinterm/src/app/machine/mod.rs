@@ -20,15 +20,16 @@ use splinterm::automation::{
 };
 use splinterm::config::load_default;
 use splinterm_core::{
-    Axis, DojoId, LairId, LayoutNode, SplintId, SplitRatio, SplitSide, TopologyRevision,
+    Axis, DojoId, FloatingRect, LairId, LayoutNode, RotateDirection, SplintId, SplitRatio,
+    SplitSide, TopologyRevision,
 };
 use splinterm_protocol::{
-    ControlMode, ErrorCode, HistoryTransition, LaunchParameters, Request, Response, ServerFrame,
-    SubscriptionEvent,
+    ControlMode, ErrorCode, HistoryTransition, LaunchParameters, PromptJumpDirection, Request,
+    Response, SearchMode, ServerFrame, SubscriptionEvent,
 };
 
 use super::{
-    commands::{AuthorizationCommand, Command, SubscribeCommand},
+    commands::{AuthorizationCommand, Command, FloatingCommand, SubscribeCommand},
     interrupted::{
         InterruptedCommand, Interruption, Probe, explain_result, interrupted, interruption_kind,
         machine_probe_window, probe_daemon, retried_once,
@@ -47,8 +48,8 @@ mod subscription;
 
 use control::{MachineControl, run_machine_control};
 use history::{
-    MachineHistory, live_terminal_location, run_machine_history, run_machine_ping,
-    run_machine_snapshot,
+    MachineHistory, live_terminal_location, run_machine_history, run_machine_last_command_output,
+    run_machine_ping, run_machine_prompt_jump, run_machine_snapshot,
 };
 use mutation::{
     extract_machine_mutation, run_machine_audit, run_machine_authorization_status,
@@ -155,6 +156,10 @@ pub(in crate::app) use agent_status::run_machine_agent_status;
 pub(in crate::app) use mutation::{require_expected_incarnation, require_incarnation};
 pub(in crate::app) use subscription::run_machine_subscription;
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "top-level machine-output command dispatch table"
+)]
 pub(in crate::app) async fn run_machine_command(
     command: Command,
     schema_major: u16,
@@ -232,6 +237,7 @@ pub(in crate::app) async fn run_machine_command(
             splint_id,
             query,
             case_sensitive,
+            regex,
             cursor,
             max_results,
         } => {
@@ -239,10 +245,45 @@ pub(in crate::app) async fn run_machine_command(
                 MachineHistory::Search {
                     query,
                     case_sensitive,
+                    mode: if regex {
+                        SearchMode::Regex
+                    } else {
+                        SearchMode::Literal
+                    },
                     cursor,
                     max_results: usize::from(max_results),
                 },
                 splint_id,
+                schema_major,
+                timeout_ms,
+            )
+            .await
+        }
+        Command::JumpPrompt {
+            splint_id,
+            direction,
+            from_row_id,
+            expected_incarnation,
+        } => {
+            run_machine_prompt_jump(
+                splint_id,
+                direction.into(),
+                from_row_id,
+                expected_incarnation,
+                schema_major,
+                timeout_ms,
+            )
+            .await
+        }
+        Command::LastCommandOutput {
+            splint_id,
+            prompt_row_id,
+            expected_incarnation,
+        } => {
+            run_machine_last_command_output(
+                splint_id,
+                prompt_row_id,
+                expected_incarnation,
                 schema_major,
                 timeout_ms,
             )

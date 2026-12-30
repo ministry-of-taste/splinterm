@@ -25,11 +25,14 @@ use splinterd::dialog_shortcut::DialogShortcut;
 use splinterm_protocol::{LaunchDirectory, MAX_COLUMNS, MAX_ROWS};
 
 use crate::{
+    chrome_template::ChromeTemplate,
+    endpoint::EndpointId,
     font_shaping::{FeatureSettings, FontLigatures},
     geometry::{FontSize, FontSizingPolicy, TerminalPadding},
+    hints::{HintPattern, HintScannerConfig},
     keymap::{KeymapProfile, ResolvedKeymap, resolve_keymap},
-    osc52::Osc52Policy,
-    preset::PresetCatalog,
+    osc52::{EndpointOsc52Policies, Osc52Policy},
+    preset::{PresetCatalog, parse_compatibility_command, validate_direct_argv},
     theme::{
         Appearance, BuiltinThemeProvider, ChromeRoles, Role, RoleHints, RoleOverrideLayers,
         RoleOverrides, RoleValue, TerminalPalette, ThemeComponents, ThemeInput, ThemeProvider,
@@ -168,6 +171,110 @@ pub struct AppConfig {
     /// Whether a remote Window shows and answers its daemon's agent access
     /// prompts (`[integration] remote-agent-prompts`, default on).
     pub remote_agent_prompts: bool,
+    /// Configured renderer backend (`[renderer] backend`, default `auto`,
+    /// overridden by `SPLINTERM_RENDERER`).
+    pub renderer_backend: RendererBackend,
+    /// Whether SPGR v2 remote binary-chunk terminal images are enabled
+    /// (`[remote] images`, default `yes`).
+    pub remote_images: bool,
+    /// What programs on remote endpoints may do with the local clipboard
+    /// through OSC 52 (`[remote] osc52`, default `copy`).
+    pub remote_osc52: Osc52Policy,
+    /// Declarative tab bar chrome settings (`[bar]`).
+    pub bar: BarConfig,
+    /// Declarative status bar chrome settings (`[status]`).
+    pub status: StatusBarConfig,
+    /// Quick-Select / hint scanner alphabet and bounded custom patterns (`[hints]`).
+    pub hints: HintScannerConfig,
+    /// Optional direct-argv editor command for opening scrollback captures
+    /// (`[scrollback] editor`). When `None`, callers fall back to `$VISUAL`/`$EDITOR`.
+    pub scrollback_editor: Option<Vec<String>>,
+}
+
+/// Environment variable overriding `[renderer] backend`.
+pub const RENDERER_BACKEND_ENV: &str = "SPLINTERM_RENDERER";
+
+/// Surface rendering backend selection (`[renderer] backend`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum RendererBackend {
+    /// Probe hardware Vulkan/GLES GPU adapter (rejecting software rasterizers)
+    /// and fall back cleanly to CPU SHM on failure.
+    #[default]
+    Auto,
+    /// Force deterministic CPU shared-memory rendering.
+    Cpu,
+    /// Request hardware GPU rendering (still falling back safely if unavailable).
+    Gpu,
+}
+
+impl RendererBackend {
+    /// Parses `auto`, `cpu`, or `gpu` (ASCII case-insensitive).
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "cpu" => Some(Self::Cpu),
+            "gpu" => Some(Self::Gpu),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase configuration spelling.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Cpu => "cpu",
+            Self::Gpu => "gpu",
+        }
+    }
+}
+
+/// Resolves the effective renderer backend applying an optional
+/// `SPLINTERM_RENDERER` environment override over the configured backend.
+///
+/// # Errors
+///
+/// Returns an error when `env_override` is non-empty and not one of `auto`,
+/// `cpu`, or `gpu`.
+pub fn resolve_renderer_backend(
+    configured: RendererBackend,
+    env_override: Option<&str>,
+) -> Result<RendererBackend> {
+    let Some(raw) = env_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    else {
+        return Ok(configured);
+    };
+    RendererBackend::parse(raw).with_context(|| {
+        format!("{RENDERER_BACKEND_ENV} {raw:?} is invalid; expected auto, cpu, or gpu")
+    })
+}
+
+/// Declarative tab bar configuration (`[bar]`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct BarConfig {
+    /// Custom declarative tab-label template (`[bar] tab-template`).
+    pub tab_template: Option<ChromeTemplate>,
+}
+
+/// Vertical placement of the optional declarative status bar (`[status] position`).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StatusBarPosition {
+    Top,
+    #[default]
+    Bottom,
+}
+
+/// Declarative status bar configuration (`[status]`).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct StatusBarConfig {
+    pub enabled: bool,
+    pub position: StatusBarPosition,
+    pub left: Option<ChromeTemplate>,
+    pub center: Option<ChromeTemplate>,
+    pub right: Option<ChromeTemplate>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -401,6 +508,13 @@ impl Default for AppConfig {
             omarchy_integration_hint: true,
             dialog_shortcut: Some(DialogShortcut::default()),
             remote_agent_prompts: true,
+            renderer_backend: RendererBackend::Auto,
+            remote_images: true,
+            remote_osc52: Osc52Policy::Copy,
+            bar: BarConfig::default(),
+            status: StatusBarConfig::default(),
+            hints: HintScannerConfig::default(),
+            scrollback_editor: None,
         }
     }
 }
@@ -450,6 +564,38 @@ impl AppConfig {
             chrome: self.chrome_colors,
             roles: self.role_colors.clone(),
         }
+    }
+
+    /// Returns the combined local and remote OSC 52 policies.
+    #[must_use]
+    pub const fn osc52_policies(&self) -> EndpointOsc52Policies {
+        EndpointOsc52Policies {
+            local: self.osc52,
+            remote: self.remote_osc52,
+        }
+    }
+
+    /// Returns the effective OSC 52 policy for `endpoint`.
+    #[must_use]
+    pub const fn osc52_policy_for(&self, endpoint: &EndpointId) -> Osc52Policy {
+        self.osc52_policies().policy_for(endpoint)
+    }
+
+    /// Resolves the effective renderer backend, applying `SPLINTERM_RENDERER`
+    /// from the current process environment when set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `SPLINTERM_RENDERER` is set to an invalid value.
+    pub fn effective_renderer_backend(&self) -> Result<RendererBackend> {
+        let env_value = match env::var(RENDERER_BACKEND_ENV) {
+            Ok(value) => Some(value),
+            Err(env::VarError::NotPresent) => None,
+            Err(env::VarError::NotUnicode(_)) => {
+                bail!("{RENDERER_BACKEND_ENV} is not valid UTF-8")
+            }
+        };
+        resolve_renderer_backend(self.renderer_backend, env_value.as_deref())
     }
 }
 
@@ -1187,15 +1333,18 @@ pub fn default_config_dir() -> PathBuf {
 pub fn load_default() -> Result<ConfigLoad> {
     let path = env::var_os("SPLINTERM_CONFIG")
         .map_or_else(|| default_config_dir().join("config.ini"), PathBuf::from);
-    if !path.exists() {
-        return Ok(ConfigLoad {
+    let mut loaded = if path.exists() {
+        let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        parse_with_base(&text, path.parent().unwrap_or_else(|| Path::new(".")))
+            .with_context(|| format!("parse {}", path.display()))?
+    } else {
+        ConfigLoad {
             config: AppConfig::default(),
             diagnostics: Vec::new(),
-        });
-    }
-    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    parse_with_base(&text, path.parent().unwrap_or_else(|| Path::new(".")))
-        .with_context(|| format!("parse {}", path.display()))
+        }
+    };
+    loaded.config.renderer_backend = loaded.config.effective_renderer_backend()?;
+    Ok(loaded)
 }
 
 /// Parses the documented MVP configuration subset.
@@ -1213,6 +1362,7 @@ fn parse_with_base(text: &str, config_dir: &Path) -> Result<ConfigLoad> {
     let mut legacy_dpi_aware_line = None;
     let mut explicit_font_size_line = None;
     let mut role_colors = RoleOverrideLayers::NONE;
+    let mut anonymous_hint_pattern_index = 0usize;
     let mut section = String::new();
     for (index, raw) in text.lines().enumerate() {
         let line = raw.trim();
@@ -1235,6 +1385,11 @@ fn parse_with_base(text: &str, config_dir: &Path) -> Result<ConfigLoad> {
                     | "clipboard"
                     | "explorer"
                     | "integration"
+                    | "renderer"
+                    | "remote"
+                    | "bar"
+                    | "status"
+                    | "hints"
             ) {
                 diagnostics.push(format!(
                     "line {}: unsupported section [{section}]",
@@ -1476,6 +1631,106 @@ fn parse_with_base(text: &str, config_dir: &Path) -> Result<ConfigLoad> {
                 config.scrollback_lines = parse_range(value, 0, 1_000_000, index)?;
                 false
             }
+            "scrollback.editor" => {
+                if value.is_empty() {
+                    config.scrollback_editor = None;
+                } else {
+                    let argv = parse_compatibility_command(value).with_context(|| {
+                        format!("line {}: invalid scrollback.editor command", index + 1)
+                    })?;
+                    validate_direct_argv(&argv, "scrollback.editor").with_context(|| {
+                        format!("line {}: invalid scrollback.editor", index + 1)
+                    })?;
+                    config.scrollback_editor = Some(argv);
+                }
+                false
+            }
+            "renderer.backend" => {
+                let Some(backend) = RendererBackend::parse(value) else {
+                    bail!(
+                        "line {}: renderer.backend must be auto, cpu, or gpu",
+                        index + 1
+                    );
+                };
+                config.renderer_backend = backend;
+                false
+            }
+            "remote.images" => {
+                config.remote_images = parse_bool(value, index)?;
+                false
+            }
+            "remote.osc52" => {
+                let Some(policy) = Osc52Policy::parse(&value.to_ascii_lowercase()) else {
+                    bail!(
+                        "line {}: remote.osc52 must be copy, off, or copy-paste",
+                        index + 1
+                    );
+                };
+                config.remote_osc52 = policy;
+                false
+            }
+            "bar.tab-template" => {
+                if value.is_empty() {
+                    config.bar.tab_template = None;
+                } else {
+                    let template = ChromeTemplate::parse(value)
+                        .with_context(|| format!("line {}: invalid bar.tab-template", index + 1))?;
+                    config.bar.tab_template = Some(template);
+                }
+                false
+            }
+            "status.enabled" => {
+                config.status.enabled = parse_bool(value, index)?;
+                false
+            }
+            "status.position" => {
+                config.status.position = match value.to_ascii_lowercase().as_str() {
+                    "top" => StatusBarPosition::Top,
+                    "bottom" => StatusBarPosition::Bottom,
+                    _ => bail!("line {}: status.position must be top or bottom", index + 1),
+                };
+                false
+            }
+            "status.left" => {
+                config.status.left = parse_optional_template(value, "status.left", index)?;
+                false
+            }
+            "status.center" => {
+                config.status.center = parse_optional_template(value, "status.center", index)?;
+                false
+            }
+            "status.right" => {
+                config.status.right = parse_optional_template(value, "status.right", index)?;
+                false
+            }
+            "hints.alphabet" => {
+                config.hints = config
+                    .hints
+                    .with_alphabet(value)
+                    .with_context(|| format!("line {}: invalid hints.alphabet", index + 1))?;
+                false
+            }
+            "hints.pattern" => {
+                anonymous_hint_pattern_index += 1;
+                let name = format!("custom-{anonymous_hint_pattern_index}");
+                let pattern = HintPattern::new(name, value)
+                    .with_context(|| format!("line {}: invalid hints.pattern", index + 1))?;
+                config
+                    .hints
+                    .add_pattern(pattern)
+                    .with_context(|| format!("line {}: hints.pattern", index + 1))?;
+                false
+            }
+            key if key.starts_with("hints.pattern.") => {
+                let name = &key["hints.pattern.".len()..];
+                let pattern = HintPattern::new(name, value)
+                    .with_context(|| format!("line {}: invalid {key}", index + 1))?;
+                config
+                    .hints
+                    .add_pattern(pattern)
+                    .with_context(|| format!("line {}: {key}", index + 1))?;
+                false
+            }
             "multiplexer.divider-style" => {
                 config.pane_divider_style = match value.to_ascii_lowercase().as_str() {
                     "none" => PaneDividerStyle::None,
@@ -1668,6 +1923,19 @@ fn parse_with_base(text: &str, config_dir: &Path) -> Result<ConfigLoad> {
         config,
         diagnostics,
     })
+}
+
+fn parse_optional_template(
+    value: &str,
+    field: &str,
+    line: usize,
+) -> Result<Option<ChromeTemplate>> {
+    if value.is_empty() {
+        return Ok(None);
+    }
+    ChromeTemplate::parse(value)
+        .map(Some)
+        .with_context(|| format!("line {}: invalid {field}", line + 1))
 }
 
 fn nonempty(value: &str, line: usize) -> Result<String> {
@@ -5799,5 +6067,116 @@ pub(crate) mod tests {
         let refused = read_theme_file(&large).unwrap_err();
         assert_eq!(refused.kind(), std::io::ErrorKind::InvalidData);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn renderer_remote_bar_status_hints_and_scrollback_editor_settings_parse_strictly() {
+        let defaults = AppConfig::default();
+        assert_eq!(defaults.renderer_backend, RendererBackend::Auto);
+        assert!(defaults.remote_images);
+        assert_eq!(defaults.remote_osc52, Osc52Policy::Copy);
+        assert_eq!(defaults.osc52, Osc52Policy::CopyPaste);
+        assert_eq!(
+            defaults.osc52_policy_for(&EndpointId::Local),
+            Osc52Policy::CopyPaste
+        );
+        assert_eq!(
+            defaults.osc52_policy_for(&EndpointId::remote("wintermute").unwrap()),
+            Osc52Policy::Copy
+        );
+        assert!(defaults.bar.tab_template.is_none());
+        assert!(!defaults.status.enabled);
+        assert_eq!(defaults.status.position, StatusBarPosition::Bottom);
+        assert!(defaults.hints.custom_patterns().is_empty());
+        assert!(defaults.scrollback_editor.is_none());
+
+        let loaded = parse(
+            "[renderer]\nbackend=gpu\n\
+             [remote]\nimages=no\nosc52=off\n\
+             [bar]\ntab-template={index}: {dojo}{?remote} [{remote}]{/remote}\n\
+             [status]\nenabled=yes\nposition=top\nleft={lair}\ncenter={title:20}\nright={cwd_short}\n\
+             [hints]\nalphabet=asdfghjkl\npattern.ticket=PROJ-[0-9]+\npattern=REQ-[0-9]+\n\
+             [scrollback]\neditor=nvim -R +\n",
+        )
+        .unwrap();
+        assert!(loaded.diagnostics.is_empty(), "{:?}", loaded.diagnostics);
+        assert_eq!(loaded.config.renderer_backend, RendererBackend::Gpu);
+        assert!(!loaded.config.remote_images);
+        assert_eq!(loaded.config.remote_osc52, Osc52Policy::Off);
+        assert_eq!(
+            loaded
+                .config
+                .bar
+                .tab_template
+                .as_ref()
+                .map(ChromeTemplate::as_str),
+            Some("{index}: {dojo}{?remote} [{remote}]{/remote}")
+        );
+        assert!(loaded.config.status.enabled);
+        assert_eq!(loaded.config.status.position, StatusBarPosition::Top);
+        assert_eq!(
+            loaded
+                .config
+                .status
+                .left
+                .as_ref()
+                .map(ChromeTemplate::as_str),
+            Some("{lair}")
+        );
+        assert_eq!(
+            loaded
+                .config
+                .status
+                .center
+                .as_ref()
+                .map(ChromeTemplate::as_str),
+            Some("{title:20}")
+        );
+        assert_eq!(
+            loaded
+                .config
+                .status
+                .right
+                .as_ref()
+                .map(ChromeTemplate::as_str),
+            Some("{cwd_short}")
+        );
+        assert_eq!(loaded.config.hints.alphabet(), "asdfghjkl");
+        assert_eq!(loaded.config.hints.custom_patterns().len(), 2);
+        assert_eq!(loaded.config.hints.custom_patterns()[0].name(), "ticket");
+        assert_eq!(loaded.config.hints.custom_patterns()[1].name(), "custom-1");
+        assert_eq!(
+            loaded.config.scrollback_editor,
+            Some(vec!["nvim".to_owned(), "-R".to_owned(), "+".to_owned()])
+        );
+
+        assert_eq!(
+            resolve_renderer_backend(RendererBackend::Auto, Some("cpu")).unwrap(),
+            RendererBackend::Cpu
+        );
+        assert_eq!(
+            resolve_renderer_backend(RendererBackend::Gpu, Some("")).unwrap(),
+            RendererBackend::Gpu
+        );
+        assert_eq!(
+            resolve_renderer_backend(RendererBackend::Cpu, None).unwrap(),
+            RendererBackend::Cpu
+        );
+        assert!(resolve_renderer_backend(RendererBackend::Auto, Some("vulkan")).is_err());
+
+        for bad in [
+            "[renderer]\nbackend=opengl\n",
+            "[remote]\nimages=maybe\n",
+            "[remote]\nosc52=allow-all\n",
+            "[bar]\ntab-template={unknown_token}\n",
+            "[status]\nposition=left\n",
+            "[status]\nleft={?zoom}unclosed\n",
+            "[hints]\nalphabet=a\n",
+            "[hints]\npattern.bad=[unclosed\n",
+            "[scrollback]\neditor=nvim;id\n",
+            "[scrollback]\neditor=sh -c $(id)\n",
+        ] {
+            assert!(parse(bad).is_err(), "expected error for: {bad}");
+        }
     }
 }

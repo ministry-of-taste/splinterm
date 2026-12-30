@@ -82,12 +82,24 @@ paths. With no focused Splinterm Window, its two projection fields are null.
 | `new NAME [--cwd DIR] [-- ARGV...]` | Create a persistent Lair, one Dojo, and one live Splint. |
 | `new-dojo LAIR_ID [--name NAME] [--cwd DIR] [-- ARGV...]` | Add a Dojo with one live Splint without changing that Lair's lifetime. |
 | `preset run NAME [--cwd DIR] [--param NAME=VALUE]... [--no-open]` | Run a packaged or user preset using one exact invoking/focused context and atomic topology transaction. |
+| `preset export [--lair ID \| --dojo ID] [--name NAME] [--relative-to PATH] [--output PATH [--force]]` | Export a live Dojo or Lair topology to static v1 `presets.toml` (stdout, or `0600` no-clobber file with `--output`). |
 | `preset shell-init omarchy --shell bash` | Print guarded `s*` Bash functions without writing or sourcing anything. |
 | `preset shell-install omarchy --shell bash` | Create the dedicated integration file without replacing it or editing shell startup files. |
+| `shell-init bash\|zsh\|fish` | Print opt-in OSC 133 semantic prompt + OSC 7 working-directory shell integration to stdout (never edits rc files). |
 | `integration omarchy enable\|status\|disable` | Manage the complete user-level Omarchy default-terminal, terminal-tag, and screensaver setup as one reversible lifecycle. |
 | `integration omarchy-screensaver enable\|status\|disable` | Manage only the legacy screensaver component. |
-| `split TARGET_SPLINT_ID --axis horizontal|vertical --side first|second [--ratio N] [--cwd DIR] [-- ARGV...]` | Split a leaf and launch its sibling. |
+| `split TARGET_SPLINT_ID --axis horizontal\|vertical --side first\|second [--ratio N] [--cwd DIR] [-- ARGV...]` | Split a leaf and launch its sibling. |
 | `ratio TARGET_SPLINT_ID RATIO` | Set the selected leaf's parent split ratio in thousandths. |
+| `swap FIRST_SPLINT_ID SECOND_SPLINT_ID` | Swap two tiled Splint leaves within the same Dojo. |
+| `rotate DOJO_ID [forward\|backward]` | Rotate tiled Splint leaves within a Dojo (default `forward`). |
+| `transpose TARGET_SPLINT_ID [--expected-incarnation N]` | Flip the split axis of a tiled Splint's immediate parent branch. |
+| `equalize DOJO_ID` | Rebalance split ratios proportionally across a Dojo's tiled tree. |
+| `break-pane SPLINT_ID [--name NAME] [--expected-incarnation N]` | Move a tiled Splint out of its Dojo into a new Dojo in the same Lair. |
+| `join-pane SOURCE_SPLINT_ID TARGET_SPLINT_ID [--axis horizontal\|vertical] [--side first\|second] [--ratio N] [--expected-incarnation N]` | Move a tiled Splint into another Dojo in the same Lair by splitting the target leaf. |
+| `floating add DOJO_ID [--x N] [--y N] [--width N] [--height N] [--hidden] [--title TITLE] [--cwd DIR] [-- ARGV...]` | Launch a z-ordered floating scratchpad Splint attached to a Dojo (normalized thousandths `0..=999` / `1..=1000`, max 8 per Dojo). |
+| `floating toggle SPLINT_ID [--expected-incarnation N]` | Toggle a floating Splint's visibility without stopping its process. |
+| `floating rect SPLINT_ID --x N --y N --width N --height N [--expected-incarnation N]` | Update a floating Splint's normalized bounding rectangle. |
+| `floating close SPLINT_ID [--yes] [--expected-incarnation N]` | Close an exited floating Splint (`--yes` required in `--output json` mode). |
 | `rename-lair LAIR_ID NAME` | Rename a Lair. |
 | `rename-dojo DOJO_ID NAME` | Rename a Dojo. |
 | `rename-splint SPLINT_ID TITLE\|--use-app-name` | Rename a Splint title, or with `--use-app-name` undo a rename so Windows show the running app's name. |
@@ -180,12 +192,17 @@ splinterm upgrade --now   # start a live upgrade
 ```
 
 A live upgrade transfers running terminals to a compatible installed daemon
-without stopping their processes. Both builds must be installed Arch or AUR
-packages and the running daemon must support live upgrade. Nix installations
-require a restart. A 0.1.x daemon cannot answer the command at all.
-[Upgrading to 0.3.0](packaging.md#upgrading-to-030) from 0.2.0 or 0.1.x
-also requires a restart because the private protocol changed. Save your work
-first. Restarting ends every running shell.
+without stopping their processes. Both builds must be installed Arch/AUR
+packages—or, starting with `0.4.0`, trusted-profile Nix builds
+([NixOS upgrades](nixos.md#executable-identity-and-upgrades))—and the running
+and installed daemons must negotiate overlapping protocol (`51..=52`) and
+terminal-checkpoint (`v2..=v3`) ranges. A `0.1.x` daemon cannot answer the
+command at all. Upgrading from `0.2.0` or `0.1.x` to `0.3.0`, or from `0.3.0`
+to `0.4.0`, requires a one-time restart because `0.3.0` advertised exact
+protocol `51` / checkpoint `v2` only; starting with `0.4.0`, compatible
+upgrades negotiate ranges live and retain the adopted sealed daemon+client
+rollback pair across chained live upgrades. Save your work before any restart;
+restarting ends every running shell.
 
 Whenever `splinterm upgrade` reports live upgrade as unavailable, restarting the
 daemon is the upgrade path. Run these commands from a terminal Splinterm does
@@ -206,9 +223,10 @@ Without `--now`, the command prints the running daemon's generation, build and
 provenance, its session counts, whether it kept a rollback copy, its
 compatibility ranges, and every reason a live upgrade cannot run now: open
 transient Lairs, a daemon that is not an installed package build, a missing
-rollback copy, or a build without live-upgrade support. A daemon that was itself
-started by a live upgrade or a rollback keeps no rollback copy, so it must
-restart before another live upgrade.
+rollback copy, or a build without live-upgrade support. On `0.4.0` and later,
+a committed live upgrade retains its adopted sealed pair as the next
+generation's rollback copy so chained live upgrades work without an intervening
+restart (pre-`0.4.0` daemons spent their rollback copy on the first handoff).
 
 With `--now`, open Windows that cannot take part in the upgrade are listed with
 their process ID, the reason, and their Dojos, and the command asks whether to
@@ -342,7 +360,9 @@ the daemon.
 | --- | --- |
 | `snapshot SPLINT_ID` | Read one bounded live semantic terminal snapshot. Development mode only. |
 | `scrollback SPLINT_ID [--max-rows N] [--cursor CURSOR]` | Read one bounded history page. |
-| `search SPLINT_ID QUERY [--case-sensitive] [--max-results N] [--cursor CURSOR]` | Search history without echoing the query in machine output. |
+| `search SPLINT_ID QUERY [--case-sensitive] [--regex] [--max-results N] [--cursor CURSOR]` | Search history (literal by default, or bounded linear-time `--regex`) without echoing the query in machine output. |
+| `jump-prompt SPLINT_ID previous\|next [--from-row-id ID] [--expected-incarnation N]` | Jump to the previous or next OSC 133 semantic prompt row in a live Splint. |
+| `last-command-output SPLINT_ID [--prompt-row-id ID] [--expected-incarnation N]` | Retrieve the bounded OSC 133 command output row span for a live Splint. |
 | `send SPLINT_ID TEXT` | Send literal UTF-8 through an atomic controller workflow. Development mode only. |
 | `resize SPLINT_ID COLUMNS ROWS` | Resize through an atomic controller workflow. Development mode only. |
 
@@ -350,6 +370,9 @@ the daemon.
 splinterm snapshot SPLINT_ID
 splinterm scrollback SPLINT_ID --max-rows 32
 splinterm search SPLINT_ID 'failed' --max-results 20
+splinterm search SPLINT_ID 'error\[E[0-9]+\]' --regex --case-sensitive
+splinterm jump-prompt SPLINT_ID previous
+splinterm last-command-output SPLINT_ID
 splinterm send SPLINT_ID $'printf "ready\\n"\n'
 splinterm resize SPLINT_ID 120 40
 ```

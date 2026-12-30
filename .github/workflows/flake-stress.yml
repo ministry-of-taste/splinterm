@@ -24,7 +24,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.88.0
       - uses: Swatinem/rust-cache@v2
       - name: Install native dependencies
-        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libxkbcommon-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y libfontconfig1-dev libfreetype6-dev libpixman-1-dev libwayland-dev libxkbcommon-dev pkg-config
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Build the PTY child helper and relay required by daemon integration tests

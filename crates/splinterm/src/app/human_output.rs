@@ -417,6 +417,34 @@ pub(in crate::app) fn print_response(response: Response) -> Result<()> {
             "Dojo presentation offer {}.",
             if granted { "claimed" } else { "already taken" }
         ),
+        Response::SplintBrokenToDojo {
+            dojo_id,
+            splint_id,
+            topology_revision,
+        } => println!(
+            "Broke Splint {splint_id} to Dojo {dojo_id} at revision {}.",
+            topology_revision.get()
+        ),
+        Response::FloatingSplintToggled {
+            splint_id,
+            visible,
+            topology_revision,
+        } => println!(
+            "Floating Splint {splint_id} {} at revision {}.",
+            if visible { "shown" } else { "hidden" },
+            topology_revision.get()
+        ),
+        Response::PromptJump { row_id, .. } => match row_id {
+            Some(row_id) => println!("Jumped to prompt row {row_id}."),
+            None => println!("No matching prompt row."),
+        },
+        Response::CommandOutput { span, .. } => match span {
+            Some(span) => println!(
+                "Command output rows {}..={} (truncated={}).",
+                span.start_row_id, span.end_row_id, span.truncated
+            ),
+            None => println!("No command output recorded."),
+        },
     }
     io::stdout()
         .flush()

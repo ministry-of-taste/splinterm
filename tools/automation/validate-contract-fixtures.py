@@ -62,6 +62,18 @@ MCP_TOOLS = (
     "splinterm.input",
     "splinterm.resize",
     "splinterm.report_agent_status",
+    "splinterm.swap_splints",
+    "splinterm.rotate_dojo",
+    "splinterm.transpose_split",
+    "splinterm.equalize_dojo",
+    "splinterm.break_splint_to_dojo",
+    "splinterm.join_splint_into_dojo",
+    "splinterm.add_floating_splint",
+    "splinterm.toggle_floating_splint",
+    "splinterm.set_floating_splint_rect",
+    "splinterm.close_floating_splint",
+    "splinterm.jump_prompt",
+    "splinterm.last_command_output",
 )
 MCP_RESOURCES = ("topology", "terminal", "control")
 MCP_ERROR_CODES = (
@@ -111,6 +123,16 @@ MCP_MUTATION_TOOLS = {
     "splinterm.input",
     "splinterm.resize",
     "splinterm.report_agent_status",
+    "splinterm.swap_splints",
+    "splinterm.rotate_dojo",
+    "splinterm.transpose_split",
+    "splinterm.equalize_dojo",
+    "splinterm.break_splint_to_dojo",
+    "splinterm.join_splint_into_dojo",
+    "splinterm.add_floating_splint",
+    "splinterm.toggle_floating_splint",
+    "splinterm.set_floating_splint_rect",
+    "splinterm.close_floating_splint",
 }
 # ADR 0014: a workspace request that waits for the person is a successful
 # result that committed nothing. Only a variant whose status is exactly
@@ -123,6 +145,7 @@ MCP_CONFIRMED_TOOLS = {
     "splinterm.close_splint",
     "splinterm.close_dojo",
     "splinterm.kill_splint",
+    "splinterm.close_floating_splint",
 }
 MCP_UNTRUSTED_OUTPUT_TOOLS = {
     "splinterm.list_lairs",
@@ -131,11 +154,15 @@ MCP_UNTRUSTED_OUTPUT_TOOLS = {
     "splinterm.read_terminal",
     "splinterm.read_scrollback",
     "splinterm.search_scrollback",
+    "splinterm.jump_prompt",
+    "splinterm.last_command_output",
 }
 MCP_TERMINAL_OUTPUT_TOOLS = {
     "splinterm.read_terminal",
     "splinterm.read_scrollback",
     "splinterm.search_scrollback",
+    "splinterm.jump_prompt",
+    "splinterm.last_command_output",
 }
 MCP_OUTPUT_RESOURCE_DEFS = {
     "splinterm.ping": "daemon_resource",
@@ -175,6 +202,18 @@ MCP_OUTPUT_RESOURCE_DEFS = {
     "splinterm.input": "control_resource",
     "splinterm.resize": "control_resource",
     "splinterm.report_agent_status": "agent_status_resource",
+    "splinterm.swap_splints": "dojo_resource",
+    "splinterm.rotate_dojo": "dojo_resource",
+    "splinterm.transpose_split": "splint_resource",
+    "splinterm.equalize_dojo": "dojo_resource",
+    "splinterm.break_splint_to_dojo": "splint_resource",
+    "splinterm.join_splint_into_dojo": "splint_resource",
+    "splinterm.add_floating_splint": "splint_resource",
+    "splinterm.toggle_floating_splint": "splint_resource",
+    "splinterm.set_floating_splint_rect": "splint_resource",
+    "splinterm.close_floating_splint": "splint_resource",
+    "splinterm.jump_prompt": "terminal_resource",
+    "splinterm.last_command_output": "terminal_resource",
 }
 MCP_RESOURCE_IDENTITY_DEFS = {
     "topology": "topology_resource",
@@ -211,33 +250,47 @@ EXPECTED_MCP_SCHEMAS = {
     ),
 }
 EXPECTED_MCP_SCHEMA_SHA256 = {
-    'common.schema.json': 'c3cf498c2f2fce6856452f1563a891349e5cc242e2486a1c96efb4871327ea77',
+    'common.schema.json': '9c54f372aa5ac657be2773d3e84fddf49df50ce0c0365dc8066e50398555c977',
     'error.schema.json': 'db5e68a6494912da6a114d055e8b5ae0426051f3f39ab9a5721d9b482e0307fe',
     'resources/control.schema.json': 'bf27457edc5eb95e7635ae4204ca462d319f1bdb64056f667a3409cf11bdcc34',
-    'resources/terminal.schema.json': '54015be8b7cfa3880fb98e6c10448a93aa4750935b9f4f70ba9588bf6da302f8',
+    'resources/terminal.schema.json': '1cd08fea76735ed085557b7734bb6f95651a5b91d73d1d362f8cc0be2c9a94a2',
     'resources/topology.schema.json': '118e980740e399e391bdd0e52d49bc2a14eeb53c829035db485e828789ad3839',
     'tools/acquire_control.input.schema.json': 'bd216c2dfcd3986454d464e19a094f55ec55bafddc4357db58a7b08b02f11aff',
     'tools/acquire_control.output.schema.json': '5918e96c02ace8ccae4e93aa9c1659f7bb962784c17ec93e92907d00322e7e4f',
+    'tools/add_floating_splint.input.schema.json': 'cf9e351d1d5a9b4914e75f33111464544ca9fa3dbfd786042c5881edc14ff925',
+    'tools/add_floating_splint.output.schema.json': '915503552298fc416ad251a9a6c2241785d540eebb90aeb7577f6cdb2a033cde',
     'tools/authorization_status.input.schema.json': '7e55181e0b1e47d7b899625964398fa1e71e895219c8ca4527f9b58ae4da967f',
     'tools/authorization_status.output.schema.json': '34215f4f7905bbc557d7b4628709c79d95ba49e5c34e1e7f7a24756d10fd1262',
+    'tools/break_splint_to_dojo.input.schema.json': '76760fd2b7cb561474d10f004f98844a1b97200c7721abe853f7ee74526b4083',
+    'tools/break_splint_to_dojo.output.schema.json': '3889a39cbaaffaea3cc9b7743bd826923f46d73eef5139a04e8c30bc7c926f54',
     'tools/close_dojo.input.schema.json': '7ef1e2abfa3b42b31ec78cba43e70c9dc948c7383b2f992a2ad6b51d71629e60',
     'tools/close_dojo.output.schema.json': 'a921e694a1c4f6cc7b2f16b7c1cd07fd1519e9c6b23fe042670c8e009662b9f0',
+    'tools/close_floating_splint.input.schema.json': '2a5cd00bd358378fea6bf725a877bf69d202b8c55001c6136ec7557d9d18288f',
+    'tools/close_floating_splint.output.schema.json': '7df49d5a7ef9ab988ca7a2605178e4b28e87721031a812420f83e43122b4c5df',
     'tools/close_splint.input.schema.json': 'd4bc7afbcfa9467e4bd6610d0f2198ab65372f8f2ee81ce72a347cff9648fe5a',
     'tools/close_splint.output.schema.json': '576a0e99b94579b8b36b3ae2db3aa7f1746adac4c6320b8e0088c0e4a9cfdc2e',
     'tools/create_lair.input.schema.json': 'a7e999e49e0774f821b5a8ebcf9b29029f217890032a0273083794800519b81c',
     'tools/create_lair.output.schema.json': '557707f92f7bfd92e8210d92c3fda0a957d48611748d2b78dde348b13376f81f',
     'tools/decide_control_transfer.input.schema.json': '5a7850fa934828ce9ef9cbbf06ae45f36b988526419ec680de463776a1a66b0f',
     'tools/decide_control_transfer.output.schema.json': 'da0732232dcdfb0db30de9a288a1afd8603ce46a40d493f33c8061b90616e6d1',
+    'tools/equalize_dojo.input.schema.json': '4c3e770ffaa4e19ac6592632a7999b28f832ba0d29701f190a1f46954046ddd7',
+    'tools/equalize_dojo.output.schema.json': '144c9c252fc18ea787c51319c9b4e1751b1a8fd533ca986f426b8ec1728a1fbe',
     'tools/input.input.schema.json': 'bfae8c87400e4d45ebebba3ef5d802801326437f9a0b199fa476508f948b17a2',
     'tools/input.output.schema.json': 'a05fb11845b1608909b103b94fb623300361edc4847fff5c8bea5a05a3ca21d1',
     'tools/inspect_audit.input.schema.json': 'c8d137b259cd0518e521326d3e56433883635de94743d6b9f2c428ff4b5e66bd',
     'tools/inspect_audit.output.schema.json': '61a80e47dd290aa22c3d4d29ee09c17db00191f4242c87630cc52fe6e61d2e8f',
     'tools/inspect_splint.input.schema.json': '902a3b772f508aa3f083f8530668c238fd3e5a8bd6716e464eb71e8017a10ed0',
-    'tools/inspect_splint.output.schema.json': 'd60092876bda05e5371d827954d963201c690be60ae1991f38af50630156aa99',
+    'tools/inspect_splint.output.schema.json': 'bf56107b012feb9e50056ace9da44270c33cd955c77f11b06427ebfe7d7e8a8b',
     'tools/inspect_topology.input.schema.json': 'db3a7bd4e72d5975eaf9c19c41fc83d472f28f2df6a9775d56fa53d2207f92b5',
     'tools/inspect_topology.output.schema.json': 'dc7113be2e11d285818884cbf03d352dcb06606e6c618fec86887a680d11e580',
+    'tools/join_splint_into_dojo.input.schema.json': 'e33f841df6891803489d76d2f26a16e3fce26a23bb4f3b0c2868219d41485157',
+    'tools/join_splint_into_dojo.output.schema.json': '94c34a219a0e0eafc1383fff54539ed362be2cc754573d30123439e9e1129467',
+    'tools/jump_prompt.input.schema.json': '5efcd69d97ec71ea012929f87a08cc14c777ccd370201531edf650f1fa49a844',
+    'tools/jump_prompt.output.schema.json': '45795914e510b7f0d61777f913ea006a20dcb11e564e1e91979ad619d2fe6336',
     'tools/kill_splint.input.schema.json': '125bef6e18229f26bc88c49b3ecf3201187ebcdf49c748fb17c6feca892a247f',
     'tools/kill_splint.output.schema.json': 'bb5213e42d26129c1e887b0b0f84da9813b5aff7a13744217ec7dc294573249c',
+    'tools/last_command_output.input.schema.json': '73233617d7b1952d997baff7319956e59aa26ab7bfa5bcc04cbbd043668958cf',
+    'tools/last_command_output.output.schema.json': '07a3bf42929133bceaaa828d74fc75c8324957e60404c0fbe5d861a5d273a9a9',
     'tools/list_lairs.input.schema.json': '47a14072a82ee7f9365e50bc293c408d6ea1f19652b5ec7aa6324092b26f0a88',
     'tools/list_lairs.output.schema.json': 'a87bdb0f9b985dd1ef54c06c261f32ac0d1c4f71ac5e229eb36af5774d7c729d',
     'tools/new_dojo.input.schema.json': '3680df87054940803a8346157a5f280c876515423057651b29c3e456be1241e9',
@@ -247,7 +300,7 @@ EXPECTED_MCP_SCHEMA_SHA256 = {
     'tools/read_scrollback.input.schema.json': '59e71f0b8a8f01d82f4bf57dd79b2a7414b9d5bee385214162f88a5130e84391',
     'tools/read_scrollback.output.schema.json': '4e4e81777014dd236200ae2fe31c5213e7cdb1e2444fb58e9ac206d428fae511',
     'tools/read_terminal.input.schema.json': 'fa676197877e461f65af235d9950eda15838ae9259751daaa5a2323f06adc06b',
-    'tools/read_terminal.output.schema.json': 'e279db0a0dcbf0f8e957d69bd9959080a8c431014641422d6591276c8b1c5544',
+    'tools/read_terminal.output.schema.json': '2cbc887024ea4b1a511b9e30328a3b4a7e6e5d61c8d38bf9190b1511e9c1b0e2',
     'tools/relaunch_splint.input.schema.json': '017535302da3a14cbf143436b5480343fec67d7212ff1ed93e52485eba091430',
     'tools/relaunch_splint.output.schema.json': '7de79ba51a5f95bf018a215fb747d7c098d9cf0e798ca3c288abdd3af89b173d',
     'tools/release_control.input.schema.json': '60d9ce35f58e068a4de6a0a3631e319bfffb84296645735208bdc5877502a432',
@@ -262,10 +315,10 @@ EXPECTED_MCP_SCHEMA_SHA256 = {
     'tools/report_agent_status.output.schema.json': '519c75e937b7b9e7b65a32ae0d7b5186baa681ac6742186cd9445936f21d5c49',
     'tools/request_access.input.schema.json': '97aaf9b747784f6274a40b7de3f00f8a85bcf905719f91ceb2701993d8de5041',
     'tools/request_access.output.schema.json': 'cda84ab8391295f4c13c8ab0d9f25e9388df5f52f84992d6d46c56400facec1c',
-    'tools/request_lair_access.input.schema.json': '5bd105c65f842d670d651beeef505e6890d8290432f63a11c083ab036cdaa376',
-    'tools/request_lair_access.output.schema.json': '25fc6f69261cf81341240bbf5770a5047f05d42d4a2eca09d01bedf8221bf08d',
     'tools/request_control_transfer.input.schema.json': '02d45ae645149890df20a4ab68a3216696db2bc2c61c569febc9ea9635ff582f',
     'tools/request_control_transfer.output.schema.json': 'a0f46afac3df5d2f0ebed0266e1ecfb145fdc685d018bffc2a08c3c0c99d1360',
+    'tools/request_lair_access.input.schema.json': '5bd105c65f842d670d651beeef505e6890d8290432f63a11c083ab036cdaa376',
+    'tools/request_lair_access.output.schema.json': '25fc6f69261cf81341240bbf5770a5047f05d42d4a2eca09d01bedf8221bf08d',
     'tools/resize.input.schema.json': '6c3bfa8444814d73957345ad829343f062c8a8150c8c027a023e2362a1417cad',
     'tools/resize.output.schema.json': '2a5d90a468047ee3bfedc7f94f27881f50783f032cd2637e09c251462cc404f4',
     'tools/restore_dojo.input.schema.json': '72cbacd6d2442566ff33db0819f1d9b9e1bcddef33fe5f3d169237b07f5fb1bc',
@@ -276,14 +329,24 @@ EXPECTED_MCP_SCHEMA_SHA256 = {
     'tools/restore_splint.output.schema.json': '1123357d4b581fda43cdce190f9197c0459cfe3b7a01bce01e1cc4bd8d36fca3',
     'tools/revoke_access.input.schema.json': '8dcecdd55e6b6919116c7de6e161880185e273c3eec26cdbe459ce9d0cd11792',
     'tools/revoke_access.output.schema.json': '9762aec9ecf592bee8bbb338f229ba46fca15a40eb7c295d760d28fdc7fbbe14',
-    'tools/search_scrollback.input.schema.json': 'c017396b6cee51a5dd912880433a3160930e689ba3b729b4dfcdec8e21c188f1',
+    'tools/rotate_dojo.input.schema.json': 'cc41055d12b5b4d8b9b139d7ca3a817a0d8e138f3820aa08d317635c95e93f6e',
+    'tools/rotate_dojo.output.schema.json': 'edad9835873ca5f68c0e5f51ad71914d3c059e786eaa3385225b779b0525f535',
+    'tools/search_scrollback.input.schema.json': '59496722517c85079ccf125da31becc3733426213c4bd04c1af39ab80caf1d52',
     'tools/search_scrollback.output.schema.json': '3bf75ea45fab25129c8b73162df81f09afaf80f43712a6a1a748308d01fe1643',
     'tools/set_dojo_default_focus.input.schema.json': 'bbf4448205eab1d34421ab9a80896104ee7780d4cd7e12daa0f4e22d64dc0d9e',
     'tools/set_dojo_default_focus.output.schema.json': '53c451b6fc762119283ca1baad7eb68e7ee35370e180941eb46b7b15e41541c4',
+    'tools/set_floating_splint_rect.input.schema.json': 'ee7dd79728e34aaf5fc67e708449526ddb6d9569ec849177eae737a17af26737',
+    'tools/set_floating_splint_rect.output.schema.json': '782546826e09f79b2953fa88fc9bb2869706e9c203e6237ccd26104e99252efe',
     'tools/set_split_ratio.input.schema.json': 'fc5d00996678fda87640036f94202a8b6953b656069caba79d19584387f17326',
     'tools/set_split_ratio.output.schema.json': '06563f468beaae5f723442cf0903be004af0c702b3b4f2013ea71ee4ad38a65a',
     'tools/split_splint.input.schema.json': 'd4310853bc73451885d148644b2126a461a1658ac5b91a823aa3377d4785e4bc',
     'tools/split_splint.output.schema.json': 'e3febd6e3d5a2e8e83b920da48f682202d2afe145e5655d9fb8f056f218dc85b',
+    'tools/swap_splints.input.schema.json': 'daccaa25b9be3720f0a2d5f16de44d9ce31fa6934b66c23319fca4e166fce1b6',
+    'tools/swap_splints.output.schema.json': '1bb5f4e0d1006d1326a6cf6963e08aec6a6bec146de46742270d97920d56bbed',
+    'tools/toggle_floating_splint.input.schema.json': 'd5a0b6a35ef7ad2c1133535b3f07a8e89f96b2a040a388e3a86335430f43a148',
+    'tools/toggle_floating_splint.output.schema.json': 'c6ee55162df3d6530c8e057d1baad3862105286eb7b93c54007c546cda708386',
+    'tools/transpose_split.input.schema.json': 'ecd35a574ef0088932ef191179112b12e5793f6bf82fd93579b24097819ad1ea',
+    'tools/transpose_split.output.schema.json': 'c6f570552ffbe3b78f3081d284e8b8084185e20087c95941b5d943cf77de33c8',
 }
 EXPECTED_MCP_VALID_FIXTURES = {
     *(f"{tool.removeprefix('splinterm.')}.input.json" for tool in MCP_TOOLS),
@@ -318,6 +381,7 @@ EXPECTED_MCP_VALID_FIXTURES = {
 EXPECTED_MCP_INVALID_FIXTURES = {
     "argv-echo.json",
     "body-echo.json",
+    "close_floating_splint-unconfirmed.json",
     "duplicate-provenance-mismatch.json",
     "excessive-audit-limit.json",
     "excessive-row-limit.json",
@@ -327,6 +391,7 @@ EXPECTED_MCP_INVALID_FIXTURES = {
     "inspect_splint-hostile-foreground-app.output.json",
     "input-echo.json",
     "input-missing-action.input.json",
+    "jump_prompt-invalid-direction.json",
     "malformed-controller-handle.json",
     "malformed-cursor.json",
     "malformed-transfer-handle.json",
@@ -351,6 +416,8 @@ EXPECTED_MCP_INVALID_FIXTURES = {
     "request_lair_access-unsupported-scope.input.json",
     "resource-open-metadata.json",
     "resource-private-controller-id.json",
+    "search_scrollback-invalid-mode.json",
+    "set_floating_splint_rect-out-of-bounds.json",
     "uncommitted-mutation-success.json",
     "unknown-input-field.json",
     "uppercase-error-code.json",
@@ -494,9 +561,24 @@ def validate_mcp_schema_contract(schemas: dict[str, dict[str, Any]]) -> None:
                     ) from error
 
             if name.startswith(("tools/", "resources/")):
-                forbidden = MCP_FORBIDDEN_OUTPUT_PROPERTIES.intersection(
-                    node.get("properties", {})
-                )
+                props = node.get("properties", {})
+                forbidden = MCP_FORBIDDEN_OUTPUT_PROPERTIES.intersection(props)
+                # Untrusted OSC 7 terminal CWD hints (`terminal_cwd`) are allowed
+                # strictly on untrusted terminal read/resource schemas; daemon-host
+                # `cwd` remains forbidden on all other outputs.
+                if (
+                    "cwd" in forbidden
+                    and name
+                    in {
+                        "tools/read_terminal.output.schema.json",
+                        "resources/terminal.schema.json",
+                    }
+                    and props.get("cwd")
+                    == {
+                        "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/terminal_cwd"
+                    }
+                ):
+                    forbidden = forbidden - {"cwd"}
                 if name.endswith(".output.schema.json") or name.startswith(
                     "resources/"
                 ):
@@ -662,7 +744,9 @@ def validate_mcp_schema_contract(schemas: dict[str, dict[str, Any]]) -> None:
         },
     }
     # Additive optional fields: present only when the daemon holds a value.
-    topology_optional = {"topology_splint": {"agent_status", "foreground_app"}}
+    topology_optional = {
+        "topology_splint": {"agent_status", "foreground_app", "floating"}
+    }
     for definition, expected_properties in topology_shapes.items():
         topology = common_defs[definition]
         optional = topology_optional.get(definition, set())

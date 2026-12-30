@@ -417,6 +417,7 @@ fn layout() -> WindowLayout {
                 lair_id: LairId::new(),
                 dojo_id: DojoId::new(),
                 focus: (index != 1).then(SplintId::new),
+                endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
             })
             .collect(),
         active: 2,
@@ -553,8 +554,8 @@ async fn adopted_relaunches_the_sealed_snapshot_with_the_record_and_continuation
         recorded.arguments,
         [
             "splinterm".to_owned(),
-            format!("--splinterm-internal-window-resume-fd-v1={resume}"),
-            format!("--splinterm-internal-continuation-fd-v1={continuation}"),
+            format!("--splinterm-internal-window-resume-fd-v2={resume}"),
+            format!("--splinterm-internal-continuation-fd-v2={continuation}"),
         ]
     );
     assert_eq!(recorded.record.daemon_generation, GENERATION);
@@ -817,4 +818,42 @@ async fn an_unanswered_acknowledgement_leaves_the_anchor_unusable() {
     ));
     finish.send(()).unwrap();
     drop(server.join().unwrap());
+}
+
+#[test]
+fn v2_mixed_local_and_remote_record_seals_and_decodes_preserving_order() {
+    use splinterm_protocol::window_resume::{
+        WindowResumeRecord, WindowResumeTab, read_window_resume_record, seal_window_resume_record,
+    };
+
+    let local_lair = LairId::new();
+    let local_dojo = DojoId::new();
+    let local_splint = SplintId::new();
+    let remote_lair = LairId::new();
+    let remote_dojo = DojoId::new();
+    let remote_splint = SplintId::new();
+    let ledger = WindowLayoutLedger::default();
+    ledger.publish(WindowLayout {
+        tabs: vec![
+            WindowResumeTab::local(local_lair, local_dojo, Some(local_splint)),
+            WindowResumeTab::remote("wintermute", remote_lair, remote_dojo, Some(remote_splint)),
+        ],
+        active: 1,
+    });
+    let current = ledger.current().expect("published layout is present");
+    let record = WindowResumeRecord {
+        daemon_generation: GENERATION,
+        prepare_id: PREPARE_ID,
+        app_id: Some("dev.splinterm".to_owned()),
+        tabs: current.tabs,
+        active: current.active,
+    };
+    let fd = seal_window_resume_record(&record).expect("seal v2 record");
+    let decoded = read_window_resume_record(fd.as_fd()).expect("decode v2 record");
+    assert_eq!(decoded, record);
+    assert!(decoded.tabs[0].endpoint.is_local());
+    assert_eq!(
+        decoded.tabs[1].endpoint.remote_profile(),
+        Some("wintermute")
+    );
 }

@@ -122,3 +122,89 @@ fn relative_and_dot_component_paths_are_rejected() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("absolute and normalized"));
     }
 }
+
+#[test]
+fn raw_stdio_never_opens_image_content_socket_and_graphical_stdio_negotiates_v2_keepalive() {
+    use std::io::{Read, Write};
+
+    // 1. Raw `--stdio` never touches `<socket>.content`: if only `.content` exists,
+    //    `--stdio` fails immediately trying to inspect the control socket.
+    let directory = test_directory("raw-no-img");
+    let control = directory.join("splinterd.sock");
+    let image = splinterm_relay::image_socket_path(&control);
+    let image_listener = UnixListener::bind(&image).unwrap();
+    fs::set_permissions(&image, fs::Permissions::from_mode(0o600)).unwrap();
+    let raw = output_for(&control);
+    assert_eq!(raw.status.code(), Some(1));
+    assert!(raw.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&raw.stderr).contains("daemon socket endpoint"));
+    drop(image_listener);
+    fs::remove_dir_all(&directory).unwrap();
+
+    // 2. `--graphical-stdio` negotiates SPGR v2 and answers KeepalivePing over process stdio.
+    let mut child = Command::new(RELAY)
+        .arg("--graphical-stdio")
+        .env("SPLINTERM_SOCKET", "/nonexistent/daemon.sock")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = child.stdout.take().unwrap();
+
+    // Send SPGR v2 Hello advertising range 1..=2.
+    let mut hello = Vec::with_capacity(20);
+    hello.extend_from_slice(b"SPGR");
+    hello.extend_from_slice(&2_u16.to_be_bytes());
+    hello.push(1);
+    hello.push(0);
+    hello.extend_from_slice(&0_u32.to_be_bytes());
+    hello.extend_from_slice(&4_u32.to_be_bytes());
+    hello.extend_from_slice(&1_u16.to_be_bytes());
+    hello.extend_from_slice(&2_u16.to_be_bytes());
+    stdin.write_all(&hello).unwrap();
+    stdin.flush().unwrap();
+
+    let mut ack = [0_u8; 16];
+    stdout.read_exact(&mut ack).unwrap();
+    assert_eq!(&ack[..4], b"SPGR");
+    assert_eq!(u16::from_be_bytes([ack[4], ack[5]]), 2);
+    assert_eq!(ack[6], 2); // HelloAck
+    assert_eq!(ack[7], 0);
+    assert_eq!(u32::from_be_bytes([ack[8], ack[9], ack[10], ack[11]]), 0);
+    assert_eq!(u32::from_be_bytes([ack[12], ack[13], ack[14], ack[15]]), 0);
+
+    // Send SPGR v2 KeepalivePing with nonce and verify exact matching KeepalivePong.
+    let nonce: u64 = 0x1122_3344_5566_7788;
+    let mut probe = Vec::with_capacity(24);
+    probe.extend_from_slice(b"SPGR");
+    probe.extend_from_slice(&2_u16.to_be_bytes());
+    probe.push(11); // KeepalivePing
+    probe.push(0);
+    probe.extend_from_slice(&0_u32.to_be_bytes());
+    probe.extend_from_slice(&8_u32.to_be_bytes());
+    probe.extend_from_slice(&nonce.to_be_bytes());
+    stdin.write_all(&probe).unwrap();
+    stdin.flush().unwrap();
+
+    let mut reply = [0_u8; 24];
+    stdout.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply[..4], b"SPGR");
+    assert_eq!(u16::from_be_bytes([reply[4], reply[5]]), 2);
+    assert_eq!(reply[6], 12); // KeepalivePong
+    assert_eq!(reply[7], 0);
+    assert_eq!(
+        u32::from_be_bytes([reply[8], reply[9], reply[10], reply[11]]),
+        0
+    );
+    assert_eq!(
+        u32::from_be_bytes([reply[12], reply[13], reply[14], reply[15]]),
+        8
+    );
+    assert_eq!(u64::from_be_bytes(reply[16..24].try_into().unwrap()), nonce);
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
+}

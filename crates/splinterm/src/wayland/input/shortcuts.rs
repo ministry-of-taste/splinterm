@@ -535,7 +535,20 @@ pub(in crate::wayland) const fn shortcut_paused_during_handoff(action: ActionId)
         | ActionId::ForceControl
         | ActionId::AcceptControlTransfer
         | ActionId::DenyControlTransfer
-        | ActionId::ClipboardSaveImage => true,
+        | ActionId::ClipboardSaveImage
+        // Wave 4 wayland-ui: topology/floating/remote mutations pause during handoff.
+        | ActionId::SwapPanePrev
+        | ActionId::SwapPaneNext
+        | ActionId::RotateDojoForward
+        | ActionId::RotateDojoBackward
+        | ActionId::TransposeSplit
+        | ActionId::EqualizeDojo
+        | ActionId::BreakPaneToDojo
+        | ActionId::JoinPaneIntoDojo
+        | ActionId::ToggleScratchpad
+        | ActionId::NewFloatingPane
+        | ActionId::CloseFloatingPane
+        | ActionId::OpenRemoteTab => true,
         ActionId::CommandPalette
         | ActionId::RecentSessions
         | ActionId::PreviousDojo
@@ -574,7 +587,14 @@ pub(in crate::wayland) const fn shortcut_paused_during_handoff(action: ActionId)
         | ActionId::ReleaseControl
         | ActionId::RevokeAllAccess
         | ActionId::ClipboardCopy
-        | ActionId::ClipboardPaste => false,
+        | ActionId::ClipboardPaste
+        // Wave 4 wayland-ui: read-only / local UI shortcuts stay available during handoff.
+        | ActionId::ToggleSyncInput
+        | ActionId::PreviousPrompt
+        | ActionId::NextPrompt
+        | ActionId::CopyLastCommandOutput
+        | ActionId::QuickSelectHints
+        | ActionId::EditScrollback => false,
     }
 }
 
@@ -1158,6 +1178,24 @@ mod tests {
                 ActionId::ClipboardCopy
                 | ActionId::ClipboardPaste
                 | ActionId::ClipboardSaveImage => "clipboard route",
+                ActionId::SwapPanePrev
+                | ActionId::SwapPaneNext
+                | ActionId::RotateDojoForward
+                | ActionId::RotateDojoBackward
+                | ActionId::TransposeSplit
+                | ActionId::EqualizeDojo
+                | ActionId::BreakPaneToDojo
+                | ActionId::JoinPaneIntoDojo => "layout surgery route",
+                ActionId::ToggleScratchpad
+                | ActionId::NewFloatingPane
+                | ActionId::CloseFloatingPane => "floating scratchpad route",
+                ActionId::ToggleSyncInput => "sync input route",
+                ActionId::PreviousPrompt
+                | ActionId::NextPrompt
+                | ActionId::CopyLastCommandOutput => "semantic prompt route",
+                ActionId::QuickSelectHints => "quick-select hint modal route",
+                ActionId::EditScrollback => "scrollback editor route",
+                ActionId::OpenRemoteTab => "mixed remote tab route",
             };
             assert!(!route.is_empty(), "{}", action.config_name());
         }

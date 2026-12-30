@@ -66,6 +66,36 @@ def check_versions(root: Path) -> list[str]:
         upstream = assignment(root / "packaging/aur/PKGBUILD", "_upstream_ver")
         if upstream != version:
             errors.append("packaging/aur/PKGBUILD _upstream_ver != workspace version")
+        distro_version = version.replace("-", "~")
+        rpm_spec = root / "packaging/rpm/splinterm.spec"
+        if rpm_spec.is_file():
+            spec_text = rpm_spec.read_text(encoding="utf-8")
+            match = re.search(r"^Version:\s+(\S+)$", spec_text, re.MULTILINE)
+            if match is None or match.group(1) != distro_version:
+                actual = None if match is None else match.group(1)
+                errors.append(
+                    f"packaging/rpm/splinterm.spec Version {actual!r} != {distro_version!r}"
+                )
+            upstream_match = re.search(
+                r"^%global\s+upstream_version\s+(\S+)$", spec_text, re.MULTILINE
+            )
+            if upstream_match is None or upstream_match.group(1) != version:
+                actual_upstream = (
+                    None if upstream_match is None else upstream_match.group(1)
+                )
+                errors.append(
+                    "packaging/rpm/splinterm.spec upstream_version "
+                    f"{actual_upstream!r} != {version!r}"
+                )
+        deb_changelog = root / "packaging/debian/changelog"
+        if deb_changelog.is_file():
+            first_line = deb_changelog.read_text(encoding="utf-8").splitlines()[0]
+            match = re.match(r"^splinterm \(([^)-]+)-[^)]+\) ", first_line)
+            if match is None or match.group(1) != distro_version:
+                actual = None if match is None else match.group(1)
+                errors.append(
+                    f"packaging/debian/changelog version {actual!r} != {distro_version!r}"
+                )
     except (OSError, ValueError) as error:
         errors.append(str(error))
     return errors

@@ -512,6 +512,7 @@ impl Connection {
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows,
+                omit_images: false,
             })
             .await
         {
@@ -669,6 +670,16 @@ fn apply_terminal_update(snapshot: &mut TerminalSnapshot, update: TerminalUpdate
     if let Some(images) = update.images {
         snapshot.images = Some(images);
     }
+    if let Some(state) = update.prompt_state {
+        snapshot.prompt_state = (!state.is_default()).then_some(state);
+    }
+    if let Some(cwd) = update.cwd {
+        snapshot.cwd = cwd;
+    }
+    if let Some(progress) = update.progress {
+        snapshot.progress = (!progress.is_hidden()).then_some(progress);
+    }
+    snapshot.merge_retained_hyperlinks(update.hyperlinks.into_iter().flatten(), None);
     snapshot.revision = update.revision;
     snapshot.validate().unwrap_or_else(|error| {
         panic!(
@@ -832,6 +843,10 @@ fn policy_executable_identity() -> (PathBuf, String) {
 }
 
 fn exact_headless_policy(splint: Option<(SplintId, u64)>) -> String {
+    headless_policy_with_spawn_limit(splint, 1)
+}
+
+fn headless_policy_with_spawn_limit(splint: Option<(SplintId, u64)>, max_spawns: usize) -> String {
     let (executable, sha256) = policy_executable_identity();
     let mut scopes = vec![
         "topology_metadata_read",
@@ -862,7 +877,7 @@ fn exact_headless_policy(splint: Option<(SplintId, u64)>) -> String {
             "scopes": scopes,
             "resources": resources,
             "limits": {
-                "max_spawn_count": 1,
+                "max_spawn_count": max_spawns,
                 "max_results": 16,
                 "max_live_subscriptions": 2
             }
@@ -894,12 +909,21 @@ fn current_metadata_policy(splint_id: SplintId) -> String {
 }
 
 fn scoped_authorization_policy(splint_id: SplintId, incarnation: u64, scopes: &[&str]) -> String {
+    exact_splint_policy(&[(splint_id, incarnation)], scopes)
+}
+
+fn exact_splint_policy(panes: &[(SplintId, u64)], scopes: &[&str]) -> String {
     let (executable, sha256) = policy_executable_identity();
-    let mut resources = vec![serde_json::json!({
-        "kind": "splint",
-        "splint_id": splint_id,
-        "incarnation": incarnation
-    })];
+    let mut resources = panes
+        .iter()
+        .map(|(splint_id, incarnation)| {
+            serde_json::json!({
+                "kind": "splint",
+                "splint_id": splint_id,
+                "incarnation": incarnation
+            })
+        })
+        .collect::<Vec<_>>();
     if scopes.contains(&"audit_inspect") {
         resources.push(serde_json::json!({"kind": "daemon"}));
     }
@@ -1822,7 +1846,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                 splint_id,
                 incarnation: None,
                 scrollback_rows: 0,
-            })
+            omit_images: false,})
             .await
         else {
             panic!("current-incarnation attach did not return a snapshot");
@@ -1917,7 +1941,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                     splint_id,
                     incarnation: None,
                     scrollback_rows: 0,
-                })
+                omit_images: false,})
                 .await
                 .expect_err("history-only policy must not permit terminal subscriptions")
                 .code,
@@ -2011,6 +2035,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                     incarnation: None,
                     query: "needle".to_owned(),
                     case_sensitive: false,
+                    mode: splinterm_protocol::SearchMode::Literal,
                     max_results: 4,
                 })
                 .await
@@ -2047,6 +2072,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                 incarnation: None,
                 query: "needle".to_owned(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 max_results: 4,
             })
             .await
@@ -2078,6 +2104,7 @@ async fn first_history_pages_need_no_topology_or_subscription_scope() {
                 history_generation: search_provenance.history_generation,
                 query: "needle".to_owned(),
                 case_sensitive: false,
+                mode: splinterm_protocol::SearchMode::Literal,
                 cursor: None,
                 max_results: 4,
             })
@@ -2571,6 +2598,7 @@ async fn headless_policy_reload_fails_closed_and_cleans_up() {
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 0,
+                omit_images: false,
             })
             .await
             .expect_err("Topology creation authority must not cover the new Lair descendant");
@@ -2835,6 +2863,7 @@ async fn parent_policy_snapshot_excludes_new_splint_until_reload() {
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 1,
+                omit_images: false,
             })
             .await
             .expect_err("new descendant must not inherit the published parent snapshot");
@@ -4842,6 +4871,7 @@ async fn bounded_scrollback_search_pages_and_cursors_outlive_new_output() {
             history_generation,
             query: "NEEDLE".into(),
             case_sensitive: false,
+            mode: splinterm_protocol::SearchMode::Literal,
             cursor,
             max_results: 1,
         };
@@ -5322,6 +5352,8 @@ fn history_test_rows(first: u64, last: u64) -> Vec<TerminalRow> {
             row_id: Some(id),
             linebreak: false,
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         })
         .collect()
 }
@@ -5362,6 +5394,10 @@ fn history_test_snapshot(first: u64, last: u64, available: usize) -> TerminalSna
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     };
     snapshot.validate().expect("valid reconstruction fixture");
     snapshot
@@ -5402,6 +5438,10 @@ fn history_test_append(
             available_rows: available,
             omitted_oldest_rows: available - returned,
         }),
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: None,
     }
 }
 
@@ -6342,6 +6382,321 @@ async fn terminate_lair_during_pending_kill_splint_succeeds() {
     })
     .await
     .expect("Lair termination during KillSplint scenario timed out");
+}
+
+async fn stream_test_pane(creator: &mut Connection, name: &str, shell: &Path) -> (SplintId, u64) {
+    let revision = creator.topology_revision().await;
+    let Response::LairCreated {
+        lair, incarnation, ..
+    } = creator
+        .request(Request::CreateLair {
+            expected_topology_revision: revision,
+            name: name.to_owned(),
+            launch: plain_shell_launch(shell),
+            generated_name: false,
+        })
+        .await
+    else {
+        panic!("expected a private test pane");
+    };
+    (lair.dojos[0].default_focus, incarnation)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pooled_busy_detach_preserves_other_streams_and_exit_frees_a_slot() {
+    time::timeout(Duration::from_secs(60), async {
+        let daemon = Daemon::start().await;
+        let shell = shell_script(
+            &daemon,
+            "pool-shell",
+            "while read -r line; do [ \"$line\" = done ] && exit 0; echo received; done\n",
+        );
+        let mut creator = daemon.connect().await;
+        let mut connection = AutomationConnection::connect_automation_at(&daemon.socket)
+            .await
+            .unwrap();
+        let mut pool = splinterm_automation_client::PooledObservation::new();
+        let mut panes = Vec::new();
+        for index in 0..=MAX_SUBSCRIPTIONS {
+            let (id, incarnation) =
+                stream_test_pane(&mut creator, &format!("pool-{index}"), &shell).await;
+            connection
+                .request(Request::RequestAccess {
+                    splint_id: id,
+                    incarnation,
+                    scopes: vec![AccessScope::Observe],
+                })
+                .await
+                .unwrap();
+            panes.push((id, incarnation));
+        }
+        let mut ids = Vec::new();
+        for &(id, incarnation) in &panes[..MAX_SUBSCRIPTIONS] {
+            ids.push(
+                pool.attach(&mut connection, id, Some(incarnation), 0)
+                    .await
+                    .unwrap()
+                    .0,
+            );
+        }
+        for &(id, incarnation) in &panes[..2] {
+            creator.input(id, incarnation, b"output\n").await;
+            creator.release_control().await;
+        }
+        time::sleep(Duration::from_millis(100)).await;
+        pool.detach(&mut connection, ids[0]).await.unwrap();
+        let peer = pool.next_event(&mut connection).await.unwrap();
+        assert_eq!(peer.subscription_id, ids[1]);
+        assert_eq!(peer.sequence, 1);
+        let (id, incarnation) = panes[0];
+        pool.attach(&mut connection, id, Some(incarnation), 0)
+            .await
+            .unwrap();
+        assert_eq!(pool.len(), connection.max_subscriptions());
+        creator.input(id, incarnation, b"done\n").await;
+        while pool.subscription_for(id, incarnation).is_some() {
+            let event = pool.next_event(&mut connection).await.unwrap();
+            if matches!(event.event, SubscriptionEvent::Exited { .. }) {
+                assert_eq!(event.splint_id, id);
+            }
+        }
+        let (id, incarnation) = panes[MAX_SUBSCRIPTIONS];
+        pool.attach(&mut connection, id, Some(incarnation), 0)
+            .await
+            .unwrap();
+        assert_eq!(pool.len(), MAX_SUBSCRIPTIONS);
+        daemon.shutdown();
+    })
+    .await
+    .expect("pooled reconnect timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoking_one_pooled_observation_grant_frees_its_slot_for_a_new_pane() {
+    time::timeout(Duration::from_secs(60), async {
+        let policy = headless_policy_with_spawn_limit(None, MAX_SUBSCRIPTIONS + 1);
+        let daemon = Daemon::start_with_policy(&policy).await;
+        let shell = shell_script(&daemon, "grant-shell", "exec cat\n");
+        let mut creator = daemon.connect().await;
+        let mut panes = Vec::new();
+        for index in 0..=MAX_SUBSCRIPTIONS {
+            panes.push(stream_test_pane(&mut creator, &format!("grant-{index}"), &shell).await);
+        }
+        // Grant Observe explicitly, then remove the policy that authorized
+        // creation. All subscriptions must rely on their own revocable grant.
+        let policy = daemon.policy.as_ref().unwrap();
+        fs::write(
+            policy,
+            exact_splint_policy(&panes, &["terminal_visible_read"]),
+        )
+        .unwrap();
+        daemon.reload_policy();
+        assert_connection_closed(&mut creator, "observation policy reload").await;
+        let mut grantor = daemon.connect().await;
+        let mut grants = Vec::new();
+        for &(splint_id, incarnation) in &panes {
+            let Response::AccessGranted { grant, .. } = grantor
+                .request(Request::RequestAccess {
+                    splint_id,
+                    incarnation,
+                    scopes: vec![AccessScope::Observe],
+                })
+                .await
+            else {
+                panic!("no grant");
+            };
+            grants.push(grant.grant_id);
+        }
+        fs::write(
+            policy,
+            exact_splint_policy(&panes[..1], &["authorization_revoke"]),
+        )
+        .unwrap();
+        daemon.reload_policy();
+        assert_connection_closed(&mut grantor, "revocation policy reload").await;
+        let mut connection = AutomationConnection::connect_automation_at(&daemon.socket)
+            .await
+            .unwrap();
+        let mut pool = splinterm_automation_client::PooledObservation::new();
+        for &(id, incarnation) in &panes[..MAX_SUBSCRIPTIONS] {
+            pool.attach(&mut connection, id, Some(incarnation), 0)
+                .await
+                .unwrap();
+        }
+        assert_eq!(pool.len(), connection.max_subscriptions());
+        let mut operator = daemon.connect().await;
+        operator
+            .request(Request::RevokeAccess {
+                grant_id: grants[0],
+            })
+            .await;
+        loop {
+            let event = pool.next_event(&mut connection).await.unwrap();
+            if let SubscriptionEvent::AccessRevoked { grant_id } = event.event {
+                assert_eq!(event.splint_id, panes[0].0);
+                assert_eq!(grant_id, grants[0]);
+                break;
+            }
+        }
+        assert_eq!(pool.len(), MAX_SUBSCRIPTIONS - 1);
+        let (id, incarnation) = panes[MAX_SUBSCRIPTIONS];
+        pool.attach(&mut connection, id, Some(incarnation), 0)
+            .await
+            .unwrap();
+        assert_eq!(pool.len(), MAX_SUBSCRIPTIONS);
+        for &(id, incarnation) in &panes[1..] {
+            assert!(pool.subscription_for(id, incarnation).is_some());
+        }
+        daemon.shutdown();
+    })
+    .await
+    .expect("pooled revocation timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn isolated_osc_updates_reconstruct_the_fresh_daemon_snapshot() {
+    time::timeout(Duration::from_secs(60), async {
+        let daemon = Daemon::start().await;
+        // A read barrier between writes keeps the prompt finish and reset
+        // separate from any output that would also dirty the visible rows.
+        let shell = shell_script(
+            &daemon,
+            "osc-shell",
+            r#"stty -echo || exit 2
+echo READY
+while IFS= read -r line; do printf '%b' "$line"; done
+"#,
+        );
+        let mut creator = daemon.connect().await;
+        let (id, incarnation) = stream_test_pane(&mut creator, "osc", &shell).await;
+        visible_snapshot_until(&mut creator, id, incarnation, "READY").await;
+        let mut subscriber = daemon.connect().await;
+        let (subscription, mut view) = subscriber.attach_with_scrollback(id, incarnation, 0).await;
+        let mut expected_sequence = 1;
+        for command in [
+            r"\033]7;file:///tmp/osc\007",
+            r"\033]9;4;1;37\007",
+            r"\033]9;4;3\007",
+            r"\033]9;4;0\007",
+            r"\033]133;A\007",
+            r"\033]133;B\007",
+            r"\033]133;C\007",
+            "output",
+            r"\033]133;D;42\007",
+            r"\033c",
+        ] {
+            creator
+                .input(id, incarnation, format!("{command}\n").as_bytes())
+                .await;
+            let update = loop {
+                let (sequence, event) = subscriber.next_event(subscription).await;
+                assert_eq!(sequence, expected_sequence);
+                expected_sequence += 1;
+                match event {
+                    SubscriptionEvent::SemanticPrompt { .. } => {}
+                    SubscriptionEvent::Update { update } => break update,
+                    other => {
+                        panic!("expected an incremental update after {command}, got {other:?}")
+                    }
+                }
+            };
+            if command == r"\033c" {
+                assert!(view.cwd.is_some());
+                assert_eq!(update.cwd, Some(None));
+                // A history clear is a resnapshot boundary in the automation
+                // client. Reconstruct it directly from the wire patches here.
+                apply_terminal_update(&mut view, update);
+            } else {
+                if command == r"\033]133;D;42\007" {
+                    assert!(update.rows.iter().any(|patch| {
+                        patch
+                            .row
+                            .prompt_mark
+                            .as_ref()
+                            .is_some_and(|mark| mark.exit_code == Some(42))
+                    }));
+                }
+                splinterm_automation_client::apply_terminal_update(&mut view, update).unwrap();
+            }
+            let (subscription_id, fresh) = creator.attach_with_scrollback(id, incarnation, 0).await;
+            assert_eq!(
+                creator.request(Request::Detach { subscription_id }).await,
+                Response::Acknowledged
+            );
+            assert_eq!(view, fresh, "after isolated {command}");
+        }
+        daemon.shutdown();
+    })
+    .await
+    .expect("isolated OSC subscription timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v51_projects_floating_topology_and_keeps_terminal_sequences_contiguous() {
+    time::timeout(Duration::from_secs(60), async {
+        let daemon = Daemon::start().await;
+        let shell = shell_script(&daemon, "legacy-shell",
+            "while read -r line; do printf '\\033]133;A\\007\\033]9;notice\\007legacy-output\\n'; done\n");
+        let mut creator = daemon.connect().await;
+        let (id, incarnation) = stream_test_pane(&mut creator, "legacy", &shell).await;
+        let mut stream = UnixStream::connect(&daemon.socket).await.unwrap();
+        write_frame(&mut stream, &ClientFrame::Hello {
+            minimum_version: 51, maximum_version: 51, role: ClientRole::Automation, handoff_window: false,
+        }).await;
+        let ServerFrame::Hello { version: 51, limits, .. } = read_frame(&mut stream).await else { panic!("expected legacy Hello"); };
+        assert_eq!(limits.maximum_subscriptions, MAX_SUBSCRIPTIONS);
+        let mut legacy = Connection { stream, request_id: 1, controller_id: None };
+        let Response::TopologySubscribed { subscription_id: topology, snapshot } =
+            legacy.request(Request::SubscribeTopology).await else { panic!("expected topology"); };
+        let dojo_id = snapshot.topology.lairs().next().unwrap().dojos[0].id;
+        creator.request(Request::AddFloatingSplint {
+            expected_topology_revision: snapshot.revision,
+            dojo_id,
+            visible: false,
+            rect: splinterm_core::FloatingRect::new(10, 10, 800, 800).unwrap(),
+            launch: plain_shell_launch(&shell),
+            title: None,
+        }).await;
+        let revision = creator.topology_revision().await;
+        loop {
+            let (_, event) = legacy.next_event(topology).await;
+            let SubscriptionEvent::TopologyChanged { change } = event else { continue; };
+            change.validate().unwrap();
+            if change.revision == revision {
+                assert_eq!(change.kind, TopologyChangeKind::RuntimeChanged);
+                assert_eq!(change.snapshot.runtimes.len(), 1);
+                break;
+            }
+        }
+        assert!(legacy.topology().await.floating_splints(dojo_id).is_empty());
+        assert_eq!(creator.topology().await.floating_splints(dojo_id).len(), 1);
+        let lair_id = snapshot.topology.lairs().next().unwrap().id;
+        for request in [
+            Request::PrepareMutation { mutation: splinterm_protocol::MutationPreflight::RestoreLair { lair_id } },
+            Request::RestoreDojo { expected_topology_revision: revision, dojo_id },
+            Request::RestoreLair { expected_topology_revision: revision, lair_id },
+            Request::CloseDojo { expected_topology_revision: revision, dojo_id },
+        ] {
+            let error = legacy.request_result(request).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::UnsupportedOperation);
+        }
+        assert_eq!(creator.topology_revision().await, revision);
+        let rejected = legacy.request_result(Request::StartSearchScrollback {
+            splint_id: id, incarnation: Some(incarnation), query: "a.*b".into(), case_sensitive: false,
+            mode: splinterm_protocol::SearchMode::Regex, max_results: 1,
+        }).await.unwrap_err();
+        assert_eq!(rejected.code, ErrorCode::UnsupportedOperation);
+        let (sub, _) = legacy.attach(id, incarnation).await;
+        for expected in 1..=3 {
+            creator.input(id, incarnation, b"hello\n").await;
+            let (sequence, event) = legacy.next_event(sub).await;
+            assert_eq!(sequence, expected);
+            assert!(matches!(event, SubscriptionEvent::Snapshot { .. } | SubscriptionEvent::Update { .. }));
+            let json = serde_json::to_string(&event).unwrap();
+            assert!(!json.contains("prompt_mark") && !json.contains("prompt_state"));
+        }
+        daemon.shutdown();
+    }).await.expect("legacy stream timed out");
 }
 
 /// Writes an executable stand-in for a login shell into the daemon runtime.
@@ -8150,6 +8505,7 @@ async fn history_probe(
             incarnation: None,
             query: "needle".into(),
             case_sensitive: false,
+            mode: splinterm_protocol::SearchMode::Literal,
             max_results: 4,
         },
         _ => return None,
@@ -8171,6 +8527,7 @@ async fn history_probe(
             history_generation: page.history_generation,
             query: "needle".into(),
             case_sensitive: false,
+            mode: splinterm_protocol::SearchMode::Literal,
             cursor: page.next_cursor,
             max_results: 4,
         },

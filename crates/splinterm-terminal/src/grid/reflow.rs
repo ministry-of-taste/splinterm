@@ -9,7 +9,7 @@
 use std::collections::BTreeMap;
 
 use super::Grid;
-use crate::{Cell, CellContent, Coordinate, Row};
+use crate::{Cell, CellContent, Coordinate, Row, SemanticPromptMark};
 
 #[derive(Default)]
 struct Mappings {
@@ -28,6 +28,8 @@ struct Builder {
     columns: usize,
     rows: Vec<Row>,
     current: Vec<Cell>,
+    current_prompt: Option<SemanticPromptMark>,
+    active_output_row: bool,
     mappings: Mappings,
     row_mappings: BTreeMap<u64, usize>,
     origins: Origins,
@@ -39,9 +41,21 @@ impl Builder {
             columns,
             rows: Vec::new(),
             current: Vec::with_capacity(columns),
+            current_prompt: None,
+            active_output_row: false,
             mappings: Mappings::default(),
             row_mappings: BTreeMap::new(),
             origins,
+        }
+    }
+
+    fn attach_prompt(&mut self, mark: Option<SemanticPromptMark>) {
+        let Some(mark) = mark.filter(|mark| !mark.is_empty()) else {
+            return;
+        };
+        match &mut self.current_prompt {
+            Some(existing) => existing.merge(mark),
+            None => self.current_prompt = Some(mark),
         }
     }
 
@@ -88,11 +102,19 @@ impl Builder {
             self.current.push(Cell::new(CellContent::Spacer(0)));
         }
         self.push_current(false);
+        if self.active_output_row {
+            self.attach_prompt(Some(SemanticPromptMark {
+                output_row: true,
+                ..SemanticPromptMark::default()
+            }));
+        }
     }
 
     fn push_current(&mut self, linebreak: bool) {
         let cells = std::mem::replace(&mut self.current, Vec::with_capacity(self.columns));
-        self.rows.push(Row::from_cells(cells, linebreak, true));
+        let prompt = self.current_prompt.take();
+        self.rows
+            .push(Row::from_cells(cells, linebreak, true, prompt));
     }
 
     fn finish_hard_line(&mut self) {
@@ -166,7 +188,7 @@ impl Grid {
         let chronological_start = self.scrollback_start(self.screen_rows);
         let mut saw_row = false;
         let mut last_linebreak = true;
-        let mut pending_empty_linebreaks = 0;
+        let mut pending_empty_prompts: Vec<Option<SemanticPromptMark>> = Vec::new();
         // The saved cursor's empty line among the pending ones, and its column.
         let mut saved_cursor_pending: Option<(usize, usize)> = None;
 
@@ -223,17 +245,56 @@ impl Grid {
                 last_linebreak = row.has_linebreak();
             }
 
-            if count > 0 && pending_empty_linebreaks > 0 {
-                for line in 0..pending_empty_linebreaks {
+            if count > 0 && !pending_empty_prompts.is_empty() {
+                for (line, prompt) in pending_empty_prompts.drain(..).enumerate() {
                     if let Some((pending, column)) = saved_cursor_pending
                         && pending == line
                     {
                         builder.mappings.saved_cursor = Some((builder.rows.len(), column));
                     }
+                    builder.attach_prompt(prompt);
                     builder.finish_hard_line();
                 }
-                pending_empty_linebreaks = 0;
                 saved_cursor_pending = None;
+            }
+
+            let row_prompt = row.semantic_prompt();
+            let (leading_prompt, trailing_prompt) = match row_prompt {
+                Some(prompt) => {
+                    let move_finish_to_end = prompt.finished_after_output
+                        || prompt.finished_without_output
+                        || (prompt.command_finished && prompt.output_row && !prompt.output_start);
+                    let move_output_start_to_end = prompt.output_start && !prompt.output_row;
+                    if move_finish_to_end || move_output_start_to_end {
+                        let mut lead = prompt;
+                        let mut trail = SemanticPromptMark::default();
+                        if move_finish_to_end {
+                            lead.command_finished = false;
+                            lead.finished_after_output = false;
+                            lead.finished_without_output = false;
+                            lead.exit_code = None;
+                            trail.command_finished = true;
+                            trail.finished_without_output = prompt.finished_without_output;
+                            trail.exit_code = prompt.exit_code;
+                        }
+                        if move_output_start_to_end {
+                            lead.output_start = false;
+                            trail.output_start = true;
+                        }
+                        (
+                            (!lead.is_empty()).then_some(lead),
+                            (!trail.is_empty()).then_some(trail),
+                        )
+                    } else {
+                        (Some(prompt), None)
+                    }
+                }
+                None => (None, None),
+            };
+
+            if count > 0 {
+                builder.attach_prompt(leading_prompt);
+                builder.active_output_row = row_prompt.is_some_and(|prompt| prompt.output_row);
             }
 
             let mut column = 0;
@@ -244,15 +305,22 @@ impl Grid {
                 column += source_width;
             }
 
+            if count > 0 {
+                builder.active_output_row = false;
+                if let Some(trail) = trailing_prompt {
+                    builder.attach_prompt(Some(trail));
+                }
+            }
+
             if row.has_linebreak() {
                 if count > 0 {
                     builder.finish_hard_line();
                 } else {
                     if physical_row == builder.origins.saved_cursor.0 {
                         saved_cursor_pending =
-                            Some((pending_empty_linebreaks, builder.origins.saved_cursor.1));
+                            Some((pending_empty_prompts.len(), builder.origins.saved_cursor.1));
                     }
-                    pending_empty_linebreaks += 1;
+                    pending_empty_prompts.push(row_prompt);
                 }
             }
         }

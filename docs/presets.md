@@ -228,6 +228,32 @@ executable, it reports every conflict and defines none of the integration
 functions. This check happens at source time because only the current shell can
 reliably see its aliases and functions.
 
+## Exporting a live layout (`preset export`)
+
+Splinterm can export a live Dojo or complete Lair topology into a static v1
+`presets.toml` definition without mutating topology:
+
+```bash
+splinterm preset export
+splinterm preset export --dojo DOJO_ID --name dev-layout --relative-to ~/Code/project
+splinterm preset export --lair LAIR_ID --name workspace --output ~/.config/splinterm/presets.toml
+splinterm preset export --dojo DOJO_ID --output ./layout.toml --force
+```
+
+- When neither `--dojo` nor `--lair` is supplied, `preset export` targets the
+  current Dojo identified by in-Splint environment hints or the trusted
+  graphical-focus record.
+- `--relative-to PATH` rewrites pane working directories beneath `PATH` as
+  `{cwd}` or `{cwd}/<relative>` so exported layouts remain portable across
+  project checkouts.
+- Command aliases are deduplicated automatically and the rendered TOML is
+  round-trip validated with `PresetCatalog::parse` before anything is printed
+  or written.
+- Passing `--output PATH` writes the file with `0600` permissions using
+  `O_NOFOLLOW` and refuses to overwrite an existing file unless `--force` is
+  also passed. Automation `--output json|ndjson` modes are rejected for
+  `preset export`.
+
 ## Inspection
 
 ```text

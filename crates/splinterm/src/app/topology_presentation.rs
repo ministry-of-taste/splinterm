@@ -29,6 +29,7 @@ use super::{
     ManagedDojo, PreparedManagedDojo, TopologyManagerState, cancel_pane_tasks,
     prepare_managed_dojo, window_dojo_identity, window_has_tab_capacity,
 };
+use crate::app::observation_pool::EndpointObservationPool;
 
 /// How long a Window that shows an offer's Lair, but not as its active tab,
 /// leaves the offer to the Window in use.
@@ -88,6 +89,7 @@ impl PresentationOfferTracker {
 )]
 pub(super) async fn claim_presentation_offers(
     factory: &ConnectionFactory,
+    observation_pool: Option<&EndpointObservationPool>,
     connection: &mut Connection,
     config: &AppConfig,
     image_cache: &SharedImageContentCache,
@@ -99,7 +101,7 @@ pub(super) async fn claim_presentation_offers(
     let due = tracker.due(&snapshot.presentation_offers, &state.tabs, Instant::now());
     for offer in due {
         // A full Window leaves the offer to another Window.
-        if !window_has_tab_capacity(state.tabs.len()) {
+        if !window_has_tab_capacity(state.tabs.window_tab_count()) {
             break;
         }
         tracker.forget(offer.dojo_id);
@@ -120,6 +122,7 @@ pub(super) async fn claim_presentation_offers(
         let identity = window_dojo_identity(snapshot.revision, lair, dojo);
         match open_background_tab(
             factory,
+            observation_pool,
             config,
             image_cache,
             updates,
@@ -147,8 +150,10 @@ fn offered_dojo(
     Some((lair, dojo))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn open_background_tab(
     factory: &ConnectionFactory,
+    observation_pool: Option<&EndpointObservationPool>,
     config: &AppConfig,
     image_cache: &SharedImageContentCache,
     updates: &mpsc::Sender<WindowTopologyUpdate>,
@@ -156,7 +161,16 @@ async fn open_background_tab(
     identity: splinterm::WindowDojoIdentity,
     dojo: splinterm_core::Dojo,
 ) -> Result<()> {
-    let prepared = prepare_managed_dojo(factory, config, image_cache, identity, dojo, None).await?;
+    let prepared = prepare_managed_dojo(
+        factory,
+        observation_pool,
+        config,
+        image_cache,
+        identity,
+        dojo,
+        None,
+    )
+    .await?;
     show_background_tab(updates, state, prepared).await
 }
 
@@ -170,8 +184,10 @@ async fn show_background_tab(
     let lair_id = prepared.identity.lair_id;
     let dojo_id = prepared.dojo.id;
     // Nothing else changes this Window's tabs meanwhile, so this only guards.
-    if state.tabs.get(dojo_id).is_some() || !window_has_tab_capacity(state.tabs.len()) {
+    if state.tabs.get(dojo_id).is_some() || !window_has_tab_capacity(state.tabs.window_tab_count())
+    {
         cancel_pane_tasks(prepared.pane_tasks).await;
+        cancel_pane_tasks(prepared.floating_pane_tasks).await;
         bail!("the Window already shows the offered Dojo or is full");
     }
     let (acknowledged, acknowledgement) = tokio::sync::oneshot::channel();
@@ -189,16 +205,19 @@ async fn show_background_tab(
         .is_err()
     {
         cancel_pane_tasks(prepared.pane_tasks).await;
+        cancel_pane_tasks(prepared.floating_pane_tasks).await;
         bail!("Wayland tab update channel closed");
     }
     match acknowledgement.await {
         Ok(Ok(())) => {}
         Ok(Err(message)) => {
             cancel_pane_tasks(prepared.pane_tasks).await;
+            cancel_pane_tasks(prepared.floating_pane_tasks).await;
             bail!("Wayland rejected the background Dojo tab: {message}");
         }
         Err(_) => {
             cancel_pane_tasks(prepared.pane_tasks).await;
+            cancel_pane_tasks(prepared.floating_pane_tasks).await;
             bail!("Wayland dropped the background Dojo tab acknowledgement");
         }
     }
@@ -208,8 +227,10 @@ async fn show_background_tab(
         ManagedDojo {
             identity: prepared.identity,
             root: prepared.dojo.root,
+            floating: Vec::new(),
             pending_focus: None,
             pane_tasks: prepared.pane_tasks,
+            floating_pane_tasks: prepared.floating_pane_tasks,
         },
     ))?;
     Ok(())
@@ -305,8 +326,10 @@ mod tests {
         let managed = ManagedDojo {
             identity: window_dojo_identity(snapshot.revision, lair, dojo),
             root: dojo.root.clone(),
+            floating: Vec::new(),
             pending_focus: None,
             pane_tasks: HashMap::new(),
+            floating_pane_tasks: HashMap::new(),
         };
         TopologyManagerState {
             tabs: WindowTabSet::new(DojoTab::new(lair.id, dojo.id, managed)),
@@ -382,6 +405,7 @@ mod tests {
                 assert!(
                     claim_presentation_offers(
                         &factory,
+                        None,
                         &mut connection,
                         &config,
                         &image_cache,
@@ -416,6 +440,7 @@ mod tests {
             dojo: lair.dojos[1].clone(),
             panes: Vec::new(),
             pane_tasks: HashMap::new(),
+            floating_pane_tasks: HashMap::new(),
         };
         let (updates, mut frontend) = mpsc::channel(4);
         let (shown, opened) = tokio::join!(

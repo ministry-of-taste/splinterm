@@ -523,7 +523,12 @@ async fn publish_due(state: &DaemonState) {
     }
     let mut hub = state.topology_hub.lock().await;
     for event in events {
-        hub.publish_status(event.into(), snapshot.revision);
+        let floating = snapshot
+            .topology
+            .find_floating_splint(event.splint_id)
+            .is_some()
+            || snapshot.topology.find_splint(event.splint_id).is_none();
+        hub.publish_status(event.into(), snapshot.revision, floating);
     }
 }
 

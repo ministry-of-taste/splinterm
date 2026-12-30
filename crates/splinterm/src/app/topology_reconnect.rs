@@ -33,10 +33,13 @@ use tokio::{sync::mpsc, time::Instant};
 
 use super::{
     PaneTask, TopologyManagerState, abandon_queued_commands, cancel_pane_tasks,
-    inspect_managed_topology, layout_splint_ids, prepare_live_pane_at_incarnation,
-    remove_frontend_tab, retire_pane_tasks, send_topology_updates, window_dojo_identity,
+    inspect_managed_topology, layout_splint_ids, prepare_pane_for_slot, remove_frontend_tab,
+    retire_pane_tasks, send_topology_updates, window_dojo_identity,
 };
-use crate::app::pane_bridge::{UNTRUSTED_AFTER_UPGRADE, refused_as_untrusted};
+use crate::app::{
+    observation_pool::EndpointObservationPool,
+    pane_bridge::{UNTRUSTED_AFTER_UPGRADE, refused_as_untrusted},
+};
 
 /// How a managed Window's reconnection ended.
 pub(super) enum ManagedReconnect {
@@ -106,6 +109,7 @@ pub(super) fn classify_connect(
 /// What every reconnection attempt of one managed Window works with.
 struct AttemptContext<'a> {
     factory: &'a ConnectionFactory,
+    observation_pool: Option<&'a EndpointObservationPool>,
     config: &'a AppConfig,
     image_cache: &'a SharedImageContentCache,
     state: &'a mut TopologyManagerState,
@@ -117,8 +121,10 @@ struct AttemptContext<'a> {
 
 /// Reconnects the Window `state` manages after its daemon connection was
 /// lost during a handoff; `before` is the daemon it was connected to.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn reconnect_managed_window(
     factory: &ConnectionFactory,
+    observation_pool: Option<&EndpointObservationPool>,
     config: &AppConfig,
     image_cache: &SharedImageContentCache,
     state: &mut TopologyManagerState,
@@ -130,6 +136,7 @@ pub(super) async fn reconnect_managed_window(
     let deadline = Instant::now() + RECONNECT_WINDOW;
     let mut context = AttemptContext {
         factory,
+        observation_pool,
         config,
         image_cache,
         state,
@@ -236,6 +243,19 @@ pub(super) async fn retry_reconnection<C, T>(
 async fn attempt(context: &mut AttemptContext<'_>) -> Result<Attempt> {
     let hub = context.factory.handoff_status();
     let epoch = hub.reconnect_pending().unwrap_or_default();
+    // For remote endpoints whose outer SSH transport dropped, perform a
+    // single-flight non-interactive SSH reconnect before opening a new
+    // control channel.
+    if let Some(session) = context.factory.remote_session()
+        && matches!(
+            session.status(),
+            splinterm::remote_session::RemoteSessionStatus::Disconnected { .. }
+        )
+    {
+        let _ = tokio::time::timeout_at(context.deadline, session.reconnect())
+            .await
+            .context("remote SSH session did not reconnect before deadline")??;
+    }
     let connected = tokio::time::timeout_at(context.deadline, context.factory.connect())
         .await
         .context("splinterd did not answer before the reconnection deadline")?;
@@ -250,6 +270,7 @@ async fn attempt(context: &mut AttemptContext<'_>) -> Result<Attempt> {
             .context("splinterd did not return topology before the reconnection deadline")??;
     let Some(exited) = resnapshot_managed_tabs(
         context.factory,
+        context.observation_pool,
         context.config,
         context.image_cache,
         context.state,
@@ -339,13 +360,15 @@ pub(super) fn plan_tab_resnapshot(
 /// Replaces every managed tab's panes with ones attached to the serving
 /// daemon and reconciles tab identity and layout with `snapshot`. Returns
 /// the Splints that exited meanwhile, by tab, or `None` once the frontend
-/// went away or no tab is left.
+/// went away. The registry decides whether other endpoints remain.
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "one transactional resnapshot owns identity, layout, panes, and task cleanup per tab"
 )]
-async fn resnapshot_managed_tabs(
+pub(super) async fn resnapshot_managed_tabs(
     factory: &ConnectionFactory,
+    observation_pool: Option<&EndpointObservationPool>,
     config: &AppConfig,
     image_cache: &SharedImageContentCache,
     state: &mut TopologyManagerState,
@@ -363,6 +386,7 @@ async fn resnapshot_managed_tabs(
                     (
                         window_dojo_identity(snapshot.revision, lair, dojo),
                         dojo.root.clone(),
+                        snapshot.topology.floating_splints(dojo.id).to_vec(),
                     ),
                 )
             })
@@ -380,11 +404,12 @@ async fn resnapshot_managed_tabs(
     let mut exited = Vec::new();
     let dojo_ids = state.tabs.iter().map(|tab| tab.dojo_id).collect::<Vec<_>>();
     for dojo_id in dojo_ids {
-        let Some((identity, root)) = authoritative.get(&dojo_id).cloned() else {
+        let Some((identity, root, floating)) = authoritative.get(&dojo_id).cloned() else {
             // The Dojo closed meanwhile: its tab goes, as in reconciliation.
             if let Some(removed) = state.tabs.close(dojo_id) {
                 let acknowledged = remove_frontend_tab(updates, dojo_id).await;
                 retire_pane_tasks(removed.value.pane_tasks);
+                retire_pane_tasks(removed.value.floating_pane_tasks);
                 if !acknowledged {
                     return Ok(None);
                 }
@@ -412,8 +437,9 @@ async fn resnapshot_managed_tabs(
         for (splint_id, incarnation) in plan.attach {
             let prepared = tokio::time::timeout_at(
                 deadline,
-                prepare_live_pane_at_incarnation(
+                prepare_pane_for_slot(
                     factory,
+                    observation_pool,
                     config,
                     splint_id,
                     Some(incarnation),
@@ -454,10 +480,67 @@ async fn resnapshot_managed_tabs(
         retire_pane_tasks(std::mem::replace(&mut managed.pane_tasks, new_tasks));
         managed.root = root;
         managed.pending_focus = None;
-    }
-    if state.tabs.is_empty() {
-        let _ = updates.send(WindowTopologyUpdate::Closed).await;
-        return Ok(None);
+
+        // Resnapshot floating Splints attached to this Dojo.
+        if !floating.is_empty() || !managed.floating.is_empty() {
+            let mut floating_added = Vec::new();
+            let mut new_floating_tasks = HashMap::new();
+            let removed_floating: Vec<SplintId> = managed
+                .floating
+                .iter()
+                .map(|entry| entry.splint.id)
+                .collect();
+            for entry in &floating {
+                if let Some(&incarnation) = live.get(&entry.splint.id) {
+                    let prepared = tokio::time::timeout_at(
+                        deadline,
+                        prepare_pane_for_slot(
+                            factory,
+                            observation_pool,
+                            config,
+                            entry.splint.id,
+                            Some(incarnation),
+                            image_cache.clone(),
+                            false,
+                        ),
+                    )
+                    .await
+                    .context("a floating pane did not reattach before the reconnection deadline")
+                    .and_then(|result| result);
+                    match prepared {
+                        Ok(pane) => {
+                            floating_added.push(pane.options);
+                            new_floating_tasks.insert(entry.splint.id, pane.task);
+                        }
+                        Err(error) => {
+                            cancel_pane_tasks(new_floating_tasks).await;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            if updates
+                .send(WindowTopologyUpdate::FloatingUpdated {
+                    endpoint: factory.endpoint_id(),
+                    topology_revision: snapshot.revision,
+                    dojo_id,
+                    floating: floating.clone(),
+                    added: floating_added,
+                    removed: removed_floating,
+                    focused: None,
+                })
+                .await
+                .is_err()
+            {
+                cancel_pane_tasks(new_floating_tasks).await;
+                return Ok(None);
+            }
+            retire_pane_tasks(std::mem::replace(
+                &mut managed.floating_pane_tasks,
+                new_floating_tasks,
+            ));
+            managed.floating = floating;
+        }
     }
     Ok(Some(exited))
 }

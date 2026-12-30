@@ -1,12 +1,22 @@
-# Arch packaging
+# Packaging
 
 Release authority, candidate construction, approval boundaries, and the future
 n8n notification role are defined in [Release automation](release-automation.md).
 
-Splinterm **0.3.0 is the current stable release** for x86_64 Omarchy/Arch Linux
-with native Wayland under Hyprland. The [GitHub release](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0)
+Splinterm **0.3.0 is the current published stable release** for `x86_64`
+Omarchy/Arch Linux with native Wayland under Hyprland. The [GitHub release](https://github.com/ministry-of-taste/splinterm/releases/tag/v0.3.0)
 contains the release notes, source archive, packages, checksums and manifest.
 Newer release candidates are prereleases.
+
+On the `0.4.0` development branch, packaging recipes and provenance tooling
+also add `aarch64` parameterization (`packaging/PKGBUILD`,
+`packaging/aur/PKGBUILD`, `nix/package.nix`, `flake.nix`, and
+`tools/{package,release}/*.py`) plus non-graphical Fedora RPM
+(`packaging/rpm/splinterm.spec`) and Debian/Ubuntu DEB (`packaging/debian/`)
+recipes checked by the CI `packaging-lint` job. Until `0.4.0` is tagged and
+native `aarch64`, RPM, DEB, and graphical VM acceptance complete, published
+prebuilt binaries remain `x86_64` Arch Linux (`v0.3.0`). See
+[status.md](status.md) for the exact per-platform validation matrix.
 
 `packaging/PKGBUILD` produces split packages for reviewed local and CI builds.
 Its version comes from the checked-out commit; the current tip of `main` is
@@ -36,6 +46,19 @@ During release preparation, checked-in AUR checksums and `_commit` still refer
 to the previous artifacts until candidate tooling replaces them. These staged
 recipes are not ready for AUR submission or installation. Never invent hashes
 for unpublished assets; use the reviewed candidate's generated drafts.
+
+## Upgrading to 0.4.0
+
+**Save your work first. Restarting `splinterd` ends every running shell.**
+The transition from 0.3.0 or earlier requires a one-time restart. Protocol
+51 clients can read the tiled view of a new daemon, but the older daemon
+cannot negotiate an in-place handoff to 0.4.0.
+
+Use a separate terminal, back up your layout and configuration, then follow
+the [installation and restart steps](#upgrading-to-030) below. Reopen your
+Windows and restart MCP clients after the daemon restarts. Keep the local
+and remote packages in sync to use protocol 52 features. For later upgrades
+run `splinterm upgrade` to check live handoff eligibility before confirming.
 
 ## Upgrading to 0.3.0
 
@@ -543,10 +566,14 @@ restart the user service. Reopen your Windows and reconnect any MCP clients.
 systemctl --user daemon-reload && systemctl --user restart splinterd.service
 ```
 
-A compatible, already installed Arch build may support live upgrade. Use
-`splinterm upgrade` to check before requesting a handoff. Upgrading from
-0.2.0 or 0.1.x to 0.3.0 requires the restart above. It ends every running
-shell. Nix installations also require a restart. See
+A compatible, already installed Arch build (or, starting with `0.4.0`, a
+trusted-profile Nix build; see [nixos.md](nixos.md#executable-identity-and-upgrades))
+may support live upgrade. Use `splinterm upgrade` to check before requesting a
+handoff. Upgrading from `0.2.0` or `0.1.x` to `0.3.0`—and from `0.3.0` to the
+upcoming `0.4.0`—requires a restart because `0.3.0` advertised exact protocol
+`51` / checkpoint `v2` only. Starting with `0.4.0`, protocol `51..=52` and
+checkpoint `v2..=v3` range negotiation plus chained re-execs allow successive
+compatible upgrades without restarting shells. See
 [Daemon upgrade](cli.md#daemon-upgrade) and the
 [desktop launcher](#desktop-launcher-and-the-running-daemon).
 
@@ -555,3 +582,27 @@ package is already installed; it never opts a user in. Remove it independently
 with `sudo pacman -Rns splinterm-mcp`. Remove the main package with
 `sudo pacman -Rns splinterm`. User-owned config, explicit theme overrides,
 policy, and durable state are deliberately not deleted by package scripts.
+
+## Fedora RPM and Debian/Ubuntu DEB recipes (0.4.0 development)
+
+The repository includes distro packaging recipes under `packaging/rpm/` and
+`packaging/debian/` covering both `x86_64` (`amd64`) and `aarch64` (`arm64`):
+
+- **Fedora RPM (`packaging/rpm/splinterm.spec`):** declares
+  `ExclusiveArch: x86_64 aarch64`, builds the main `splinterm` package plus a
+  split `splinterm-mcp` subpackage pinned to the exact main version-release,
+  installs the systemd user units, desktop/icon/AppStream metadata, and
+  `package-provenance-v1.json`, disables post-install strip/LTO that would
+  invalidate provenance hashes, and never runs daemon-restarting scriptlets or
+  mutates user/Omarchy directories.
+- **Debian/Ubuntu DEB (`packaging/debian/`):** ships `control`, executable
+  `rules` (mapping `amd64`→`x86_64` and `arm64`→`aarch64`, overriding
+  `dh_strip`/`dh_dwz` to preserve provenance hashes, and invoking
+  `dh_installsystemduser --no-enable --no-start --no-restart-after-upgrade --no-stop-on-upgrade`),
+  `splinterm.install`, `splinterm.links`, `splinterm-mcp.install`, DEP-5
+  `copyright`, `changelog`, and `source/format`.
+- **Validation status:** Non-graphical metadata and dry-run lint checks run in
+  CI (`packaging-lint` job and `tools/package/test_distro_packaging.py`). Full
+  RPM/DEB package builds in clean distro containers and graphical acceptance on
+  Fedora/Debian/Ubuntu remain pending before promoting those targets beyond
+  source/packaging-recipe status (see [status.md](status.md)).

@@ -335,9 +335,10 @@ fn place_icons(
             face: ICON_FACE,
             glyph: u16::try_from(*icon as usize).context("icon index fits u16")?,
         };
-        frame.cache.insert(key, glyph);
+        let cache_index = frame.cache.insert(key, glyph);
         frame.glyphs.push(SnapshotGlyph {
             key,
+            cache_index,
             column: *column,
             row: 0,
             cells: ChromeIcon::CELLS,
@@ -509,6 +510,8 @@ impl ChromeText {
                     );
                     cell_row
                 },
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             }],
             history_generation: 1,
             oldest_available_scrollback_row_id: None,
@@ -519,6 +522,10 @@ impl ChromeText {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         };
         let mut frame = SnapshotFrame::load_chrome_with_maximum_cell_height(
             &snapshot,

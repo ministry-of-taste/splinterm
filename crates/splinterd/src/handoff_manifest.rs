@@ -142,10 +142,14 @@ impl HandoffManifestV1 {
         provenance: &ValidatedHandoffPackageProvenance,
     ) -> Result<(), ManifestError> {
         validate_manifest(self)?;
-        // Both generations' images came from exactly this installation.
-        if !names_pair_in(&self.install_prefix, snapshots.forward())
-            || !names_pair_in(&self.install_prefix, snapshots.rollback())
-        {
+        // This manifest's generation came from exactly this installation.
+        // In-place upgrades share one install prefix across both generations;
+        // Nix store upgrades bind each manifest to its own store output's `bin/`.
+        let expected_pair = match self.kind {
+            ManifestKind::Forward => snapshots.forward(),
+            ManifestKind::Rollback => snapshots.rollback(),
+        };
+        if !names_pair_in(&self.install_prefix, expected_pair) {
             return Err(ManifestError::InvalidInstallPrefix);
         }
         // The running daemon is the rollback build, whose package identity
@@ -332,6 +336,10 @@ pub struct ManifestDescriptor {
 pub struct ManifestSplint {
     pub lair_id: LairId,
     pub dojo_id: DojoId,
+    /// Only present when a live layout move changed the owning Dojo.
+    /// The original slice need no longer have a corresponding layout node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_dojo_id: Option<DojoId>,
     pub splint_id: SplintId,
     pub incarnation: u64,
     pub pty: ManifestPtyIdentity,
@@ -354,6 +362,10 @@ pub struct ManifestSplint {
 pub struct ManifestExcludedSplint {
     pub lair_id: LairId,
     pub dojo_id: DojoId,
+    /// Only present when a live layout move changed the owning Dojo.
+    /// The original slice need no longer have a corresponding layout node.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload_dojo_id: Option<DojoId>,
     pub splint_id: SplintId,
     pub incarnation: u64,
     pub child_pid: u32,
@@ -629,7 +641,9 @@ pub fn validate_manifest_pair(
         || forward.target_generation != rollback.source_generation
         || forward.source_daemon_generation != rollback.target_daemon_generation
         || forward.target_daemon_generation != rollback.source_daemon_generation
-        || forward.install_prefix != rollback.install_prefix
+        || (forward.install_prefix != rollback.install_prefix
+            && !(crate::package_provenance::is_nix_store_bin_prefix(&forward.install_prefix)
+                && crate::package_provenance::is_nix_store_bin_prefix(&rollback.install_prefix)))
         || forward.executable_pairs != rollback.executable_pairs
         || forward_splints != rollback_splints
         || forward_excluded != rollback_excluded
@@ -891,7 +905,7 @@ fn validate_splints(manifest: &HandoffManifestV1) -> Result<(), ManifestError> {
             BodyDisposition::NotPresent => {}
             BodyDisposition::Descriptor(_)
                 if manifest.terminal_checkpoint_schema
-                    == splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2 =>
+                    >= splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2 =>
             {
                 return Err(ManifestError::InvalidRuntime);
             }
@@ -1025,7 +1039,7 @@ fn splint_sort_key(splint: &ManifestSplint) -> (String, String, String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         fs,
         os::unix::fs::PermissionsExt,
@@ -1179,6 +1193,7 @@ mod tests {
         let splint = ManifestSplint {
             lair_id: LairId::new(),
             dojo_id: DojoId::new(),
+            workload_dojo_id: None,
             splint_id: SplintId::new(),
             incarnation: 1,
             pty: ManifestPtyIdentity {
@@ -1365,30 +1380,35 @@ mod tests {
 
     #[test]
     fn parent_owned_schema_v2_checkpoint_link_closes_the_body_free_manifest() {
-        let bytes = Terminal::new(8, 3, TerminalConfig::default())
-            .encode_checkpoint()
-            .unwrap();
-        let linked =
-            LinkedCheckpointBody::new(0, SealedCheckpointBody::seal(&bytes).unwrap()).unwrap();
-        let mut manifest = manifest(ManifestKind::Forward);
-        manifest.terminal_checkpoint_schema = TERMINAL_CHECKPOINT_SCHEMA_V2;
-        manifest.splints[0].terminal_checkpoint = linked.terminal_disposition();
-        manifest.splints[0].image_state = linked.image_disposition();
-        let linked_descriptor = linked
-            .manifest_descriptor(manifest.terminal_checkpoint_schema)
-            .unwrap();
-        let linked_raw = linked_descriptor.inherited_fd;
-        for (index, descriptor) in manifest.descriptors.iter_mut().enumerate() {
-            descriptor.inherited_fd = u32::try_from(index).unwrap() + 1000;
-            if descriptor.slot == HandoffDescriptorSlot::TerminalCheckpoint(0) {
-                *descriptor = linked_descriptor;
-            } else if descriptor.inherited_fd == linked_raw {
-                descriptor.inherited_fd += 100;
+        for schema in [
+            TERMINAL_CHECKPOINT_SCHEMA_V2,
+            splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V3,
+        ] {
+            let bytes = Terminal::new(8, 3, TerminalConfig::default())
+                .encode_checkpoint_for_schema(schema)
+                .unwrap();
+            let linked =
+                LinkedCheckpointBody::new(0, SealedCheckpointBody::seal(&bytes).unwrap()).unwrap();
+            let mut manifest = manifest(ManifestKind::Forward);
+            manifest.terminal_checkpoint_schema = schema;
+            manifest.splints[0].terminal_checkpoint = linked.terminal_disposition();
+            manifest.splints[0].image_state = linked.image_disposition();
+            let linked_descriptor = linked
+                .manifest_descriptor(manifest.terminal_checkpoint_schema)
+                .unwrap();
+            let linked_raw = linked_descriptor.inherited_fd;
+            for (index, descriptor) in manifest.descriptors.iter_mut().enumerate() {
+                descriptor.inherited_fd = u32::try_from(index).unwrap() + 1000;
+                if descriptor.slot == HandoffDescriptorSlot::TerminalCheckpoint(0) {
+                    *descriptor = linked_descriptor;
+                } else if descriptor.inherited_fd == linked_raw {
+                    descriptor.inherited_fd += 100;
+                }
             }
+            validate_manifest(&manifest).unwrap();
+            assert!(decode_manifest(&encode_manifest(&manifest).unwrap()).is_ok());
+            linked.verify().unwrap();
         }
-        validate_manifest(&manifest).unwrap();
-        assert!(decode_manifest(&encode_manifest(&manifest).unwrap()).is_ok());
-        linked.verify().unwrap();
     }
 
     #[test]
@@ -1974,6 +1994,7 @@ mod tests {
         ManifestExcludedSplint {
             lair_id: LairId::new(),
             dojo_id: DojoId::new(),
+            workload_dojo_id: None,
             splint_id: SplintId::new(),
             incarnation: 2,
             child_pid,
@@ -2626,5 +2647,36 @@ mod tests {
         let decoded = decode_manifest(&bytes).unwrap();
         assert_eq!(decoded.windows.len(), MAX_MANIFEST_WINDOWS);
         assert!(decoded.descriptors.len() <= MAX_HANDOFF_DESCRIPTORS);
+    }
+
+    #[test]
+    fn validate_manifest_pair_allows_distinct_nix_store_prefixes_only() {
+        let (mut forward, mut rollback) = pair();
+        forward.install_prefix =
+            PathBuf::from("/nix/store/11111111111111111111111111111111-splinterm-0.4.0/bin");
+        rollback.install_prefix =
+            PathBuf::from("/nix/store/00000000000000000000000000000000-splinterm-0.3.0/bin");
+        validate_manifest_pair(&forward, &rollback).unwrap();
+
+        let (mut non_nix_forward, mut non_nix_rollback) = pair();
+        non_nix_forward.install_prefix = PathBuf::from("/opt/splinterm/bin");
+        non_nix_rollback.install_prefix = PathBuf::from("/usr/bin");
+        assert!(matches!(
+            validate_manifest_pair(&non_nix_forward, &non_nix_rollback),
+            Err(ManifestError::PairMismatch)
+        ));
+    }
+
+    pub(crate) fn minimal_manifest_for_splint(
+        lair_id: LairId,
+        dojo_id: DojoId,
+        splint_id: SplintId,
+    ) -> HandoffManifestV1 {
+        let mut m = manifest(ManifestKind::Forward);
+        m.splints[0].lair_id = lair_id;
+        m.splints[0].dojo_id = dojo_id;
+        m.splints[0].splint_id = splint_id;
+        m.splints[0].incarnation = 42;
+        m
     }
 }

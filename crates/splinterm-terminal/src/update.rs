@@ -174,9 +174,19 @@ impl TerminalUpdate {
                     bytes.capacity()
                 }
                 TerminalEvent::TitleChanged(title) => title.capacity(),
+                TerminalEvent::CwdChanged(cwd) => cwd
+                    .path
+                    .capacity()
+                    .checked_add(cwd.host.as_ref().map_or(0, String::capacity))?,
+                TerminalEvent::Notification(notification) => notification
+                    .title
+                    .capacity()
+                    .checked_add(notification.body.capacity())?,
                 TerminalEvent::Bell
                 | TerminalEvent::PaletteChanged { .. }
                 | TerminalEvent::ClipboardQuery { .. }
+                | TerminalEvent::SemanticPrompt { .. }
+                | TerminalEvent::ProgressChanged(_)
                 | TerminalEvent::UnsupportedSequence(_)
                 | TerminalEvent::ImageRejected(_)
                 | TerminalEvent::StringTruncated(_)

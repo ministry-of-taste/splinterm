@@ -15,11 +15,12 @@ use splinterm_core::{
 };
 use splinterm_protocol::{
     AccessGrant, AccessScope, ActiveScreen, AuditPage, AutomationScope, CellAttributes,
-    ClientFrame, ClientRole, ColorSource, ControlStatus, ErrorCode, MouseTracking,
-    PROTOCOL_VERSION, PersistentAuthorizationStatus, ProcessExitStatus, ProtocolError, Response,
-    RestoreLeafResult, ScrollbackPage, ServerFrame, ServerLimits, SplintLifecycle,
-    SplintRuntimeSummary, SubscriptionEvent, TerminalCell, TerminalInputModes, TerminalProvenance,
-    TerminalRow, TerminalSnapshot, TopologySnapshot, UnderlineStyle, encode_frame,
+    ClientFrame, ClientRole, ColorSource, ControlStatus, ErrorCode,
+    MIN_COMPATIBLE_PROTOCOL_VERSION, MouseTracking, PROTOCOL_VERSION,
+    PersistentAuthorizationStatus, ProcessExitStatus, ProtocolError, Response, RestoreLeafResult,
+    ScrollbackPage, ServerFrame, ServerLimits, SplintLifecycle, SplintRuntimeSummary,
+    SubscriptionEvent, TerminalCell, TerminalInputModes, TerminalProvenance, TerminalRow,
+    TerminalSnapshot, TopologySnapshot, UnderlineStyle, encode_frame,
 };
 
 static NEXT_SOCKET: AtomicU64 = AtomicU64::new(1);
@@ -180,6 +181,8 @@ fn reviewed_terminal_snapshot() -> TerminalSnapshot {
                     background: 0,
                 },
             }],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         }],
         history_generation: 3,
         oldest_available_scrollback_row_id: None,
@@ -190,6 +193,10 @@ fn reviewed_terminal_snapshot() -> TerminalSnapshot {
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -398,6 +405,7 @@ fn serve_subscription(stream_kind: ExpectedSubscription) -> (PathBuf, thread::Jo
                         title: "build".to_owned(),
                         topology_revision: TopologyRevision::new(1),
                         runtime: reviewed_topology().runtimes[0].clone(),
+                        floating: None,
                     },
                 );
             }
@@ -753,7 +761,7 @@ fn serve_one(result: Result<Response, ProtocolError>) -> (PathBuf, thread::JoinH
         assert!(matches!(
             read_client_frame(&mut stream),
             ClientFrame::Hello {
-                minimum_version: PROTOCOL_VERSION,
+                minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                 maximum_version: PROTOCOL_VERSION,
                 role: ClientRole::Automation,
                 handoff_window: false,
@@ -1076,6 +1084,7 @@ fn output_json_history_reads_emit_pages_and_resync_without_query_echo() {
                 newest_available_row_id: Some(1),
                 rows: terminal.visible_rows.clone(),
                 has_older: false,
+                hyperlinks: Vec::new(),
             },
         },
     );
@@ -1333,6 +1342,16 @@ fn output_json_mutations_enforce_confirmation_before_connecting() {
             "close_dojo",
         ),
         (
+            vec![
+                "floating",
+                "close",
+                "018f4d8c-2a18-4b31-8c2f-9e7c5de77103",
+                "--output",
+                "json",
+            ],
+            "close_floating_splint",
+        ),
+        (
             vec!["authorization", "revoke", "42", "--output", "json"],
             "revoke_access",
         ),
@@ -1429,7 +1448,7 @@ fn output_json_restore_consumes_leaf_results_and_rejects_missing_members() {
     let (socket, server) = serve_mutation(
         ExpectedMutation::RestoreSplint,
         Response::RestoreCompleted {
-            topology_revision: TopologyRevision::new(2),
+            topology_revision: TopologyRevision::new(1),
             results: vec![RestoreLeafResult {
                 splint_id,
                 incarnation: Some(3),
@@ -1451,6 +1470,29 @@ fn output_json_restore_consumes_leaf_results_and_rejects_missing_members() {
     let document: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(document["operation"], "restore_splint");
     assert_eq!(document["resource"]["incarnation"], 3);
+    assert_eq!(document["resource"]["topology_revision"], 1);
+    for (revision, incarnation) in [(2, 3), (1, 2), (1, 0)] {
+        let (socket, server) = serve_mutation(
+            ExpectedMutation::RestoreSplint,
+            Response::RestoreCompleted {
+                topology_revision: TopologyRevision::new(revision),
+                results: vec![RestoreLeafResult {
+                    splint_id,
+                    incarnation: Some(incarnation),
+                    error: None,
+                }],
+            },
+        );
+        let output = run_json_ping(
+            &["restore", &splint_id.to_string(), "--output", "json"],
+            &socket,
+        );
+        server.join().unwrap();
+        fs::remove_file(socket).unwrap();
+        assert!(!output.status.success());
+        let document: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(document["error"]["code"], "internal");
+    }
 
     let dojo_id = "018f4d8c-2a18-4b31-8c2f-9e7c5de77102";
     let (socket, server) = serve_mutation(
@@ -1524,7 +1566,7 @@ fn output_json_ping_keeps_stdout_pristine() {
         assert!(matches!(
             read_client_frame(&mut stream),
             ClientFrame::Hello {
-                minimum_version: PROTOCOL_VERSION,
+                minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                 maximum_version: PROTOCOL_VERSION,
                 role: ClientRole::Automation,
                 handoff_window: false,

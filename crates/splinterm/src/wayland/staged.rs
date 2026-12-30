@@ -291,6 +291,7 @@ struct KeptWindow {
     keyboard_seat: Option<wl_seat::WlSeat>,
     pointer: Option<wl_pointer::WlPointer>,
     pointer_seat: Option<wl_seat::WlSeat>,
+    cursor_shape_device: Option<super::WpCursorShapeDeviceV1>,
     text_input: Option<ZwpTextInputV3>,
     text_input_seat: Option<wl_seat::WlSeat>,
     modifiers: Modifiers,
@@ -303,6 +304,7 @@ struct KeptWindow {
     clipboard_offer: Option<SelectionOffer>,
     primary_offer: Option<PrimarySelectionOffer>,
     frame_pending: bool,
+    frame_callback_attached: bool,
 }
 
 /// How a parked Window stopped waiting.
@@ -362,6 +364,7 @@ impl App {
             keyboard_seat: input.keyboard_seat,
             pointer: input.pointer,
             pointer_seat: input.pointer_seat,
+            cursor_shape_device: input.cursor_shape_device,
             text_input: input.text_input,
             text_input_seat: input.text_input_seat,
             modifiers: input.modifiers,
@@ -374,12 +377,17 @@ impl App {
             clipboard_offer: clipboard.clipboard_offer,
             primary_offer: clipboard.primary_offer,
             frame_pending: scheduling.frame_pending,
+            frame_callback_attached: scheduling.frame_callback_attached,
         }
     }
 }
 
 impl WaylandSession {
     /// Builds the next phase's content on the kept Window.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "transfers kept Wayland surface, seat, and frame-callback state into the next phase"
+    )]
     fn switch_app(&self, kept: KeptWindow, mut options: WindowOptions) -> Result<App> {
         note_window_diagnostics(&options);
         let prepared = prepare_window(&mut options)?;
@@ -390,6 +398,7 @@ impl WaylandSession {
             keyboard_seat,
             pointer,
             pointer_seat,
+            cursor_shape_device,
             text_input,
             text_input_seat,
             modifiers,
@@ -402,6 +411,7 @@ impl WaylandSession {
             clipboard_offer,
             primary_offer,
             frame_pending,
+            frame_callback_attached,
         } = kept;
         anyhow::ensure!(
             options.input_method || platform.text_input_manager.is_none(),
@@ -431,10 +441,13 @@ impl WaylandSession {
         surface.backing.clear();
         let mut app = assemble_app(platform, surface, options, prepared, &self.update_waker)?;
         app.scheduling.frame_pending = frame_pending;
+        app.scheduling.frame_callback_attached = frame_callback_attached;
         app.input.keyboard = keyboard;
         app.input.keyboard_seat = keyboard_seat;
         app.input.pointer = pointer;
         app.input.pointer_seat = pointer_seat;
+        app.input.cursor_shape_device = cursor_shape_device;
+        app.input.last_cursor_shape = None;
         app.input.text_input = text_input;
         app.input.text_input_seat = text_input_seat;
         app.input.modifiers = modifiers;
@@ -507,6 +520,9 @@ impl WaylandSession {
                 .context("dispatch Wayland events")
             {
                 return Parked::Closed(Err(error));
+            }
+            if let Some(error) = self.connection.protocol_error() {
+                return Parked::Closed(Err(anyhow::anyhow!("Wayland protocol error: {error}")));
             }
         }
     }
@@ -610,6 +626,7 @@ mod tests {
             exit: false,
             failure: None,
             frame_pending: false,
+            frame_callback_attached: false,
             redraw_pending: false,
             terminal_redraw_pending: false,
             next_commit_sequence: 0,

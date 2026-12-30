@@ -7,7 +7,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 use splinterm_automation_client::{
-    Connection, ReconnectBackoff, apply_terminal_update, is_connection_loss, project_terminal_rows,
+    Connection, ReconnectBackoff, apply_terminal_update, is_connection_loss,
 };
 use splinterm_core::{DojoId, LairId, SplintId, TopologyRevision};
 use splinterm_protocol::{
@@ -190,11 +190,26 @@ fn terminal_document(
         return Err(resource_error("invalid terminal resource"));
     }
     let rows = if resync {
-        Vec::new()
+        json!([])
     } else {
-        project_terminal_rows(&snapshot.visible_rows)
+        dispatch::project_terminal_rows_json(&snapshot.visible_rows)
             .map_err(|_| resource_error("invalid terminal resource"))?
     };
+    let mut data = json!({
+        "content_encoding": "unicode_scalars",
+        "title": if resync { "" } else { provenance.title.as_str() },
+        "rows": rows,
+    });
+    if !resync {
+        if let Some(cwd) = &snapshot.cwd {
+            data["cwd"] = dispatch::terminal_cwd_value(cwd)
+                .map_err(|_| resource_error("invalid terminal resource"))?;
+        }
+        if let Some(progress) = snapshot.progress {
+            data["progress"] = dispatch::terminal_progress_value(progress)
+                .map_err(|_| resource_error("invalid terminal resource"))?;
+        }
+    }
     let value = json!({
         "schema": RESOURCE_SCHEMA,
         "uri": uri.as_string(),
@@ -211,11 +226,7 @@ fn terminal_document(
             "terminal_revision": snapshot.revision,
             "history_generation": snapshot.history_generation,
         },
-        "data": {
-            "content_encoding": "unicode_scalars",
-            "title": if resync { "" } else { provenance.title.as_str() },
-            "rows": rows,
-        },
+        "data": data,
     });
     validate_document(uri, value)
 }
@@ -422,6 +433,7 @@ async fn start(uri: ResourceUri, cancellation: &CancellationToken) -> Result<Sta
                 splint_id,
                 incarnation: None,
                 scrollback_rows: 0,
+                omit_images: false,
             },
             cancellation,
         )
@@ -761,9 +773,17 @@ async fn follow_subscription(
         // Agent status rides the topology subscription without a revision;
         // the public topology resource does not project it yet. Handoff status
         // may ride any subscription and no public resource projects it.
+        // Live OSC 133 semantic prompt events and display notifications ride
+        // terminal subscriptions without changing the retained grid projection.
         if matches!(event, SubscriptionEvent::HandoffStatus { .. })
             || (uri == ResourceUri::Topology
                 && matches!(event, SubscriptionEvent::AgentStatusChanged { .. }))
+            || (matches!(uri, ResourceUri::Terminal(_))
+                && matches!(
+                    event,
+                    SubscriptionEvent::SemanticPrompt { .. }
+                        | SubscriptionEvent::TerminalNotification { .. }
+                ))
         {
             continue;
         }

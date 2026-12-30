@@ -1,11 +1,12 @@
 use super::{
     AuthorizationCommand, Axis, CliEnvelopeV2, CliErrorCodeV2, Command, Connection, Context,
-    DojoId, HashSet, LairId, LaunchParameters, LayoutNode, MutationIdentityV2, PathBuf, Request,
-    Response, Result, SplintId, SplitRatio, SplitSide, TopologyRevision, audit_page_envelope,
-    authorization_status_envelope, bail, committed_mutation_envelope, connect_machine,
-    created_mutation_envelope, env, finish_machine_envelope, kill_envelope, launch_parameters,
-    live_terminal_location, load_default, process_started_envelope, response_protocol_error,
-    restore_many_envelope, revoke_envelope, write_machine_read_failure,
+    DojoId, FloatingCommand, FloatingRect, HashSet, LairId, LaunchParameters, LayoutNode,
+    MutationIdentityV2, PathBuf, Request, Response, Result, RotateDirection, SplintId, SplitRatio,
+    SplitSide, TopologyRevision, audit_page_envelope, authorization_status_envelope, bail,
+    committed_mutation_envelope, connect_machine, created_mutation_envelope, env,
+    finish_machine_envelope, kill_envelope, launch_parameters, live_terminal_location,
+    load_default, process_started_envelope, response_protocol_error, restore_many_envelope,
+    revoke_envelope, write_machine_read_failure,
 };
 use super::{DaemonIdentity, explain_machine_result};
 
@@ -81,8 +82,66 @@ pub(super) enum MachineMutation {
         grant_id: u64,
         yes: bool,
     },
+    SwapSplints {
+        first_splint_id: SplintId,
+        second_splint_id: SplintId,
+    },
+    RotateDojo {
+        dojo_id: DojoId,
+        direction: RotateDirection,
+    },
+    TransposeSplit {
+        target_splint_id: SplintId,
+        expected_incarnation: Option<u64>,
+    },
+    EqualizeDojo {
+        dojo_id: DojoId,
+    },
+    BreakSplintToDojo {
+        splint_id: SplintId,
+        dojo_name: Option<String>,
+        expected_incarnation: Option<u64>,
+    },
+    JoinSplintIntoDojo {
+        source_splint_id: SplintId,
+        target_splint_id: SplintId,
+        axis: Axis,
+        side: SplitSide,
+        ratio: SplitRatio,
+        expected_incarnation: Option<u64>,
+    },
+    AddFloatingSplint {
+        dojo_id: DojoId,
+        visible: bool,
+        rect: FloatingRect,
+        title: Option<String>,
+        cwd: Option<PathBuf>,
+        command: Vec<String>,
+    },
+    ToggleFloatingSplint {
+        splint_id: SplintId,
+        expected_incarnation: Option<u64>,
+    },
+    SetFloatingSplintRect {
+        splint_id: SplintId,
+        rect: FloatingRect,
+        expected_incarnation: Option<u64>,
+    },
+    CloseFloatingSplint {
+        splint_id: SplintId,
+        yes: bool,
+        expected_incarnation: Option<u64>,
+    },
+    InvalidArgument {
+        operation: &'static str,
+        message: String,
+    },
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "exhaustive CLI command to machine mutation mapping table"
+)]
 pub(super) fn extract_machine_mutation(
     command: Command,
 ) -> std::result::Result<MachineMutation, Command> {
@@ -154,6 +213,109 @@ pub(super) fn extract_machine_mutation(
         Command::Authorization {
             command: AuthorizationCommand::Revoke { grant_id, yes },
         } => MachineMutation::Revoke { grant_id, yes },
+        Command::Swap {
+            first_splint_id,
+            second_splint_id,
+        } => MachineMutation::SwapSplints {
+            first_splint_id,
+            second_splint_id,
+        },
+        Command::Rotate { dojo_id, direction } => MachineMutation::RotateDojo {
+            dojo_id,
+            direction: direction.into(),
+        },
+        Command::Transpose {
+            target_splint_id,
+            expected_incarnation,
+        } => MachineMutation::TransposeSplit {
+            target_splint_id,
+            expected_incarnation,
+        },
+        Command::Equalize { dojo_id } => MachineMutation::EqualizeDojo { dojo_id },
+        Command::BreakPane {
+            splint_id,
+            name,
+            expected_incarnation,
+        } => MachineMutation::BreakSplintToDojo {
+            splint_id,
+            dojo_name: name,
+            expected_incarnation,
+        },
+        Command::JoinPane {
+            source_splint_id,
+            target_splint_id,
+            axis,
+            side,
+            ratio,
+            expected_incarnation,
+        } => MachineMutation::JoinSplintIntoDojo {
+            source_splint_id,
+            target_splint_id,
+            axis: axis.into(),
+            side: side.into(),
+            ratio: SplitRatio::new(ratio).unwrap_or_else(|_| unreachable!("Clap bounded ratio")),
+            expected_incarnation,
+        },
+        Command::Floating { command } => match command {
+            FloatingCommand::Add {
+                dojo_id,
+                x,
+                y,
+                width,
+                height,
+                hidden,
+                title,
+                cwd,
+                command,
+            } => match FloatingRect::new(x, y, width, height) {
+                Ok(rect) => MachineMutation::AddFloatingSplint {
+                    dojo_id,
+                    visible: !hidden,
+                    rect,
+                    title,
+                    cwd,
+                    command,
+                },
+                Err(error) => MachineMutation::InvalidArgument {
+                    operation: "add_floating_splint",
+                    message: error.to_string(),
+                },
+            },
+            FloatingCommand::Toggle {
+                splint_id,
+                expected_incarnation,
+            } => MachineMutation::ToggleFloatingSplint {
+                splint_id,
+                expected_incarnation,
+            },
+            FloatingCommand::Rect {
+                splint_id,
+                x,
+                y,
+                width,
+                height,
+                expected_incarnation,
+            } => match FloatingRect::new(x, y, width, height) {
+                Ok(rect) => MachineMutation::SetFloatingSplintRect {
+                    splint_id,
+                    rect,
+                    expected_incarnation,
+                },
+                Err(error) => MachineMutation::InvalidArgument {
+                    operation: "set_floating_splint_rect",
+                    message: error.to_string(),
+                },
+            },
+            FloatingCommand::Close {
+                splint_id,
+                yes,
+                expected_incarnation,
+            } => MachineMutation::CloseFloatingSplint {
+                splint_id,
+                yes,
+                expected_incarnation,
+            },
+        },
         other => return Err(other),
     })
 }
@@ -177,6 +339,17 @@ impl MachineMutation {
             Self::RestoreLair { .. } => "restore_lair",
             Self::Kill { .. } => "kill_splint",
             Self::Revoke { .. } => "revoke_access",
+            Self::SwapSplints { .. } => "swap_splints",
+            Self::RotateDojo { .. } => "rotate_dojo",
+            Self::TransposeSplit { .. } => "transpose_split",
+            Self::EqualizeDojo { .. } => "equalize_dojo",
+            Self::BreakSplintToDojo { .. } => "break_splint_to_dojo",
+            Self::JoinSplintIntoDojo { .. } => "join_splint_into_dojo",
+            Self::AddFloatingSplint { .. } => "add_floating_splint",
+            Self::ToggleFloatingSplint { .. } => "toggle_floating_splint",
+            Self::SetFloatingSplintRect { .. } => "set_floating_splint_rect",
+            Self::CloseFloatingSplint { .. } => "close_floating_splint",
+            Self::InvalidArgument { operation, .. } => operation,
         }
     }
 
@@ -184,6 +357,7 @@ impl MachineMutation {
         matches!(
             self,
             Self::CloseSplint { yes: false, .. }
+                | Self::CloseFloatingSplint { yes: false, .. }
                 | Self::CloseDojo { yes: false, .. }
                 | Self::Kill { yes: false, .. }
                 | Self::Revoke { yes: false, .. }
@@ -207,6 +381,10 @@ fn topology_splint_location(
     topology: &splinterm_protocol::TopologySnapshot,
     splint_id: SplintId,
 ) -> Result<(LairId, DojoId)> {
+    if let Some((dojo_id, _)) = topology.topology.find_floating_splint(splint_id) {
+        let lair_id = topology_dojo_location(topology, dojo_id)?;
+        return Ok((lair_id, dojo_id));
+    }
     topology
         .topology
         .lairs()
@@ -447,6 +625,135 @@ fn machine_mutation_request(
         MachineMutation::Revoke { grant_id, .. } => Request::RevokeAccess {
             grant_id: *grant_id,
         },
+        MachineMutation::SwapSplints {
+            first_splint_id,
+            second_splint_id,
+        } => {
+            topology_splint_location(topology, *first_splint_id)?;
+            topology_splint_location(topology, *second_splint_id)?;
+            Request::SwapSplints {
+                expected_first_incarnation: None,
+                expected_second_incarnation: None,
+                expected_topology_revision,
+                first_splint_id: *first_splint_id,
+                second_splint_id: *second_splint_id,
+            }
+        }
+        MachineMutation::RotateDojo { dojo_id, direction } => {
+            topology_dojo_location(topology, *dojo_id)?;
+            Request::RotateDojo {
+                expected_topology_revision,
+                dojo_id: *dojo_id,
+                direction: *direction,
+            }
+        }
+        MachineMutation::TransposeSplit {
+            target_splint_id,
+            expected_incarnation,
+        } => {
+            topology_splint_location(topology, *target_splint_id)?;
+            Request::TransposeSplit {
+                expected_incarnation: *expected_incarnation,
+                expected_topology_revision,
+                target_splint_id: *target_splint_id,
+            }
+        }
+        MachineMutation::EqualizeDojo { dojo_id } => {
+            topology_dojo_location(topology, *dojo_id)?;
+            Request::EqualizeDojo {
+                expected_topology_revision,
+                dojo_id: *dojo_id,
+            }
+        }
+        MachineMutation::BreakSplintToDojo {
+            splint_id,
+            dojo_name,
+            expected_incarnation,
+        } => {
+            topology_splint_location(topology, *splint_id)?;
+            Request::BreakSplintToDojo {
+                expected_incarnation: *expected_incarnation,
+                expected_topology_revision,
+                splint_id: *splint_id,
+                dojo_name: dojo_name.clone(),
+            }
+        }
+        MachineMutation::JoinSplintIntoDojo {
+            source_splint_id,
+            target_splint_id,
+            axis,
+            side,
+            ratio,
+            expected_incarnation,
+        } => {
+            topology_splint_location(topology, *source_splint_id)?;
+            topology_splint_location(topology, *target_splint_id)?;
+            Request::JoinSplintIntoDojo {
+                expected_target_incarnation: None,
+                expected_incarnation: *expected_incarnation,
+                expected_topology_revision,
+                source_splint_id: *source_splint_id,
+                target_splint_id: *target_splint_id,
+                axis: *axis,
+                side: *side,
+                ratio: *ratio,
+            }
+        }
+        MachineMutation::AddFloatingSplint {
+            dojo_id,
+            visible,
+            rect,
+            title,
+            cwd,
+            command,
+        } => {
+            topology_dojo_location(topology, *dojo_id)?;
+            Request::AddFloatingSplint {
+                expected_topology_revision,
+                dojo_id: *dojo_id,
+                visible: *visible,
+                rect: *rect,
+                launch: machine_launch(cwd.clone().or(inherited_cwd), command.clone())?,
+                title: title.clone(),
+            }
+        }
+        MachineMutation::ToggleFloatingSplint {
+            splint_id,
+            expected_incarnation,
+        } => {
+            topology_splint_location(topology, *splint_id)?;
+            Request::ToggleFloatingSplint {
+                expected_incarnation: *expected_incarnation,
+                expected_topology_revision,
+                splint_id: *splint_id,
+            }
+        }
+        MachineMutation::SetFloatingSplintRect {
+            splint_id,
+            rect,
+            expected_incarnation,
+        } => {
+            topology_splint_location(topology, *splint_id)?;
+            Request::SetFloatingSplintRect {
+                expected_incarnation: *expected_incarnation,
+                expected_topology_revision,
+                splint_id: *splint_id,
+                rect: *rect,
+            }
+        }
+        MachineMutation::CloseFloatingSplint {
+            splint_id,
+            expected_incarnation,
+            ..
+        } => {
+            topology_splint_location(topology, *splint_id)?;
+            Request::CloseFloatingSplint {
+                expected_incarnation: *expected_incarnation,
+                expected_topology_revision,
+                splint_id: *splint_id,
+            }
+        }
+        MachineMutation::InvalidArgument { message, .. } => bail!("{message}"),
     })
 }
 
@@ -524,11 +831,40 @@ fn topology_commit_envelope(
     let revision = committed_revision(topology.revision, revision)?;
     let (identity, confirmed) = match mutation {
         MachineMutation::CloseSplint { splint_id, .. }
+        | MachineMutation::CloseFloatingSplint { splint_id, .. }
         | MachineMutation::Ratio { splint_id, .. }
-        | MachineMutation::RenameSplint { splint_id, .. } => (
+        | MachineMutation::RenameSplint { splint_id, .. }
+        | MachineMutation::TransposeSplit {
+            target_splint_id: splint_id,
+            ..
+        }
+        | MachineMutation::SetFloatingSplintRect { splint_id, .. } => (
             topology_identity(topology, *splint_id, revision, None)?,
-            matches!(mutation, MachineMutation::CloseSplint { .. }),
+            matches!(
+                mutation,
+                MachineMutation::CloseSplint { .. } | MachineMutation::CloseFloatingSplint { .. }
+            ),
         ),
+        MachineMutation::SwapSplints {
+            first_splint_id, ..
+        } => (
+            topology_identity(topology, *first_splint_id, revision, None)?,
+            false,
+        ),
+        MachineMutation::JoinSplintIntoDojo {
+            source_splint_id,
+            target_splint_id,
+            ..
+        } => {
+            let destination = topology_identity(topology, *target_splint_id, revision, None)?;
+            (
+                MutationIdentityV2 {
+                    splint_id: Some(*source_splint_id),
+                    ..destination
+                },
+                false,
+            )
+        }
         MachineMutation::Focus { dojo_id, splint_id } => {
             let identity = topology_identity(topology, *splint_id, revision, None)?;
             if identity.dojo_id != Some(*dojo_id) {
@@ -537,7 +873,9 @@ fn topology_commit_envelope(
             (identity, false)
         }
         MachineMutation::CloseDojo { dojo_id, .. }
-        | MachineMutation::RenameDojo { dojo_id, .. } => (
+        | MachineMutation::RenameDojo { dojo_id, .. }
+        | MachineMutation::RotateDojo { dojo_id, .. }
+        | MachineMutation::EqualizeDojo { dojo_id } => (
             MutationIdentityV2 {
                 lair_id: Some(topology_dojo_location(topology, *dojo_id)?),
                 dojo_id: Some(*dojo_id),
@@ -572,16 +910,45 @@ fn layout_ids(node: &LayoutNode, ids: &mut Vec<SplintId>) {
     }
 }
 
+// Starting a process changes the runtime generation, never the layout revision.
+fn validate_process_start(
+    topology: &splinterm_protocol::TopologySnapshot,
+    splint_id: SplintId,
+    revision: TopologyRevision,
+    incarnation: u64,
+) -> Result<()> {
+    let previous = topology
+        .topology
+        .find_splint(splint_id)
+        .context("started Splint missing from reviewed topology")?
+        .last_incarnation
+        .unwrap_or(0);
+    if revision != topology.revision || incarnation <= previous {
+        bail!("inconsistent process start revision or incarnation");
+    }
+    Ok(())
+}
+
 fn validate_restore_results(
     topology: &splinterm_protocol::TopologySnapshot,
     mutation: &MachineMutation,
     topology_revision: TopologyRevision,
     results: &[splinterm_protocol::RestoreLeafResult],
 ) -> Result<()> {
-    if topology_revision < topology.revision {
-        bail!("restore response regressed topology revision");
+    if topology_revision != topology.revision {
+        bail!("restore response changed the topology revision");
     }
     let mut expected = Vec::new();
+    let mut include_dojo = |dojo: &splinterm_core::Dojo| {
+        layout_ids(&dojo.root, &mut expected);
+        expected.extend(
+            topology
+                .topology
+                .floating_splints(dojo.id)
+                .iter()
+                .map(|entry| entry.splint.id),
+        );
+    };
     match mutation {
         MachineMutation::RestoreDojo { dojo_id } => {
             let dojo = topology
@@ -590,16 +957,15 @@ fn validate_restore_results(
                 .flat_map(|dojo| &dojo.dojos)
                 .find(|dojo| dojo.id == *dojo_id)
                 .context("restore Dojo disappeared from reviewed topology")?;
-            layout_ids(&dojo.root, &mut expected);
+            include_dojo(dojo);
         }
         MachineMutation::RestoreLair { lair_id } => {
-            let dojo = topology
+            let lair = topology
                 .topology
-                .lairs()
-                .find(|dojo| dojo.id == *lair_id)
-                .context("restore Dojo disappeared from reviewed topology")?;
-            for dojo in &dojo.dojos {
-                layout_ids(&dojo.root, &mut expected);
+                .find_lair(*lair_id)
+                .context("restore Lair disappeared from reviewed topology")?;
+            for dojo in &lair.dojos {
+                include_dojo(dojo);
             }
         }
         _ => bail!("restore result validation used for non-aggregate mutation"),
@@ -611,6 +977,11 @@ fn validate_restore_results(
         .collect::<HashSet<_>>();
     if actual.len() != results.len() || actual != expected {
         bail!("restore response does not exactly cover the selected Splints");
+    }
+    for result in results {
+        if let Some(incarnation) = result.incarnation {
+            validate_process_start(topology, result.splint_id, topology_revision, incarnation)?;
+        }
     }
     Ok(())
 }
@@ -652,6 +1023,75 @@ fn mutation_response_envelope(
             )
         }
         (
+            MachineMutation::AddFloatingSplint { dojo_id, .. },
+            Response::SplintStarted {
+                splint_id,
+                incarnation,
+                topology_revision,
+            },
+        ) => {
+            let revision = committed_revision(topology.revision, topology_revision)?;
+            if topology.topology.find_splint(splint_id).is_some() {
+                bail!("floating response reused an existing Splint identity");
+            }
+            let lair_id = topology_dojo_location(topology, *dojo_id)?;
+            created_mutation_envelope(
+                "add_floating_splint",
+                MutationIdentityV2 {
+                    lair_id: Some(lair_id),
+                    dojo_id: Some(*dojo_id),
+                    splint_id: Some(splint_id),
+                    topology_revision: Some(revision),
+                    incarnation: Some(incarnation),
+                },
+            )
+        }
+        (
+            MachineMutation::BreakSplintToDojo { splint_id, .. },
+            Response::SplintBrokenToDojo {
+                dojo_id,
+                splint_id: response_splint,
+                topology_revision,
+            },
+        ) if *splint_id == response_splint => {
+            let revision = committed_revision(topology.revision, topology_revision)?;
+            if topology
+                .topology
+                .lairs()
+                .flat_map(|lair| &lair.dojos)
+                .any(|dojo| dojo.id == dojo_id)
+            {
+                bail!("break response reused an existing Dojo identity");
+            }
+            let (lair_id, _) = topology_splint_location(topology, *splint_id)?;
+            committed_mutation_envelope(
+                "break_splint_to_dojo",
+                MutationIdentityV2 {
+                    lair_id: Some(lair_id),
+                    dojo_id: Some(dojo_id),
+                    splint_id: Some(*splint_id),
+                    topology_revision: Some(revision),
+                    incarnation: None,
+                },
+                false,
+            )
+        }
+        (
+            MachineMutation::ToggleFloatingSplint { splint_id, .. },
+            Response::FloatingSplintToggled {
+                splint_id: response_splint,
+                topology_revision,
+                ..
+            },
+        ) if *splint_id == response_splint => {
+            let revision = committed_revision(topology.revision, topology_revision)?;
+            committed_mutation_envelope(
+                "toggle_floating_splint",
+                topology_identity(topology, *splint_id, revision, None)?,
+                false,
+            )
+        }
+        (
             MachineMutation::NewDojo { lair_id, .. },
             Response::DojoStarted {
                 dojo_id,
@@ -690,15 +1130,18 @@ fn mutation_response_envelope(
                 incarnation,
                 topology_revision,
             },
-        ) if *splint_id == response_id => process_started_envelope(
-            mutation.operation(),
-            topology_identity(
-                topology,
-                *splint_id,
-                committed_revision(topology.revision, topology_revision)?,
-                Some(incarnation),
-            )?,
-        ),
+        ) if *splint_id == response_id => {
+            validate_process_start(topology, *splint_id, topology_revision, incarnation)?;
+            process_started_envelope(
+                mutation.operation(),
+                topology_identity(
+                    topology,
+                    *splint_id,
+                    topology_revision.get(),
+                    Some(incarnation),
+                )?,
+            )
+        }
         (
             MachineMutation::RestoreSplint { splint_id },
             Response::RestoreCompleted {
@@ -713,12 +1156,13 @@ fn mutation_response_envelope(
             let incarnation = result
                 .incarnation
                 .context("successful restore omitted process incarnation")?;
+            validate_process_start(topology, *splint_id, topology_revision, incarnation)?;
             process_started_envelope(
                 "restore_splint",
                 topology_identity(
                     topology,
                     *splint_id,
-                    committed_revision(topology.revision, topology_revision)?,
+                    topology_revision.get(),
                     Some(incarnation),
                 )?,
             )
@@ -889,6 +1333,10 @@ pub(super) async fn run_machine_mutation(
             false,
         )?;
         bail!("unsupported schema major {schema_major}");
+    }
+    if let MachineMutation::InvalidArgument { operation, message } = mutation {
+        write_machine_read_failure(operation, CliErrorCodeV2::InvalidArgument, &message, false)?;
+        bail!("{message}");
     }
     if mutation.confirmation_missing() {
         write_machine_read_failure(
@@ -1061,5 +1509,53 @@ mod tests {
                 && requested_lair == lair_id
                 && name == "logs"
         ));
+    }
+
+    #[test]
+    fn invalid_floating_rect_extracts_as_invalid_argument_mutation_not_unimplemented() {
+        let add_invalid = Command::Floating {
+            command: FloatingCommand::Add {
+                dojo_id: DojoId::new(),
+                x: 900,
+                y: 900,
+                width: 500,
+                height: 500,
+                hidden: false,
+                title: None,
+                cwd: None,
+                command: Vec::new(),
+            },
+        };
+        let extracted_add = extract_machine_mutation(add_invalid)
+            .expect("invalid FloatingRect must stay in machine mutation path");
+        assert!(matches!(
+            extracted_add,
+            MachineMutation::InvalidArgument {
+                operation: "add_floating_splint",
+                ref message,
+            } if !message.is_empty()
+        ));
+        assert_eq!(extracted_add.operation(), "add_floating_splint");
+
+        let rect_invalid = Command::Floating {
+            command: FloatingCommand::Rect {
+                splint_id: SplintId::new(),
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+                expected_incarnation: None,
+            },
+        };
+        let extracted_rect = extract_machine_mutation(rect_invalid)
+            .expect("invalid FloatingRect on rect must stay in machine mutation path");
+        assert!(matches!(
+            extracted_rect,
+            MachineMutation::InvalidArgument {
+                operation: "set_floating_splint_rect",
+                ref message,
+            } if !message.is_empty()
+        ));
+        assert_eq!(extracted_rect.operation(), "set_floating_splint_rect");
     }
 }

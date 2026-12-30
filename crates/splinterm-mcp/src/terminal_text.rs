@@ -122,6 +122,8 @@ mod tests {
             row_id: None,
             linebreak,
             cells,
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         }
     }
 
@@ -206,6 +208,8 @@ mod tests {
             row_id: None,
             linebreak: true,
             cells: vec![cell("e\u{301}"), cell("界"), spacer(1), cell("x")],
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         }];
         assert_eq!(text_of(&rows), "e\u{301}界x");
     }
@@ -219,11 +223,15 @@ mod tests {
                 row_id: None,
                 linebreak: false,
                 cells: vec![cell("a"), cell("b"), spacer(0)],
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             },
             TerminalRow {
                 row_id: None,
                 linebreak: true,
                 cells: vec![cell("界"), spacer(1), cell("")],
+                prompt_mark: None,
+                hyperlinks: Vec::new(),
             },
         ];
         assert_eq!(text_of(&rows), "ab界");

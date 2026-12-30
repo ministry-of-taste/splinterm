@@ -75,6 +75,23 @@ fn invoke(directory: &Path, integration: &Path, body: &str) -> (Output, Vec<Stri
 }
 
 #[test]
+fn shell_init_marks_real_interactive_prompts_without_visible_escape_fragments() {
+    let output = Command::new("python3")
+        .args([
+            "-c",
+            include_str!("fixtures/prompt_pty.py"),
+            env!("CARGO_BIN_EXE_splinterm"),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn generated_functions_preserve_one_two_ai_and_quoted_swarm_arguments() {
     let directory = test_directory("argv");
     let integration = generate(&directory);

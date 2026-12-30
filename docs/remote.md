@@ -9,11 +9,11 @@ between the socket and stdin/stdout.
 The relay does not parse terminal content, frames, requests, responses, or
 cancellation. It cannot mint authority or claim the SSH client's identity. The
 remote client still negotiates the daemon protocol, owns request IDs, observes
-revision/resynchronization rules, and sends cancellation frames itself. Image
-pixel bodies remain restricted to the executable-verified trusted local UI and
-its separate local content channel; public relay automation does not receive
-those bodies or turn terminal-supplied Kitty paths/SHM names into host access.
-See [images.md](images.md).
+revision/resynchronization rules, and sends cancellation frames itself. Raw
+`relay --stdio` automation never receives terminal image pixel bodies or turns
+terminal-supplied Kitty paths/SHM names into host access; for native graphical
+relay sessions (`--graphical-stdio`), SPGR v2 supports optional
+`BinaryChunks`-only remote images (see below and [images.md](images.md)).
 
 ## Security boundary
 
@@ -119,11 +119,15 @@ The native remote Window uses a distinct transport:
 /usr/bin/splinterm relay --graphical-stdio
 ```
 
-This mode is not byte-compatible with `--stdio`. It negotiates an exact bounded
-outer protocol and maps independent logical channels to independently validated
-daemon Unix connections. One local OpenSSH child therefore carries topology,
-observation, control, and pane-task connections after one authentication. It
-does not depend on OpenSSH ControlMaster or server `MaxSessions`.
+This mode is not byte-compatible with `--stdio`. It negotiates the bounded
+outer SPGR protocol (`v1..=v2` with automatic `v1` fallback for older relays)
+and maps independent logical channels to independently validated daemon Unix
+connections. One local OpenSSH child per remote profile therefore carries
+topology, pooled observation (`MAX_POOLED_SUBSCRIPTIONS = 256`), control,
+pane-task, and (on SPGR `v2`) bounded `OpenImageChannel` connections after
+one authentication. It does not depend on OpenSSH ControlMaster or server
+`MaxSessions`, and supplies OpenSSH `ServerAliveInterval=15` /
+`ServerAliveCountMax=3` alongside SPGR `v2` keepalive liveness frames.
 
 Every logical daemon connection negotiates `ClientRole::RemoteInteractive`.
 OpenSSH authenticates the human user and starts the installed graphical relay
@@ -131,11 +135,16 @@ under that remote Unix account; native remote Windows do not use automation
 policy. The daemon accepts this role only from the adjacent
 `splinterm-relay --graphical-stdio` process. It grants ordinary human terminal
 and topology authority while withholding trusted-local compositor focus and
-image content. A remote Window may force control (Ctrl+Shift+U) with a
-confirmation shown in that same Window (see below), never on the daemon host. Closing SSH or the local session
-releases connection-owned subscriptions and controllers but sends no Splint
-termination request. Raw `relay --stdio` automation remains byte-compatible and
-continues to negotiate `ClientRole::Automation` under persistent policy.
+`SealedMemfd` image transfers. On SPGR `v2`, verified outside-every-Splint
+`RemoteInteractive` relays may fetch terminal images through bounded
+`OpenImageChannel` (`MAX_IMAGE_TRANSFERS_PER_DAEMON = 4`) using
+`BinaryChunks` only, gated by `[remote] images = yes | no` (default `yes`).
+A remote Window may force control (Ctrl+Shift+U) with a confirmation shown in
+that same Window (see below), never on the daemon host. Closing SSH or the
+local session releases connection-owned subscriptions and controllers but sends
+no Splint termination request. Raw `relay --stdio` automation remains
+byte-compatible and continues to negotiate `ClientRole::Automation` under
+persistent policy.
 
 Select one profile globally to bind the complete native client lifetime to it:
 
@@ -176,10 +185,24 @@ the takeover as `forced_transfer_confirmed_in_remote_window`, and a refusal as
 `forced_transfer_refused_inside_splint`, `forced_transfer_denied_in_remote_window`,
 or `forced_transfer_unroutable`.
 
-A Window remains bound to exactly one endpoint: it binds when its terminal
-opens and never changes, and the profile list, status screen, and Dojo list
-that may come first in the same Window hold no endpoint. Local and remote
-recency files are distinct, and profile names—not remote titles or CWDs—select the namespace.
+Press `Ctrl+Shift+H` (`dojo.open-remote-tab`) to open a profile in the
+current Window. Local and remote tabs share a limit of 32, including tabs
+waiting to reconnect. Each profile has its own SSH session, consent
+responder and clipboard routing. The profile name from your local
+configuration appears in the tab strip and in the active remote header.
+Terminal titles, working directories and custom tab templates cannot
+replace that label or change which recency file the Window uses.
+
+Explorer groups connected profiles by endpoint. An action uses the profile
+and topology revision of the selected row, even when another tab is active.
+If two hosts have a Lair with the same internal ID, Explorer refuses actions
+on ambiguous rows. Use the tab for the intended profile.
+
+Per-endpoint OSC 52 clipboard access is controlled separately for remote tabs
+through `[remote] osc52 = copy | off | copy-paste` (default `copy`: remote
+programs in controlled panes may set the local clipboard, never silently read
+local clipboard contents without explicit opt-in), while local tabs continue
+using `[clipboard] osc52`.
 
 Remote creation uses the existing remote-safe launch envelope: absent CWD and
 argv cause the remote daemon to select its own home, shell, and defaults.
@@ -474,21 +497,36 @@ authority without a prompt. Policy and consent keep cooperating tools within
 what was granted and make their access visible; they do not contain a hostile
 process, which can already read the account's files and run its commands.
 
-Remote snapshots must omit image metadata. The client never opens a `.content`
-socket for a remote endpoint; unexpected remote image metadata fails the pane
-closed before any body request. `PublishGraphicalFocus` is never sent remotely.
-SSH/relay/channel loss shuts down the affected local views and drops their
-connections, releasing subscriptions and controller leases. It sends no kill,
-close, restore, or other process-lifecycle request, so daemon-owned remote
-Splints continue running.
+When `[remote] images = yes` (the default) and the remote relay negotiates SPGR
+`v2`, verified outside-every-Splint remote tabs fetch terminal image bodies over
+bounded `OpenImageChannel` streams using `BinaryChunks` only (never
+`SealedMemfd`). When `[remote] images = no` or the remote host runs an older
+SPGR `v1` relay, remote snapshots omit image metadata and no image channel is
+opened. `PublishGraphicalFocus` is never sent remotely. SSH/relay/channel loss
+never sends a kill, close, restore, or other process-lifecycle request, so
+daemon-owned remote Splints continue running.
 
-When the remote daemon is upgraded live, its logical channels end while the SSH
-session and relay stay up. The Window then shows "Reconnecting…" and opens new
-logical channels on the same session for up to about 30 seconds, as a local
-Window reconnects. Splinterm never starts OpenSSH again or re-authenticates by
-itself: when the outer SSH transport or the relay is gone, reconnection fails
-and the Window keeps its last screen with "Lost connection to splinterd —
-reopen from the launcher".
+When the remote daemon is upgraded live or the underlying SSH transport drops,
+`RemoteSession` supervises single-flight reconnection while keeping the
+affected remote tabs visible in a **"Reconnecting…"** state:
+
+- Background auto-reconnect always runs OpenSSH non-interactively
+  (`-o BatchMode=yes` with `SSH_ASKPASS` and `SSH_ASKPASS_REQUIRE` stripped) so
+  a dropped network link never spawns an unsolicited background askpass popup.
+- If non-interactive reconnection succeeds (for example via `ssh-agent` or an
+  unencrypted key), the session bumps its reconnect epoch and automatically
+  resnapshots every open tab and pane for that endpoint.
+- If reconnection fails, select the affected tab and click **Reconnect**
+  or press Enter or `r`. An explicit retry allows interactive authentication.
+  Input queued on the lost connection is discarded. Other profiles continue
+  to work while this one reconnects.
+- When a mixed local+remote Window re-execs during a local live daemon upgrade
+  ([ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md)), `WindowResumeRecord`
+  v2 preserves the remote tabs in exact order and reconnects them through the
+  same non-interactive path without terminating any remote shells. The
+  previously selected remote tab regains focus when ready unless you choose
+  a different tab. Select a tab labeled **Reconnect PROFILE** to retry a
+  failed connection before its first screen has arrived.
 
 ### Agent access prompts
 

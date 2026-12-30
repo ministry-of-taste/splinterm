@@ -1,0 +1,8 @@
+{
+  "$schema_file": "tools/jump_prompt.input.schema.json",
+  "document": {
+    "splint_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77103",
+    "direction": "previous",
+    "from_row_id": 42
+  }
+}

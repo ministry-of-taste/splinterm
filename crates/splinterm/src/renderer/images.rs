@@ -13,14 +13,66 @@ use super::{SnapshotFrame, raster::blend_premultiplied_pixel};
 pub(super) const KITTY_BACKGROUND_Z_THRESHOLD: i32 = -1_073_741_824;
 
 #[derive(Clone, Debug)]
-pub(super) struct SnapshotImage {
+pub(crate) struct SnapshotImage {
     pub(super) metadata: ImageContentMetadata,
     pub(super) placement: ImagePlacement,
     pub(super) row: u32,
     pub(super) source: ImageContentSource,
 }
 
-pub(super) fn image_tier(z_index: i32) -> u8 {
+#[allow(dead_code, reason = "read-only accessors for Wave 2G/4A GPU backend")]
+impl SnapshotImage {
+    #[must_use]
+    pub(crate) const fn metadata(&self) -> &ImageContentMetadata {
+        &self.metadata
+    }
+
+    #[must_use]
+    pub(crate) const fn placement(&self) -> &ImagePlacement {
+        &self.placement
+    }
+
+    #[must_use]
+    pub(crate) const fn row(&self) -> u32 {
+        self.row
+    }
+
+    #[must_use]
+    pub(crate) const fn tier(&self) -> u8 {
+        image_tier(self.placement.z_index)
+    }
+
+    #[must_use]
+    pub(crate) const fn content_id(&self) -> u64 {
+        self.metadata.content_id
+    }
+
+    /// Premultiplied BGRA8 image pixels from the immutable content lease.
+    #[must_use]
+    pub(crate) fn source_bytes(&self) -> &[u8] {
+        self.source.as_bytes()
+    }
+}
+
+/// Resolved destination and clip placement for one terminal image draw.
+#[allow(
+    dead_code,
+    reason = "read-only render-plan DTO for Wave 2G/4A GPU backend"
+)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct ResolvedImageDraw {
+    pub(crate) image_index: usize,
+    pub(crate) content_id: u64,
+    pub(crate) tier: u8,
+    pub(crate) z_index: i32,
+    pub(crate) source_width: u32,
+    pub(crate) source_height: u32,
+    pub(crate) source_crop: splinterm_protocol::ImagePixelRect,
+    pub(crate) destination: (i32, i32, u32, u32),
+    pub(crate) clip: Rect,
+}
+
+pub(super) const fn image_tier(z_index: i32) -> u8 {
     if z_index < KITTY_BACKGROUND_Z_THRESHOLD {
         0
     } else if z_index < 0 {
@@ -28,6 +80,111 @@ pub(super) fn image_tier(z_index: i32) -> u8 {
     } else {
         2
     }
+}
+
+#[allow(
+    dead_code,
+    reason = "read-only render-plan helper for Wave 2G/4A GPU backend"
+)]
+pub(super) fn resolve_image_draw(
+    frame: &SnapshotFrame,
+    geometry: &WindowGeometry,
+    region: Rect,
+    image_index: usize,
+    image: &SnapshotImage,
+) -> Option<ResolvedImageDraw> {
+    let grid = geometry.visible_grid_rect;
+    let clip_left = region.x.max(grid.x);
+    let clip_top = region.y.max(grid.y);
+    let clip_right = region
+        .x
+        .saturating_add(region.width)
+        .min(grid.x.saturating_add(grid.width));
+    let clip_bottom = region
+        .y
+        .saturating_add(region.height)
+        .min(grid.y.saturating_add(grid.height));
+    if clip_left >= clip_right || clip_top >= clip_bottom {
+        return None;
+    }
+    let (anchor_x, anchor_y, cell_width, cell_height) = frame.cell_rect(
+        geometry,
+        u32::try_from(image.placement.column).unwrap_or(u32::MAX),
+        image.row,
+    )?;
+    let cell_destination = u32::try_from(image.placement.destination_columns)
+        .ok()
+        .and_then(|columns| columns.checked_mul(cell_width))
+        .zip(
+            u32::try_from(image.placement.destination_rows)
+                .ok()
+                .and_then(|rows| rows.checked_mul(cell_height)),
+        );
+    let (destination_width, destination_height) =
+        if image.metadata.source_format == splinterm_protocol::ImageSourceFormat::Sixel {
+            image
+                .placement
+                .source_cell_size
+                .and_then(|source_cell| {
+                    let width = u64::from(image.placement.source.width)
+                        .checked_mul(u64::from(cell_width))?
+                        .div_ceil(u64::from(source_cell.width));
+                    let height = u64::from(image.placement.source.height)
+                        .checked_mul(u64::from(cell_height))?
+                        .div_ceil(u64::from(source_cell.height));
+                    Some((u32::try_from(width).ok()?, u32::try_from(height).ok()?))
+                })
+                .or(cell_destination)?
+        } else {
+            cell_destination?
+        };
+    if destination_width == 0 || destination_height == 0 {
+        return None;
+    }
+    let destination_x = i64::from(anchor_x)
+        + scaled_image_offset(
+            image.placement.x_offset,
+            cell_width,
+            image.placement.source_cell_size.map(|size| size.width),
+        );
+    let destination_y = i64::from(anchor_y)
+        + scaled_image_offset(
+            image.placement.y_offset,
+            cell_height,
+            image.placement.source_cell_size.map(|size| size.height),
+        );
+    let left = destination_x.max(i64::from(clip_left));
+    let top = destination_y.max(i64::from(clip_top));
+    let right = destination_x
+        .saturating_add(i64::from(destination_width))
+        .min(i64::from(clip_right));
+    let bottom = destination_y
+        .saturating_add(i64::from(destination_height))
+        .min(i64::from(clip_bottom));
+    if left >= right || top >= bottom {
+        return None;
+    }
+    Some(ResolvedImageDraw {
+        image_index,
+        content_id: image.metadata.content_id,
+        tier: image_tier(image.placement.z_index),
+        z_index: image.placement.z_index,
+        source_width: image.metadata.width,
+        source_height: image.metadata.height,
+        source_crop: image.placement.source,
+        destination: (
+            i32::try_from(destination_x).ok()?,
+            i32::try_from(destination_y).ok()?,
+            destination_width,
+            destination_height,
+        ),
+        clip: Rect {
+            x: clip_left,
+            y: clip_top,
+            width: clip_right - clip_left,
+            height: clip_bottom - clip_top,
+        },
+    })
 }
 
 pub(super) fn compare_snapshot_images(

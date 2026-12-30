@@ -646,10 +646,12 @@ pub(crate) fn window_dojos(
         .lairs()
         .flat_map(|lair| lair.dojos.iter().map(move |dojo| (lair.id, dojo)))
         .filter(|(_, dojo)| {
-            splints
-                .iter()
-                .any(|&splint_id| dojo.root.find_splint(splint_id).is_some())
-                && !dojo.name.is_empty()
+            splints.iter().any(|&splint_id| {
+                dojo.root.find_splint(splint_id).is_some()
+                    || topology
+                        .find_floating_splint(splint_id)
+                        .is_some_and(|(dojo_id, _)| dojo_id == dojo.id)
+            }) && !dojo.name.is_empty()
                 && dojo.name.len() <= MAX_HANDOFF_DOJO_NAME_BYTES
                 && dojo.name.trim() == dojo.name
         })

@@ -1,0 +1,22 @@
+{
+  "$schema_file": "tools/break_splint_to_dojo.output.schema.json",
+  "document": {
+    "schema": "splinterm.mcp.v2",
+    "tool": "splinterm.break_splint_to_dojo",
+    "ok": true,
+    "resource": {
+      "kind": "splint",
+      "lair_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77101",
+      "dojo_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77109",
+      "splint_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77103",
+      "incarnation": 2,
+      "topology_revision": 8
+    },
+    "data": {
+      "committed": true,
+      "dojo_id": "018f4d8c-2a18-4b31-8c2f-9e7c5de77109"
+    },
+    "truncated": false,
+    "content_trust": "trusted_metadata"
+  }
+}

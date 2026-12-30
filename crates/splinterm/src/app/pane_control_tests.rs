@@ -483,6 +483,8 @@ async fn history_pages_are_reread_at_a_newer_revision_of_the_same_generation() {
         row_id: Some(row_id),
         linebreak: true,
         cells: Vec::new(),
+        prompt_mark: None,
+        hyperlinks: Vec::new(),
     };
     let (result, updates, resyncs) = run_case(
         id,
@@ -510,6 +512,7 @@ async fn history_pages_are_reread_at_a_newer_revision_of_the_same_generation() {
                         newest_available_row_id: Some(120),
                         rows: vec![row(97), row(98), row(99)],
                         has_older: false,
+                        hyperlinks: Vec::new(),
                     },
                 }),
             ),
@@ -556,6 +559,7 @@ async fn an_empty_history_batch_still_reaches_the_frontend() {
                         newest_available_row_id: Some(120),
                         rows: Vec::new(),
                         has_older: false,
+                        hyperlinks: Vec::new(),
                     },
                 }),
             ),
@@ -723,6 +727,37 @@ fn controlled_input(id: SplintId, bytes: &[u8], focus_report: bool) -> Request {
         bytes: bytes.to_vec(),
         focus_report,
     }
+}
+
+#[tokio::test]
+async fn synchronized_input_never_acquires_control_after_a_queued_release() {
+    let id = SplintId::new();
+    let (result, updates, _) = run_case(
+        id,
+        true,
+        vec![
+            WindowCommand::SynchronizedInput(b"before".to_vec()),
+            WindowCommand::ReleaseControl,
+            WindowCommand::SynchronizedInput(b"after".to_vec()),
+        ],
+        vec![
+            (
+                controlled_input(id, b"before", false),
+                Ok(input_acknowledged(id)),
+            ),
+            (
+                Request::ReleaseControl { controller_id: 1 },
+                Ok(Response::Acknowledged),
+            ),
+        ],
+    )
+    .await;
+    result.unwrap();
+    assert!(
+        updates
+            .iter()
+            .any(|update| matches!(update, WindowUpdate::InputDropped))
+    );
 }
 
 #[tokio::test]
@@ -1003,6 +1038,7 @@ fn handoff_pause_drops_input_resize_and_transfer_but_not_reads_or_releases() {
     };
     for paused in [
         WindowCommand::Input(b"x".to_vec()),
+        WindowCommand::SynchronizedInput(b"y".to_vec()),
         WindowCommand::FocusReport(true),
         resize,
         prepare,
@@ -1456,6 +1492,8 @@ fn stream_snapshot(splint_id: SplintId, revision: u64) -> TerminalSnapshot {
             row_id: Some(1),
             linebreak: true,
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         }],
         history_generation: 1,
         oldest_available_scrollback_row_id: None,
@@ -1466,6 +1504,10 @@ fn stream_snapshot(splint_id: SplintId, revision: u64) -> TerminalSnapshot {
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 
@@ -1489,6 +1531,10 @@ fn update_event(subscription_id: u64, sequence: u64, base_revision: u64) -> Serv
                 row_count: None,
                 scrollback: None,
                 images: None,
+                prompt_state: None,
+                cwd: None,
+                progress: None,
+                hyperlinks: None,
             },
         },
     }
@@ -1535,6 +1581,8 @@ fn stream_pane(
         splint_id,
         incarnation: 7,
         image_transport: ImageTransport::Unavailable,
+        factory: None,
+        notifications: None,
         image_cache: SharedImageContentCache::default(),
         cancellation: cancellation.clone(),
         detach_on_cancel: Arc::new(AtomicBool::new(false)),
@@ -1957,6 +2005,7 @@ fn live_splint(splint_id: SplintId, live_incarnation: Option<u64>) -> Response {
             agent_status: None,
             foreground_app: None,
         },
+        floating: None,
     }
 }
 
@@ -2072,6 +2121,7 @@ async fn reattachment_follows_the_first_attachment_and_stops_when_the_splint_cha
                     splint_id: id,
                     incarnation: Some(7),
                     scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
+                    omit_images: false,
                 },
                 Ok(Response::Attached {
                     subscription_id: 3,
@@ -2110,6 +2160,7 @@ async fn serve_while_the_window_is_away(
                 splint_id,
                 incarnation: Some(7),
                 scrollback_rows: splinterm_protocol::MAX_SNAPSHOT_SCROLLBACK_ROWS,
+                omit_images: false,
             },
             Response::Attached {
                 subscription_id: 2,
@@ -3172,7 +3223,10 @@ async fn a_pane_hands_osc52_requests_to_its_window_and_answers_every_query() {
         cancellation.clone(),
     ));
     let request = next_osc52_request(&hub, &mut taken).await;
-    let Osc52Request::Set { selection, text } = request else {
+    let Osc52Request::Set {
+        selection, text, ..
+    } = request
+    else {
         panic!("the set comes first");
     };
     assert_eq!(selection, ClipboardSelection::Clipboard);
@@ -3180,7 +3234,10 @@ async fn a_pane_hands_osc52_requests_to_its_window_and_answers_every_query() {
     // The Window answers one query, drops the next, and never answers the
     // third.
     let request = next_osc52_request(&hub, &mut taken).await;
-    let Osc52Request::Query { selection, answer } = request else {
+    let Osc52Request::Query {
+        selection, answer, ..
+    } = request
+    else {
         panic!("a query follows");
     };
     assert_eq!(selection, ClipboardSelection::Primary);

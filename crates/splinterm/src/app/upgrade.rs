@@ -24,10 +24,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use splinterm::automation::{
     Connection, DaemonHandoffOutcome, HandoffDecision, HandoffDecisionPrompt, protocol_error,
+    socket_path,
 };
 use splinterm_protocol::{
     ErrorCode, HandoffBlockingReason, HandoffBuildProvenance, HandoffReport,
@@ -96,8 +97,79 @@ impl UpgradeExit {
     }
 }
 
+// Only the human upgrade command uses these internal modes. They never
+// grant authority. Every invocation makes its own trusted Hello.
+const NIX_STAGE: &str = "SPLINTERM_INTERNAL_NIX_UPGRADE_STAGE";
+
+async fn upgrade_socket() -> Result<(tokio::net::UnixStream, Option<u32>)> {
+    let path = socket_path()?;
+    let stream = tokio::net::UnixStream::connect(&path)
+        .await
+        .with_context(|| format!("cannot connect to splinterd at {}", path.display()))?;
+    let pid = stream
+        .peer_cred()
+        .ok()
+        .filter(|cred| cred.uid() == rustix::process::geteuid().as_raw())
+        .and_then(|cred| cred.pid())
+        .and_then(|pid| u32::try_from(pid).ok())
+        .filter(|pid| *pid != 0);
+    Ok((stream, pid))
+}
+
+async fn generation_client(pid: Option<u32>) -> Option<std::path::PathBuf> {
+    let pid = pid?;
+    tokio::task::spawn_blocking(move || splinterd::handoff_coordinator::nix_upgrade_client(pid))
+        .await
+        .ok()
+        .flatten()
+}
+
+type Confirmation = (HandoffReport, Option<DaemonProcess>);
+
+async fn read_confirmation() -> Result<Confirmation> {
+    let (stream, pid) = upgrade_socket().await?;
+    let mut connection = match Connection::connect_trusted_ui_stream(stream).await {
+        Ok(connection) => connection,
+        Err(error) if is_unauthorized(&error) => {
+            // A successful profile handoff replaces the trusted sibling. Let
+            // that new sibling read just the report over its own connection.
+            let Some(client) = generation_client(pid).await else {
+                return Err(error);
+            };
+            let output = tokio::process::Command::new(client)
+                .arg("upgrade")
+                .env(NIX_STAGE, "report")
+                .kill_on_drop(true)
+                .output()
+                .await?;
+            if !output.status.success() {
+                return Err(error);
+            }
+            let (report, process): Confirmation = serde_json::from_slice(&output.stdout)?;
+            report.validate().map_err(|e| anyhow::anyhow!(e.message))?;
+            anyhow::ensure!(
+                process.is_some_and(|p| Some(p.pid) == pid),
+                "daemon changed during confirmation"
+            );
+            return Ok((report, process));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((
+        connection.daemon_handoff_report().await?,
+        daemon_process(&connection),
+    ))
+}
+
 /// Runs `splinterm upgrade [--now]` and exits with its [`UpgradeExit`].
 pub(in crate::app) async fn run(now: bool) -> Result<()> {
+    if std::env::var_os(NIX_STAGE).as_deref() == Some(std::ffi::OsStr::new("report")) {
+        anyhow::ensure!(!now, "confirmation cannot initiate an upgrade");
+        let mut connection = Connection::connect().await?;
+        let report = connection.daemon_handoff_report().await?;
+        serde_json::to_writer(io::stdout().lock(), &(report, daemon_process(&connection)))?;
+        return Ok(());
+    }
     let exit = run_upgrade(now).await?;
     io::stdout().flush().ok();
     if exit != UpgradeExit::Success {
@@ -109,9 +181,23 @@ pub(in crate::app) async fn run(now: bool) -> Result<()> {
 async fn run_upgrade(now: bool) -> Result<UpgradeExit> {
     // The daemon checks this client at `Hello`, so a stale or untrusted
     // binary is refused here, before any request.
-    let mut connection = match Connection::connect().await {
+    let (stream, pid) = upgrade_socket().await?;
+    let mut connection = match Connection::connect_trusted_ui_stream(stream).await {
         Ok(connection) => connection,
         Err(error) if is_unauthorized(&error) => {
+            // After a Nix profile switch, only the old generation's client
+            // can initiate. Retry once, before sending any mutation.
+            if std::env::var_os(NIX_STAGE).is_none()
+                && let Some(client) = generation_client(pid).await
+            {
+                let mut command = tokio::process::Command::new(client);
+                command.arg("upgrade").env(NIX_STAGE, "initiate");
+                if now {
+                    command.arg("--now");
+                }
+                let status = command.kill_on_drop(true).status().await?;
+                std::process::exit(status.code().unwrap_or(UpgradeExit::Error.code()));
+            }
             for line in untrusted_client_lines() {
                 eprintln!("{line}");
             }
@@ -269,7 +355,7 @@ pub(in crate::app) fn reason_line(
             )
         }
         HandoffBlockingReason::NotPackaged => "The running daemon is not an installed package build, so there is no installed build to hand off to and no rollback.".to_owned(),
-        HandoffBlockingReason::RollbackUnavailable => "The running daemon has no rollback copy, so a failed upgrade could not roll back. Either it could not keep one, or it was itself started by a live upgrade or a rollback, which needs a restart before another live upgrade.".to_owned(),
+        HandoffBlockingReason::RollbackUnavailable => "The running daemon has no rollback copy, so a failed upgrade could not roll back. The daemon could not retain a verified executable pair. Restart it before attempting another live upgrade.".to_owned(),
         HandoffBlockingReason::Unsupported if provenance == HandoffBuildProvenance::NixStore => {
             "Live upgrade is not supported for Nix installations.".to_owned()
         }
@@ -458,7 +544,7 @@ pub(in crate::app) fn dropped_terminals_line(
 /// One daemon process: its PID from `SO_PEERCRED` and its start time from
 /// `/proc/<pid>/stat`. An in-place handoff and a rollback both `execve` in the
 /// same process, so both stay the same; a restart is a new process.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(in crate::app) struct DaemonProcess {
     pub(in crate::app) pid: u32,
     pub(in crate::app) start_time: u64,
@@ -479,11 +565,7 @@ async fn confirm_handoff(previous: &HandoffReport, process: Option<DaemonProcess
         let remaining = CONFIRMATION_WINDOW.saturating_sub(started.elapsed());
         // A daemon still adopting holds connections in the listen backlog,
         // so the handshake itself is bounded by what is left of the window.
-        let attempt = tokio::time::timeout(remaining, async {
-            let mut connection = Connection::connect().await?;
-            let report = connection.daemon_handoff_report().await?;
-            anyhow::Ok((report, daemon_process(&connection)))
-        });
+        let attempt = tokio::time::timeout(remaining, read_confirmation());
         match attempt.await {
             Ok(Ok(current)) => break Some(current),
             // A daemon that refuses this client keeps refusing it, so

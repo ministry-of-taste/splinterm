@@ -1,10 +1,10 @@
 # Maintainer: OldJobobo
 pkgbase=splinterm
 pkgname=('splinterm' 'splinterm-mcp')
-pkgver=0.3.0
-_build_version=0.3.0
+pkgver=0.4.0
+_build_version=0.4.0
 pkgrel=1
-arch=('x86_64')
+arch=('x86_64' 'aarch64')
 # Rust's linker needs native QuickJS objects. Disable makepkg's GCC LTO.
 options=('!strip' '!lto')
 url='https://github.com/ministry-of-taste/splinterm'
@@ -97,6 +97,7 @@ package_splinterm() {
     --commit "$SPLINTERM_BUILD_COMMIT" \
     --provenance "$SPLINTERM_BUILD_PROVENANCE" \
     --version "$_build_version" \
+    --architecture "$CARCH" \
     --daemon "$pkgdir/usr/bin/splinterd" \
     --client "$pkgdir/usr/bin/splinterm" \
     --output "$pkgdir/usr/share/splinterm/package-provenance-v1.json"

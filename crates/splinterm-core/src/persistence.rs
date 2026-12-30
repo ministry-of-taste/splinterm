@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     path::Component,
 };
 
@@ -8,8 +8,8 @@ use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    Dojo, DojoId, Lair, LairId, LairLifetime, LairRetention, LayoutNode, SplintId, SplintState,
-    Topology, TopologyRevision,
+    Dojo, DojoId, FloatingSplint, Lair, LairId, LairLifetime, LairRetention, LayoutNode, Splint,
+    SplintId, SplintState, Topology, TopologyRevision,
 };
 
 const LEGACY_LAIR_SCHEMA_VERSION: u32 = 2;
@@ -21,6 +21,8 @@ pub const TOPOLOGY_SCHEMA_VERSION: u32 = 5;
 pub const MAX_TOPOLOGY_DOCUMENT_BYTES: usize = 1024 * 1024;
 /// A single Dojo must fit in the live process budget when restored.
 pub const MAX_SPLINTS_PER_DOJO: usize = 256;
+/// Strict per-Dojo cap on floating / scratchpad Splints.
+pub const MAX_FLOATING_SPLINTS_PER_DOJO: usize = 8;
 pub const MAX_LAYOUT_DEPTH: usize = 32;
 const MAX_NAME_BYTES: usize = 128;
 const MAX_ARGUMENTS: usize = 64;
@@ -34,6 +36,8 @@ pub struct TopologyDocument {
     schema_version: u32,
     revision: TopologyRevision,
     lairs: Vec<Lair>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    floating: BTreeMap<DojoId, Vec<FloatingSplint>>,
 }
 
 #[derive(Deserialize)]
@@ -79,6 +83,7 @@ impl LegacyTopologyDocumentV3 {
             schema_version: TOPOLOGY_SCHEMA_VERSION,
             revision: self.revision,
             lairs,
+            floating: BTreeMap::new(),
         })
     }
 }
@@ -99,6 +104,7 @@ impl LegacyTopologyDocumentV4 {
             schema_version: TOPOLOGY_SCHEMA_VERSION,
             revision: self.revision,
             lairs: self.lairs,
+            floating: BTreeMap::new(),
         })
     }
 }
@@ -157,6 +163,7 @@ impl LegacyLairDocumentV2 {
             schema_version: TOPOLOGY_SCHEMA_VERSION,
             revision: self.revision,
             lairs,
+            floating: BTreeMap::new(),
         })
     }
 }
@@ -208,15 +215,29 @@ impl TopologyDocument {
             .filter(|lair| lair.lifetime.is_persistent())
             .cloned()
             .collect();
+        let mut persistent_dojos = HashSet::new();
         for lair in &mut lairs {
             for dojo in &mut lair.dojos {
+                persistent_dojos.insert(dojo.id);
                 mark_tree_restorable(&mut dojo.root);
             }
+        }
+        let mut floating = BTreeMap::new();
+        for (&dojo_id, entries) in &topology.floating {
+            if !persistent_dojos.contains(&dojo_id) || entries.is_empty() {
+                continue;
+            }
+            let mut restorable = entries.clone();
+            for entry in &mut restorable {
+                mark_splint_restorable(&mut entry.splint);
+            }
+            floating.insert(dojo_id, restorable);
         }
         let document = Self {
             schema_version: TOPOLOGY_SCHEMA_VERSION,
             revision: topology.revision,
             lairs,
+            floating,
         };
         document.validate()?;
         Ok(document)
@@ -240,6 +261,14 @@ impl TopologyDocument {
                 .iter_mut()
                 .flat_map(|lair| &mut lair.dojos)
                 .find_map(|dojo| dojo.root.find_splint_mut(id))
+                .or_else(|| {
+                    document
+                        .floating
+                        .values_mut()
+                        .flat_map(|entries| entries.iter_mut())
+                        .find(|entry| entry.splint.id == id)
+                        .map(|entry| &mut entry.splint)
+                })
             {
                 pane.last_incarnation = Some(u64::MAX);
                 pane.state = SplintState::Exited(i32::MIN);
@@ -315,18 +344,19 @@ impl TopologyDocument {
     /// Returns an error if this document has become invalid.
     pub fn into_topology(self) -> Result<Topology, PersistenceError> {
         self.validate()?;
+        let revision = self.revision;
+        let mut floating = self.floating;
+        let lairs = lair_map(self.lairs);
+        let retained_dojos: HashSet<DojoId> = lairs
+            .values()
+            .flat_map(|lair| lair.dojos.iter().map(|dojo| dojo.id))
+            .collect();
+        floating.retain(|dojo_id, entries| retained_dojos.contains(dojo_id) && !entries.is_empty());
         Ok(Topology {
-            revision: self.revision,
-            lairs: self.lair_map(),
+            revision,
+            lairs,
+            floating,
         })
-    }
-
-    fn lair_map(self) -> BTreeMap<LairId, Lair> {
-        self.lairs
-            .into_iter()
-            .filter(|lair| lair.lifetime.is_persistent())
-            .map(|lair| (lair.id, lair))
-            .collect()
     }
 
     fn validate(&self) -> Result<(), PersistenceError> {
@@ -335,7 +365,7 @@ impl TopologyDocument {
         }
         let mut lair_ids = HashSet::new();
         let mut lair_names = HashSet::new();
-        let mut dojo_ids = HashSet::new();
+        let mut dojo_splint_counts = HashMap::new();
         let mut splint_ids = HashSet::new();
         for lair in &self.lairs {
             validate_name(&lair.name, "Lair name")?;
@@ -355,7 +385,7 @@ impl TopologyDocument {
             }
             for dojo in &lair.dojos {
                 validate_name(&dojo.name, "Dojo name")?;
-                if !dojo_ids.insert(dojo.id) {
+                if dojo_splint_counts.contains_key(&dojo.id) {
                     return Err(PersistenceError::DuplicateId("Dojo"));
                 }
                 if dojo.root.find_splint(dojo.default_focus).is_none() {
@@ -363,24 +393,72 @@ impl TopologyDocument {
                 }
                 let mut splint_count = 0;
                 validate_tree(&dojo.root, 1, &mut splint_count, &mut splint_ids)?;
+                dojo_splint_counts.insert(dojo.id, splint_count);
+            }
+        }
+        for (&dojo_id, entries) in &self.floating {
+            let Some(splint_count) = dojo_splint_counts.get_mut(&dojo_id) else {
+                return Err(PersistenceError::OrphanFloatingDojo);
+            };
+            if entries.len() > MAX_FLOATING_SPLINTS_PER_DOJO {
+                return Err(PersistenceError::CollectionTooLarge("floating Splints"));
+            }
+            for entry in entries {
+                *splint_count += 1;
+                if *splint_count > MAX_SPLINTS_PER_DOJO {
+                    return Err(PersistenceError::CollectionTooLarge("Splints"));
+                }
+                validate_splint(&entry.splint, &mut splint_ids)?;
             }
         }
         Ok(())
     }
 }
 
+fn lair_map(lairs: Vec<Lair>) -> BTreeMap<LairId, Lair> {
+    lairs
+        .into_iter()
+        .filter(|lair| lair.lifetime.is_persistent())
+        .map(|lair| (lair.id, lair))
+        .collect()
+}
+
+fn mark_splint_restorable(splint: &mut Splint) {
+    if !matches!(splint.state, SplintState::Exited(_)) {
+        splint.state = SplintState::Exited(0);
+    }
+}
+
 fn mark_tree_restorable(node: &mut LayoutNode) {
     match node {
-        LayoutNode::Leaf(splint) => {
-            if !matches!(splint.state, SplintState::Exited(_)) {
-                splint.state = SplintState::Exited(0);
-            }
-        }
+        LayoutNode::Leaf(splint) => mark_splint_restorable(splint),
         LayoutNode::Branch { first, second, .. } => {
             mark_tree_restorable(first);
             mark_tree_restorable(second);
         }
     }
+}
+
+fn validate_splint(splint: &Splint, ids: &mut HashSet<SplintId>) -> Result<(), PersistenceError> {
+    if !ids.insert(splint.id) {
+        return Err(PersistenceError::DuplicateId("Splint"));
+    }
+    validate_name(&splint.title, "Splint title")?;
+    validate_cwd(&splint.cwd)?;
+    validate_command(&splint.command)?;
+    if splint.launch.shell.as_ref().is_some_and(|shell| {
+        shell.is_empty() || shell.len() > MAX_ARGUMENT_BYTES || shell.as_bytes().contains(&0)
+    }) || splint.launch.scrollback_lines > 1_000_000
+        || !(1..=4096).contains(&splint.launch.columns)
+        || !(1..=4096).contains(&splint.launch.rows)
+        || splint.last_incarnation == Some(0)
+    {
+        return Err(PersistenceError::InvalidLaunchMetadata);
+    }
+    if !matches!(splint.state, SplintState::Exited(_)) {
+        return Err(PersistenceError::LiveProcessState);
+    }
+    Ok(())
 }
 
 fn validate_tree(
@@ -398,26 +476,7 @@ fn validate_tree(
             if *count > MAX_SPLINTS_PER_DOJO {
                 return Err(PersistenceError::CollectionTooLarge("Splints"));
             }
-            if !ids.insert(splint.id) {
-                return Err(PersistenceError::DuplicateId("Splint"));
-            }
-            validate_name(&splint.title, "Splint title")?;
-            validate_cwd(&splint.cwd)?;
-            validate_command(&splint.command)?;
-            if splint.launch.shell.as_ref().is_some_and(|shell| {
-                shell.is_empty()
-                    || shell.len() > MAX_ARGUMENT_BYTES
-                    || shell.as_bytes().contains(&0)
-            }) || splint.launch.scrollback_lines > 1_000_000
-                || !(1..=4096).contains(&splint.launch.columns)
-                || !(1..=4096).contains(&splint.launch.rows)
-                || splint.last_incarnation == Some(0)
-            {
-                return Err(PersistenceError::InvalidLaunchMetadata);
-            }
-            if !matches!(splint.state, SplintState::Exited(_)) {
-                return Err(PersistenceError::LiveProcessState);
-            }
+            validate_splint(splint, ids)?;
         }
         LayoutNode::Branch { first, second, .. } => {
             validate_tree(first, depth + 1, count, ids)?;
@@ -492,6 +551,8 @@ pub enum PersistenceError {
     LiveProcessState,
     #[error("metadata contains an invalid Lair lifecycle")]
     InvalidLairLifecycle,
+    #[error("metadata contains floating Splints for an unknown Dojo")]
+    OrphanFloatingDojo,
 }
 
 #[cfg(test)]
@@ -986,6 +1047,144 @@ mod tests {
         assert_eq!(
             TopologyDocument::decode(&vec![b' '; MAX_TOPOLOGY_DOCUMENT_BYTES + 1]),
             Err(PersistenceError::DocumentTooLarge)
+        );
+    }
+
+    #[test]
+    fn floating_splints_round_trip_and_preserve_0_3_0_compatibility() {
+        // 0.3.0 snapshot without `floating` field decodes cleanly and re-encodes without it.
+        let legacy_0_3 = valid_v3_document();
+        let decoded = decode(&legacy_0_3).unwrap();
+        let encoded_value: Value = serde_json::from_slice(&decoded.encode().unwrap()).unwrap();
+        assert!(encoded_value.get("floating").is_none());
+        let restored = decoded.into_topology().unwrap();
+        assert_eq!(restored.floating_splints(DOJO_ID.parse().unwrap()).len(), 0);
+
+        // Live persistent + transient Lairs with floating Splints serialize only persistent
+        // entries marked Exited(0) and round-trip cleanly.
+        let mut topology = Topology::new();
+        let lair_id = topology.create_lair("main", "/tmp".into()).unwrap().id;
+        let dojo_id = topology.find_lair(lair_id).unwrap().dojos[0].id;
+        let mut scratch = Splint::shell("/var/tmp".into());
+        scratch.title = "scratchpad".into();
+        scratch.title_set = true;
+        scratch.last_incarnation = Some(12);
+        scratch.state = SplintState::Running;
+        let scratch_id = scratch.id;
+        let rect = crate::FloatingRect::new(120, 80, 760, 640).unwrap();
+        topology
+            .add_floating_splint_at(topology.revision(), dojo_id, scratch, true, rect)
+            .unwrap();
+
+        let transient = Lair::transient("temp", "/tmp".into());
+        let transient_dojo = transient.dojos[0].id;
+        topology
+            .insert_lair_at(topology.revision(), transient)
+            .unwrap();
+        let transient_float = Splint::shell("/tmp".into());
+        let transient_float_id = transient_float.id;
+        topology
+            .add_floating_splint_at(
+                topology.revision(),
+                transient_dojo,
+                transient_float,
+                false,
+                crate::FloatingRect::default(),
+            )
+            .unwrap();
+
+        // check_launch_capacity accounts for pending floating Splints too.
+        TopologyDocument::check_launch_capacity(&topology, [scratch_id]).unwrap();
+
+        let encoded = TopologyDocument::from_topology(&topology)
+            .unwrap()
+            .encode()
+            .unwrap();
+        let restored = TopologyDocument::decode(&encoded)
+            .unwrap()
+            .into_topology()
+            .unwrap();
+        assert!(restored.find_splint(transient_float_id).is_none());
+        let entries = restored.floating_splints(dojo_id);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].splint.id, scratch_id);
+        assert_eq!(entries[0].splint.title, "scratchpad");
+        assert_eq!(entries[0].splint.last_incarnation, Some(12));
+        assert_eq!(entries[0].splint.state, SplintState::Exited(0));
+        assert!(entries[0].visible);
+        assert_eq!(entries[0].rect, rect);
+    }
+
+    #[test]
+    fn rejects_invalid_orphan_excessive_and_duplicate_floating_metadata() {
+        let floating_entry = |id: &str, state: Value, width: u16| {
+            json!({
+                "splint": {
+                    "id": id,
+                    "title": "scratch",
+                    "cwd": "/tmp",
+                    "command": [],
+                    "state": state
+                },
+                "visible": true,
+                "rect": {"x": 100, "y": 100, "width": width, "height": 500}
+            })
+        };
+
+        // Orphan DojoId rejected.
+        let mut orphan = valid_v3_document();
+        orphan["floating"] = json!({
+            Uuid::new_v4().to_string(): [floating_entry(SECOND_SPLINT_ID, json!({"Exited": 0}), 500)]
+        });
+        assert_eq!(decode(&orphan), Err(PersistenceError::OrphanFloatingDojo));
+
+        // Duplicate SplintId colliding with tiled Splint rejected.
+        let mut dup = valid_v3_document();
+        dup["floating"] = json!({
+            DOJO_ID: [floating_entry(SPLINT_ID, json!({"Exited": 0}), 500)]
+        });
+        assert_eq!(decode(&dup), Err(PersistenceError::DuplicateId("Splint")));
+
+        // Live floating Splint rejected.
+        let mut live = valid_v3_document();
+        live["floating"] = json!({
+            DOJO_ID: [floating_entry(SECOND_SPLINT_ID, json!("Running"), 500)]
+        });
+        assert_eq!(decode(&live), Err(PersistenceError::LiveProcessState));
+
+        // Invalid floating rect rejected at decode time.
+        let mut bad_rect = valid_v3_document();
+        bad_rect["floating"] = json!({
+            DOJO_ID: [floating_entry(SECOND_SPLINT_ID, json!({"Exited": 0}), 950)]
+        });
+        assert!(matches!(
+            decode(&bad_rect),
+            Err(PersistenceError::Decode(_))
+        ));
+
+        // Exceeding MAX_FLOATING_SPLINTS_PER_DOJO rejected.
+        let mut too_many = valid_v3_document();
+        let entries: Vec<Value> = (0..=MAX_FLOATING_SPLINTS_PER_DOJO)
+            .map(|_| floating_entry(&Uuid::new_v4().to_string(), json!({"Exited": 0}), 500))
+            .collect();
+        too_many["floating"] = json!({ DOJO_ID: entries });
+        assert_eq!(
+            decode(&too_many),
+            Err(PersistenceError::CollectionTooLarge("floating Splints"))
+        );
+
+        // Explicitly tagged transient Lair with floating Splints discards both on restore.
+        let mut transient_doc = valid_v3_document();
+        transient_doc["lairs"][0]["lifetime"] = json!("transient");
+        transient_doc["floating"] = json!({
+            DOJO_ID: [floating_entry(SECOND_SPLINT_ID, json!({"Exited": 0}), 500)]
+        });
+        let restored = decode(&transient_doc).unwrap().into_topology().unwrap();
+        assert_eq!(restored.lairs().count(), 0);
+        assert!(
+            restored
+                .find_splint(SECOND_SPLINT_ID.parse().unwrap())
+                .is_none()
         );
     }
 }

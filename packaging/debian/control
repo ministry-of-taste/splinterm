@@ -1,0 +1,63 @@
+Source: splinterm
+Section: x11
+Priority: optional
+Maintainer: OldJobobo <maintainers@splinterm.invalid>
+Build-Depends:
+ debhelper-compat (= 13),
+ appstream,
+ cargo (>= 1.88),
+ desktop-file-utils,
+ libfontconfig-dev,
+ libfreetype-dev,
+ libpixman-1-dev,
+ libwayland-dev,
+ libxkbcommon-dev,
+ pkg-config,
+ python3,
+ rustc (>= 1.88),
+Standards-Version: 4.7.0
+Homepage: https://github.com/ministry-of-taste/splinterm
+Vcs-Browser: https://github.com/ministry-of-taste/splinterm
+Vcs-Git: https://github.com/ministry-of-taste/splinterm.git
+Rules-Requires-Root: no
+
+Package: splinterm
+Architecture: amd64 arm64
+Depends:
+ ${misc:Depends},
+ ${shlibs:Depends},
+ fontconfig,
+ hicolor-icon-theme,
+ python3,
+ util-linux,
+Recommends:
+ fonts-noto-cjk,
+ fonts-noto-color-emoji,
+ libegl1,
+ libvulkan1,
+ openssh-client,
+ systemd,
+ xdg-utils,
+Suggests:
+ splinterm-mcp (= ${binary:Version}),
+ xdg-terminal-exec,
+Description: Persistent Wayland terminal for humans and bounded automation
+ Splinterm is a native Wayland terminal paired with a persistent headless
+ session daemon (splinterd) and SSH relay (splinterm-relay). It keeps shells,
+ pane layouts, and scrollback alive across window restarts and supports
+ explicitly policy-scoped automation.
+ .
+ Installing this package never modifies user home directories, never enables or
+ restarts user systemd services, and never alters desktop default-terminal
+ settings.
+
+Package: splinterm-mcp
+Architecture: amd64 arm64
+Depends:
+ splinterm (= ${binary:Version}),
+ ${misc:Depends},
+ ${shlibs:Depends},
+Description: Policy-scoped MCP stdio adapter for Splinterm
+ Optional Model Context Protocol (MCP) stdio adapter for Splinterm. It is
+ packaged separately so installations remain opt-in, and it fails closed until
+ explicitly authorized in the user's Splinterm policy file.

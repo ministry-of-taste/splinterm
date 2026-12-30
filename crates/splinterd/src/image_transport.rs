@@ -9,7 +9,7 @@ use rustix::{
 };
 use splinterm_core::SplintId;
 use splinterm_protocol::{
-    IMAGE_TRANSFER_TOKEN_BYTES, IMAGE_TRANSFER_TOKEN_TTL_MILLIS, ImageContentRequest,
+    ClientRole, IMAGE_TRANSFER_TOKEN_BYTES, IMAGE_TRANSFER_TOKEN_TTL_MILLIS, ImageContentRequest,
     ImageContentTransfer, ImageTransferMode, MAX_IMAGE_TRANSFERS_PER_DAEMON,
     MAX_IMAGE_TRANSFERS_PER_SPLINT,
 };
@@ -88,8 +88,25 @@ impl TransferAdmission {
         content: ImageContent,
         now: Instant,
     ) -> Result<ImageContentTransfer, TransferAdmissionError> {
+        self.mint_for_role(ClientRole::TrustedUi, peer, request, content, now)
+    }
+
+    /// Mints one short-lived token enforcing role-scoped transfer modes:
+    /// `RemoteInteractive` connections may only use `BinaryChunks` (never `SealedMemfd`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an identity, capacity, or randomness error without retaining a token.
+    pub fn mint_for_role(
+        &mut self,
+        role: ClientRole,
+        peer: TransferPeer,
+        request: &ImageContentRequest,
+        content: ImageContent,
+        now: Instant,
+    ) -> Result<ImageContentTransfer, TransferAdmissionError> {
         request
-            .validate()
+            .validate_for_role(role)
             .map_err(|_| TransferAdmissionError::Identity)?;
         let metadata = content.metadata();
         if request.content_id != metadata.id.value()
@@ -98,18 +115,36 @@ impl TransferAdmission {
         {
             return Err(TransferAdmissionError::Identity);
         }
-        let mode = if request
-            .accepted_transfers
-            .contains(&ImageTransferMode::SealedMemfd)
-        {
-            ImageTransferMode::SealedMemfd
-        } else if request
-            .accepted_transfers
-            .contains(&ImageTransferMode::BinaryChunks)
-        {
-            ImageTransferMode::BinaryChunks
-        } else {
-            return Err(TransferAdmissionError::Identity);
+        let mode = match role {
+            ClientRole::TrustedUi => {
+                if request
+                    .accepted_transfers
+                    .contains(&ImageTransferMode::SealedMemfd)
+                {
+                    ImageTransferMode::SealedMemfd
+                } else if request
+                    .accepted_transfers
+                    .contains(&ImageTransferMode::BinaryChunks)
+                {
+                    ImageTransferMode::BinaryChunks
+                } else {
+                    return Err(TransferAdmissionError::Identity);
+                }
+            }
+            ClientRole::RemoteInteractive => {
+                if request
+                    .accepted_transfers
+                    .contains(&ImageTransferMode::BinaryChunks)
+                    && !request
+                        .accepted_transfers
+                        .contains(&ImageTransferMode::SealedMemfd)
+                {
+                    ImageTransferMode::BinaryChunks
+                } else {
+                    return Err(TransferAdmissionError::Identity);
+                }
+            }
+            ClientRole::Automation => return Err(TransferAdmissionError::Identity),
         };
         self.expire(now);
         if self.pending.len() >= MAX_PENDING_TOKENS_PER_DAEMON
@@ -469,6 +504,55 @@ mod tests {
         admission.finish(transfers[0].transfer_id).unwrap();
         assert!(matches!(
             admission.finish(transfers[0].transfer_id),
+            Err(TransferAdmissionError::Identity)
+        ));
+    }
+
+    #[test]
+    fn remote_interactive_role_allows_binary_chunks_only_and_rejects_sealed_memfd() {
+        let now = Instant::now();
+        let content = image();
+        let splint_id = SplintId::new();
+        let mut admission = TransferAdmission::default();
+
+        let binary_only = request(&content, splint_id, 11);
+        let grant = admission
+            .mint_for_role(
+                ClientRole::RemoteInteractive,
+                peer(10),
+                &binary_only,
+                content.clone(),
+                now,
+            )
+            .unwrap();
+        assert_eq!(grant.transfer, ImageTransferMode::BinaryChunks);
+        let claimed = admission.claim(grant.token, &peer(10), now).unwrap();
+        assert_eq!(claimed.mode, ImageTransferMode::BinaryChunks);
+        admission.finish(claimed.transfer_id).unwrap();
+
+        for rejected_modes in [
+            vec![ImageTransferMode::SealedMemfd],
+            vec![
+                ImageTransferMode::BinaryChunks,
+                ImageTransferMode::SealedMemfd,
+            ],
+        ] {
+            let mut req = request(&content, splint_id, 11);
+            req.accepted_transfers = rejected_modes;
+            assert!(matches!(
+                admission.mint_for_role(
+                    ClientRole::RemoteInteractive,
+                    peer(11),
+                    &req,
+                    content.clone(),
+                    now,
+                ),
+                Err(TransferAdmissionError::Identity)
+            ));
+        }
+
+        assert!(matches!(
+            admission.mint_for_role(ClientRole::Automation, peer(12), &binary_only, content, now,),
             Err(TransferAdmissionError::Identity)
         ));
     }

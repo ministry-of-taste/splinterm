@@ -171,6 +171,173 @@
           "items": {
             "$ref": "#/$defs/terminal_cell"
           }
+        },
+        "prompt_mark": {
+          "$ref": "#/$defs/semantic_prompt_mark"
+        }
+      }
+    },
+    "semantic_prompt_mark": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prompt_start": {
+          "type": "boolean"
+        },
+        "command_start": {
+          "type": "boolean"
+        },
+        "output_start": {
+          "type": "boolean"
+        },
+        "command_finished": {
+          "type": "boolean"
+        },
+        "finished_after_output": {
+          "type": "boolean"
+        },
+        "finished_without_output": {
+          "type": "boolean"
+        },
+        "output_row": {
+          "type": "boolean"
+        },
+        "exit_code": {
+          "type": "integer",
+          "minimum": -2147483648,
+          "maximum": 2147483647
+        }
+      }
+    },
+    "terminal_cwd": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "path"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 255
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      }
+    },
+    "terminal_progress": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "state"
+      ],
+      "properties": {
+        "state": {
+          "enum": [
+            "hidden",
+            "normal",
+            "error",
+            "indeterminate",
+            "paused"
+          ]
+        },
+        "progress": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 100
+        }
+      }
+    },
+    "floating_rect": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "x",
+        "y",
+        "width",
+        "height"
+      ],
+      "properties": {
+        "x": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "y": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 999
+        },
+        "width": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        },
+        "height": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000
+        }
+      },
+      "$comment": "Runtime validation additionally enforces x + width <= 1000 and y + height <= 1000."
+    },
+    "floating_splint": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "visible",
+        "rect"
+      ],
+      "properties": {
+        "visible": {
+          "type": "boolean"
+        },
+        "rect": {
+          "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/floating_rect"
+        }
+      }
+    },
+    "command_output_span": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "start_row_id",
+        "end_row_id",
+        "row_count",
+        "exit_code",
+        "finished",
+        "truncated"
+      ],
+      "properties": {
+        "start_row_id": {
+          "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/positive_integer"
+        },
+        "end_row_id": {
+          "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/positive_integer"
+        },
+        "row_count": {
+          "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/positive_integer"
+        },
+        "exit_code": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": -2147483648,
+              "maximum": 2147483647
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "finished": {
+          "type": "boolean"
+        },
+        "truncated": {
+          "type": "boolean"
         }
       }
     },
@@ -216,7 +383,19 @@
         "splinterm.release_control",
         "splinterm.input",
         "splinterm.resize",
-        "splinterm.report_agent_status"
+        "splinterm.report_agent_status",
+        "splinterm.swap_splints",
+        "splinterm.rotate_dojo",
+        "splinterm.transpose_split",
+        "splinterm.equalize_dojo",
+        "splinterm.break_splint_to_dojo",
+        "splinterm.join_splint_into_dojo",
+        "splinterm.add_floating_splint",
+        "splinterm.toggle_floating_splint",
+        "splinterm.set_floating_splint_rect",
+        "splinterm.close_floating_splint",
+        "splinterm.jump_prompt",
+        "splinterm.last_command_output"
       ]
     },
     "success_envelope": {
@@ -713,6 +892,9 @@
         },
         "foreground_app": {
           "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/foreground_app"
+        },
+        "floating": {
+          "$ref": "https://splinterm.oldjobobo.com/schemas/mcp/v2/common.schema.json#/$defs/floating_splint"
         }
       }
     },

@@ -130,8 +130,10 @@ fn unrelated_state() -> (TopologyManagerState, DojoId) {
             ManagedDojo {
                 identity,
                 root: dojo.root.clone(),
+                floating: Vec::new(),
                 pending_focus: None,
                 pane_tasks: HashMap::new(),
+                floating_pane_tasks: HashMap::new(),
             },
         )),
         transient_owners: HashMap::new(),
@@ -647,12 +649,13 @@ async fn detached_prompts_fetch_names_and_complete_incarnations_without_navigati
         );
     }
     // Saved-only Dojos cannot acquire a termination prompt.
+    target.topology_revision = TopologyRevision::new(1);
     let (_, updates) = routed(
         target.command(WindowTopologyCommand::RequestDojoPrompt {
             dojo_id,
             kind: LairPromptKind::Terminate,
         }),
-        vec![catalog(&lair, target), catalog(&lair, target)],
+        vec![catalog(&lair, target), topology_response(lair.clone())],
     )
     .await;
     assert!(matches!(
@@ -674,7 +677,7 @@ async fn detached_prompts_fetch_names_and_complete_incarnations_without_navigati
             dojo_id,
             kind: LairPromptKind::Terminate,
         }),
-        vec![catalog(&lair, target), catalog(&lair, target)],
+        vec![catalog(&lair, target), topology_response(lair.clone())],
     )
     .await;
     assert!(
@@ -691,7 +694,7 @@ async fn detached_prompts_fetch_names_and_complete_incarnations_without_navigati
             dojo_id,
             kind: LairPromptKind::Terminate,
         }),
-        vec![catalog(&lair, target), catalog(&lair, target)],
+        vec![catalog(&lair, target), topology_response(lair.clone())],
     )
     .await;
     assert!(matches!(
@@ -839,16 +842,30 @@ async fn use_app_name_resets_only_a_renamed_captured_splint() {
 }
 
 fn topology_response(lair: Lair) -> Response {
+    let mut topology = splinterm_core::Topology::new();
+    topology.insert_lair_at(topology.revision(), lair).unwrap();
+    topology_with_runtimes(topology)
+}
+
+fn topology_with_runtimes(topology: splinterm_core::Topology) -> Response {
     let mut ids = Vec::new();
-    layout_splint_ids(&lair.dojos[0].root, &mut ids);
+    for dojo in topology.lairs().flat_map(|lair| &lair.dojos) {
+        layout_splint_ids(&dojo.root, &mut ids);
+        ids.extend(
+            topology
+                .floating_splints(dojo.id)
+                .iter()
+                .map(|f| f.splint.id),
+        );
+    }
     let runtimes = ids
         .into_iter()
         .map(|id| {
-            let pane = lair.dojos[0].root.find_splint(id).unwrap();
+            let pane = topology.find_splint(id).unwrap();
             let live = pane.state == SplintState::Running;
             splinterm_protocol::SplintRuntimeSummary {
                 splint_id: id,
-                live_incarnation: live.then_some(pane.last_incarnation.unwrap()),
+                live_incarnation: live.then(|| pane.last_incarnation.unwrap()),
                 last_incarnation: pane.last_incarnation,
                 restorable: !live,
                 lifecycle: if live {
@@ -862,8 +879,6 @@ fn topology_response(lair: Lair) -> Response {
             }
         })
         .collect();
-    let mut topology = splinterm_core::Topology::new();
-    topology.insert_lair_at(topology.revision(), lair).unwrap();
     Response::Topology {
         snapshot: splinterm_protocol::TopologySnapshot {
             revision: topology.revision(),
@@ -946,7 +961,8 @@ async fn detached_dojo_termination_kills_only_captured_live_incarnation_then_clo
 
 #[tokio::test]
 async fn detached_lair_termination_preserves_the_confirmed_live_target_list() {
-    let (mut lair, guard) = saved();
+    let (mut lair, mut guard) = saved();
+    guard.topology_revision = TopologyRevision::new(1);
     let dojo_id = lair.dojos[0].id;
     let splint_id = lair.dojos[0].default_focus;
     lair.dojos[0].root.find_splint_mut(splint_id).unwrap().state = SplintState::Running;
@@ -961,13 +977,13 @@ async fn detached_lair_termination_preserves_the_confirmed_live_target_list() {
             lair_id: lair.id,
             targets: targets.clone(),
         }),
-        vec![catalog(&lair, guard), committed()],
+        vec![topology_response(lair.clone()), committed()],
     )
     .await;
     assert_eq!(
         requests,
         vec![
-            Request::ListLairs,
+            Request::InspectTopology,
             Request::TerminateLair {
                 expected_topology_revision: guard.topology_revision,
                 lair_id: lair.id,
@@ -987,8 +1003,14 @@ async fn dojo_prompt_scope_excludes_unrelated_missing_incarnations() {
         lair_id: lair.id,
         dojo_id,
     };
-    let unrelated = splinterm_core::Dojo::with_shell("unrelated", "/tmp".into());
+    let mut unrelated = splinterm_core::Dojo::with_shell("unrelated", "/tmp".into());
+    unrelated
+        .root
+        .find_splint_mut(unrelated.default_focus)
+        .unwrap()
+        .state = SplintState::Exited(0);
     lair.dojos.push(unrelated);
+    guard.topology_revision = TopologyRevision::new(1);
     for kind in [
         LairPromptKind::Rename,
         LairPromptKind::Restore,
@@ -1002,7 +1024,14 @@ async fn dojo_prompt_scope_excludes_unrelated_missing_incarnations() {
             };
         let (_, updates) = routed(
             guard.command(WindowTopologyCommand::RequestDojoPrompt { dojo_id, kind }),
-            vec![catalog(&lair, guard), catalog(&lair, guard)],
+            vec![
+                catalog(&lair, guard),
+                if kind == LairPromptKind::Terminate {
+                    topology_response(lair.clone())
+                } else {
+                    catalog(&lair, guard)
+                },
+            ],
         )
         .await;
         assert!(
@@ -1042,9 +1071,136 @@ async fn stale_explicit_navigation_failure_keeps_exact_activation_correlation() 
     );
 }
 
+fn saved_with_floats() -> (Lair, ExplorerContextTarget, splinterm_core::Topology) {
+    let (lair, mut guard) = saved();
+    let dojo_id = lair.dojos[0].id;
+    let mut topology = splinterm_core::Topology::new();
+    topology
+        .insert_lair_at(topology.revision(), lair.clone())
+        .unwrap();
+    for (visible, state, incarnation) in [
+        (true, SplintState::Running, 11),
+        (false, SplintState::Running, 12),
+        (false, SplintState::Exited(0), 13),
+    ] {
+        let mut pane = splinterm_core::Splint::shell("/tmp".into());
+        pane.state = state;
+        pane.last_incarnation = Some(incarnation);
+        topology
+            .add_floating_splint_at(
+                topology.revision(),
+                dojo_id,
+                pane,
+                visible,
+                splinterm_core::FloatingRect::new(0, 0, 500, 500).unwrap(),
+            )
+            .unwrap();
+    }
+    guard.topology_revision = topology.revision();
+    (lair, guard, topology)
+}
+
+#[tokio::test]
+async fn explorer_termination_captures_visible_hidden_and_exited_floats_and_refuses_drift() {
+    let (lair, guard, mut topology) = saved_with_floats();
+    let dojo_id = lair.dojos[0].id;
+    let (_, updates) = routed(
+        guard.command(WindowTopologyCommand::RequestLairPrompt {
+            lair_id: lair.id,
+            kind: LairPromptKind::Terminate,
+            expected_retention: None,
+        }),
+        vec![
+            catalog(&lair, guard),
+            topology_with_runtimes(topology.clone()),
+        ],
+    )
+    .await;
+    let [WindowTopologyUpdate::ShowExplorerPrompt { target, .. }] = &updates[..] else {
+        panic!("missing complete prompt");
+    };
+    assert_eq!(
+        target
+            .targets
+            .iter()
+            .map(|t| t.incarnation)
+            .collect::<Vec<_>>(),
+        [7, 11, 12, 13]
+    );
+    let command = || {
+        guard.command(WindowTopologyCommand::TerminateLair {
+            lair_id: lair.id,
+            targets: target.targets.clone(),
+        })
+    };
+    let (requests, updates) = routed(
+        command(),
+        vec![topology_with_runtimes(topology.clone()), committed()],
+    )
+    .await;
+    assert!(updates.is_empty());
+    assert!(
+        matches!(&requests[..], [Request::InspectTopology, Request::TerminateLair { targets, .. }] if *targets == target.targets)
+    );
+    let dojo_guard = ExplorerContextTarget {
+        node: NavigationNodeId::Dojo {
+            lair_id: lair.id,
+            dojo_id,
+        },
+        ..guard
+    };
+    let (_, updates) = routed(
+        dojo_guard.command(WindowTopologyCommand::RequestDojoPrompt {
+            dojo_id,
+            kind: LairPromptKind::Terminate,
+        }),
+        vec![
+            catalog(&lair, dojo_guard),
+            topology_with_runtimes(topology.clone()),
+        ],
+    )
+    .await;
+    let [WindowTopologyUpdate::ShowExplorerPrompt { target: dojo, .. }] = &updates[..] else {
+        panic!("missing complete Dojo prompt");
+    };
+    assert_eq!(dojo.dojo_id, Some(dojo_id));
+    assert_eq!(dojo.targets, target.targets);
+    let capture = dojo
+        .targets
+        .iter()
+        .map(|row| (row.splint_id, row.incarnation))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        captured_dojo_kill_targets(
+            &lair.dojos[0].root,
+            topology.floating_splints(dojo_id),
+            &capture
+        )
+        .unwrap(),
+        vec![capture[1], capture[2]]
+    );
+    topology.set_splint_last_incarnation(target.targets[2].splint_id, 14);
+    let (requests, _) = routed(
+        dojo_guard.command(WindowTopologyCommand::TerminateDojo {
+            dojo_id,
+            splints: capture,
+        }),
+        vec![
+            catalog(&lair, dojo_guard),
+            topology_with_runtimes(topology.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(requests, [Request::ListLairs, Request::InspectTopology]);
+
+    let (requests, _) = routed(command(), vec![topology_with_runtimes(topology)]).await;
+    assert_eq!(requests, [Request::InspectTopology]);
+}
+
 #[tokio::test]
 async fn mixed_lair_termination_matches_daemon_complete_pane_contract() {
-    let (mut lair, guard) = saved();
+    let (mut lair, mut guard) = saved();
+    guard.topology_revision = TopologyRevision::new(1);
     let mut live_dojo = splinterm_core::Dojo::with_shell("live", "/tmp".into());
     let live_id = live_dojo.default_focus;
     let pane = live_dojo.root.find_splint_mut(live_id).unwrap();
@@ -1054,15 +1210,13 @@ async fn mixed_lair_termination_matches_daemon_complete_pane_contract() {
     let full = collect_lair_targets(&lair, LairTargetState::All).unwrap();
     assert_eq!(full.len(), 2);
     let live_only = collect_lair_targets(&lair, LairTargetState::Live).unwrap();
-    assert!(validate_explorer_lair_termination_capture(&lair, &full).is_ok());
-    assert!(validate_explorer_lair_termination_capture(&lair, &live_only).is_err());
     let (_, updates) = routed(
         guard.command(WindowTopologyCommand::RequestLairPrompt {
             lair_id: lair.id,
             kind: LairPromptKind::Terminate,
             expected_retention: None,
         }),
-        vec![catalog(&lair, guard), catalog(&lair, guard)],
+        vec![catalog(&lair, guard), topology_response(lair.clone())],
     )
     .await;
     assert!(
@@ -1073,7 +1227,7 @@ async fn mixed_lair_termination_matches_daemon_complete_pane_contract() {
             lair_id: lair.id,
             targets: full.clone(),
         }),
-        vec![catalog(&lair, guard), committed()],
+        vec![topology_response(lair.clone()), committed()],
     )
     .await;
     assert_eq!(
@@ -1095,10 +1249,10 @@ async fn mixed_lair_termination_matches_daemon_complete_pane_contract() {
                 lair_id: lair.id,
                 targets,
             }),
-            vec![catalog(&lair, guard)],
+            vec![topology_response(lair.clone())],
         )
         .await;
-        assert_eq!(requests, vec![Request::ListLairs]);
+        assert_eq!(requests, vec![Request::InspectTopology]);
         assert!(matches!(
             &updates[..],
             [WindowTopologyUpdate::TabFailed { .. }]
@@ -1116,21 +1270,22 @@ async fn mixed_lair_termination_matches_daemon_complete_pane_contract() {
             kind: LairPromptKind::Terminate,
             expected_retention: None,
         }),
-        vec![catalog(&lair, guard), catalog(&lair, guard)],
+        vec![catalog(&lair, guard), topology_response(lair.clone())],
     )
     .await;
     assert!(matches!(
         &updates[..],
         [WindowTopologyUpdate::TabFailed { .. }]
     ));
-    let (saved, guard) = saved();
+    let (saved, mut guard) = saved();
+    guard.topology_revision = TopologyRevision::new(1);
     let (_, updates) = routed(
         guard.command(WindowTopologyCommand::RequestLairPrompt {
             lair_id: saved.id,
             kind: LairPromptKind::Terminate,
             expected_retention: None,
         }),
-        vec![catalog(&saved, guard), catalog(&saved, guard)],
+        vec![catalog(&saved, guard), topology_response(saved.clone())],
     )
     .await;
     assert!(matches!(

@@ -16,6 +16,49 @@ use splinterm_protocol::{
 };
 use unicode_width::UnicodeWidthChar;
 
+use crate::endpoint::EndpointId;
+
+/// Resolves an explicit [`EndpointId`] from a projection's `endpoint_namespace`.
+#[must_use]
+pub fn endpoint_id_from_namespace(namespace: &str) -> EndpointId {
+    if namespace == "local" {
+        return EndpointId::Local;
+    }
+    if let Some(profile) = namespace.strip_prefix("remote-")
+        && let Ok(endpoint) = EndpointId::remote(profile)
+    {
+        return endpoint;
+    }
+    if let Some(profile) = namespace.strip_prefix("remote:")
+        && let Ok(endpoint) = EndpointId::remote(profile)
+    {
+        return endpoint;
+    }
+    EndpointId::Local
+}
+
+/// Human-facing section header label for an Explorer endpoint section.
+#[must_use]
+pub fn explorer_section_label(endpoint: &EndpointId) -> String {
+    match endpoint {
+        EndpointId::Local => "Local".to_owned(),
+        EndpointId::Remote(profile) => format!("Remote: {profile}"),
+    }
+}
+
+/// One explicit endpoint section (`Local` or `Remote: <profile>`) inside a
+/// [`NavigationExplorerView`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NavigationExplorerSection {
+    pub endpoint: EndpointId,
+    pub label: String,
+    pub endpoint_namespace: String,
+    pub endpoint_generation: u64,
+    pub topology_revision: TopologyRevision,
+    pub freshness: EndpointFreshness,
+    pub lair_ids: Vec<NavigationNodeId>,
+}
+
 const MAX_LABEL_SCALARS: usize = 256;
 const MAX_LABEL_CELLS: usize = 160;
 const MAX_CWD_SCALARS: usize = 512;
@@ -464,28 +507,119 @@ impl NavigationExplorerLair {
 /// Bounded, presentation-independent policy view for the local explorer.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct NavigationExplorerView {
+    pub endpoint: EndpointId,
     pub endpoint_namespace: String,
     pub endpoint_generation: u64,
     pub topology_revision: TopologyRevision,
     pub freshness: EndpointFreshness,
+    pub sections: Vec<NavigationExplorerSection>,
     pub lairs: Vec<NavigationExplorerLair>,
     pub current: Option<NavigationNodeId>,
 }
 
 impl NavigationExplorerView {
+    /// Returns explicit endpoint sections (`Local`, `Remote: <profile>`).
+    /// When `sections` is empty on a single-endpoint view, synthesizes one
+    /// section covering all `lairs` under `self.endpoint`.
+    #[must_use]
+    pub fn effective_sections(&self) -> Vec<NavigationExplorerSection> {
+        if !self.sections.is_empty() {
+            return self.sections.clone();
+        }
+        vec![NavigationExplorerSection {
+            endpoint: self.endpoint.clone(),
+            label: explorer_section_label(&self.endpoint),
+            endpoint_namespace: self.endpoint_namespace.clone(),
+            endpoint_generation: self.endpoint_generation,
+            topology_revision: self.topology_revision,
+            freshness: self.freshness,
+            lair_ids: self.lairs.iter().map(|lair| lair.id).collect(),
+        }]
+    }
+
+    /// Merges multiple per-endpoint Explorer views into one unified view whose
+    /// sections are deterministically ordered (`Local` first, then `Remote: <profile>`
+    /// alphabetically).
+    #[must_use]
+    pub fn merge_endpoints(mut views: Vec<Self>) -> Option<Self> {
+        if views.is_empty() {
+            return None;
+        }
+        views.sort_by(|left, right| left.endpoint.cmp(&right.endpoint));
+        let primary = views[0].clone();
+        let mut sections = Vec::with_capacity(views.len());
+        let mut lairs = Vec::new();
+        let mut current = None;
+        for view in views {
+            if current.is_none() {
+                current = view.current;
+            }
+            let view_sections = view.effective_sections();
+            sections.extend(view_sections);
+            lairs.extend(view.lairs);
+        }
+        Some(Self {
+            endpoint: primary.endpoint,
+            endpoint_namespace: primary.endpoint_namespace,
+            endpoint_generation: primary.endpoint_generation,
+            topology_revision: primary.topology_revision,
+            freshness: primary.freshness,
+            sections,
+            lairs,
+            current,
+        })
+    }
+
+    /// The source that supplied this row and the revision the user reviewed.
+    /// Bare IDs can be identical in independent daemons. Refuse ambiguous or
+    /// stale rows instead of routing an action to the first matching host.
+    #[must_use]
+    pub fn action_origin(&self, node: NavigationNodeId) -> Option<(&EndpointId, TopologyRevision)> {
+        let lair = match node {
+            NavigationNodeId::Lair(id)
+            | NavigationNodeId::Dojo { lair_id: id, .. }
+            | NavigationNodeId::Splint { lair_id: id, .. } => NavigationNodeId::Lair(id),
+        };
+        if self.sections.is_empty() {
+            return (self.freshness == EndpointFreshness::Current
+                && self.lairs.iter().any(|row| row.id == lair))
+            .then_some((&self.endpoint, self.topology_revision));
+        }
+        let mut owners = self
+            .sections
+            .iter()
+            .filter(|section| section.lair_ids.contains(&lair));
+        let owner = owners.next()?;
+        (owners.next().is_none() && owner.freshness == EndpointFreshness::Current)
+            .then_some((&owner.endpoint, owner.topology_revision))
+    }
+
     /// Applies one `AgentStatusChanged` delivery only when the incarnation
     /// matches this view's live incarnation for that Splint. The next
     /// topology snapshot supersedes it. Returns whether anything changed.
     pub fn apply_agent_status(
         &mut self,
+        endpoint: &EndpointId,
         splint_id: SplintId,
         incarnation: u64,
         status: Option<NavigationAgentStatus>,
     ) -> bool {
-        let Some(splint) = self
-            .lairs
+        // A merged view may contain the same Splint and process number on
+        // different hosts. Match the reviewed section before updating a row.
+        let Some(index) = self.lairs.iter().position(|lair| {
+            self.action_origin(lair.id)
+                .is_some_and(|(owner, _)| owner == endpoint)
+                && lair.dojos.iter().any(|dojo| {
+                    dojo.splints
+                        .iter()
+                        .any(|row| row.target.splint_id == splint_id)
+                })
+        }) else {
+            return false;
+        };
+        let Some(splint) = self.lairs[index]
+            .dojos
             .iter_mut()
-            .flat_map(|lair| &mut lair.dojos)
             .flat_map(|dojo| &mut dojo.splints)
             .find(|splint| {
                 splint.target.splint_id == splint_id
@@ -574,11 +708,18 @@ impl std::fmt::Display for NavigationProjectionError {
 impl std::error::Error for NavigationProjectionError {}
 
 impl NavigationProjection {
+    /// Stable [`EndpointId`] derived from [`Self::endpoint_namespace`].
+    #[must_use]
+    pub fn endpoint(&self) -> EndpointId {
+        endpoint_id_from_namespace(&self.endpoint_namespace)
+    }
+
     /// Builds the persistent Lair → Dojo explorer policy without presentation state.
     #[must_use]
     pub fn explorer_view(&self) -> NavigationExplorerView {
+        let endpoint = self.endpoint();
         let mut current = None;
-        let lairs = self
+        let lairs: Vec<NavigationExplorerLair> = self
             .lairs
             .iter()
             .map(|lair| {
@@ -599,11 +740,22 @@ impl NavigationProjection {
                 }
             })
             .collect();
-        NavigationExplorerView {
+        let sections = vec![NavigationExplorerSection {
+            endpoint: endpoint.clone(),
+            label: explorer_section_label(&endpoint),
             endpoint_namespace: self.endpoint_namespace.clone(),
             endpoint_generation: self.endpoint_generation,
             topology_revision: self.topology_revision,
             freshness: self.freshness,
+            lair_ids: lairs.iter().map(|lair| lair.id).collect(),
+        }];
+        NavigationExplorerView {
+            endpoint,
+            endpoint_namespace: self.endpoint_namespace.clone(),
+            endpoint_generation: self.endpoint_generation,
+            topology_revision: self.topology_revision,
+            freshness: self.freshness,
+            sections,
             lairs,
             current,
         }
@@ -2824,7 +2976,7 @@ mod tests {
         too_many_splints.dojos[0].root = running_layout_with_leaves(MAX_SPLINTS_PER_DOJO + 1);
         too_many_splints.dojos[0].default_focus = too_many_splints.dojos[0].root.first_splint_id();
         let too_many_splints = snapshot(vec![too_many_splints], &[]);
-        too_many_splints.validate().unwrap();
+        assert!(too_many_splints.validate().is_err());
         assert_eq!(
             NavigationProjection::build(&too_many_splints, context(&[])),
             Err(NavigationProjectionError::InvalidSnapshot)
@@ -3064,8 +3216,18 @@ mod tests {
             .explorer_view();
         let blocked =
             NavigationAgentStatus::from_summary(&agent_summary(AgentState::NeedsInput, false, 0));
-        assert!(!view.apply_agent_status(splint_id, 2, Some(blocked.clone())));
-        assert!(!view.apply_agent_status(SplintId::new(), 1, None));
+        assert!(!view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            2,
+            Some(blocked.clone())
+        ));
+        assert!(!view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            SplintId::new(),
+            1,
+            None
+        ));
         assert_eq!(
             view.lairs[0].dojos[0].splints[0]
                 .agent_status
@@ -3073,9 +3235,19 @@ mod tests {
                 .map(|status| status.state),
             Some(AgentState::Error)
         );
-        assert!(view.apply_agent_status(splint_id, 1, Some(blocked.clone())));
-        assert!(!view.apply_agent_status(splint_id, 1, Some(blocked)));
-        assert!(view.apply_agent_status(splint_id, 1, None));
+        assert!(view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            1,
+            Some(blocked.clone())
+        ));
+        assert!(!view.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
+            splint_id,
+            1,
+            Some(blocked)
+        ));
+        assert!(view.apply_agent_status(&crate::endpoint::EndpointId::Local, splint_id, 1, None));
         assert!(!view.has_agent_status());
     }
 

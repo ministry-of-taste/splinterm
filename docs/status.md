@@ -16,7 +16,7 @@ before upgrading](packaging.md#upgrading-to-030). The required daemon
 restart ends running shells.
 
 Source, documentation, and immutable versioned GitHub packages are publicly
-available. Both AUR recipes now specify 0.3.0-1, including the matching optional MCP packages.
+available. Both published AUR recipes specify 0.3.0-1, including the matching optional MCP packages.
 Core terminal emulation, daemon-owned persistence, multiplexing,
 native Wayland presentation, Arch packaging, and bounded automation workflows
 are implemented and validated in the scopes named below. Public availability is
@@ -117,6 +117,50 @@ MCP package.
   SHA-256 `be8d389b3d6ecee43a245b2b73f9b10184771b3fd0d25cc96089b52904e399b0`
 
 On 2026-12-28, fresh anonymous clones matched all six files from the verified candidate. The AUR source commit is `ca67e17e31a1f2ab9c1468fc88a1c682daa77173` and the prebuilt commit is `cea7076c07434513599aefd1c95439de22046aae`.
+
+## Upcoming 0.4.0 development status
+
+`v0.3.0` remains the current published stable release until `0.4.0` is tagged
+and promoted. The workspace and staged package recipes target `0.4.0`.
+The Wayland actions are wired into the client. Graphical acceptance in the
+Omarchy VM and hardware GPU validation are pending, as are native Fedora,
+Debian/Ubuntu and `aarch64` package builds and acceptance. See the
+[one-time restart instructions](packaging.md#upgrading-to-040) before
+updating from 0.3.0 or earlier.
+
+- **Upgrade & network continuity:** private protocol `51..=52` and terminal
+  checkpoint `v2..=v3` range negotiation, chained in-place re-execs retaining
+  the adopted sealed rollback pair, Nix trusted-profile live upgrades,
+  `WindowResumeRecord` v2 mixed-endpoint restore, SPGR `v1..=v2`
+  (`OpenImageChannel` `BinaryChunks`-only remote images + keepalive),
+  supervised non-interactive SSH auto-reconnect, pooled observation
+  subscriptions (`MAX_POOLED_SUBSCRIPTIONS = 256`), and mixed local+remote tabs
+  in one Window with per-endpoint `EndpointSlot` isolation, unforgeable origin
+  pills, and per-endpoint `[remote] osc52` (default `copy`). Upgrading from
+  `0.3.0` to `0.4.0` remains the final one-time confirmed restart boundary.
+- **Multiplexing ergonomics:** layout surgery (`swap`, `rotate`, `transpose`,
+  `equalize`, `break-pane`, `join-pane`), bounded z-ordered floating scratchpad
+  Splints (max 8 per Dojo), Window-local controlled-only synchronize-panes
+  broadcast with auto-disengage, divider cursor shapes and double-click
+  equalize, and read-only `splinterm preset export`.
+- **Modern shell integration & capture:** OSC 133 semantic prompts
+  (`jump-prompt`, `last-command-output`, `splinterm shell-init bash|zsh|fish`),
+  OSC 7 CWD hints, OSC 8 bounded allowlisted hyperlinks, OSC 9;4 progress,
+  bounded rate-limited unfocused D-Bus notifications, bounded linear-time
+  `regex-lite` + case-sensitive scrollback search, Quick-Select hint mode,
+  richer vi copy mode (`V`/`Ctrl+V`/`gg`/`G`/`H`/`M`/`L`/`^`/`/`/`?`), and
+  sanitized `$EDITOR` scrollback capture in a local floating scratchpad.
+- **Rendering headroom & customizable chrome:** bit-exact CPU SHM fast paths,
+  optional audited `splinterm-gpu` (`wgpu` Vulkan/GLES, single-site `unsafe`,
+  hardware-only with automatic CPU SHM fallback, `[renderer] backend`,
+  `SPLINTERM_RENDERER`, Nix `splinterm-no-gpu`), declarative `[bar]` and
+  `[status]` templates (closed 15-token set), and a minimal trusted CSD
+  titlebar fallback for compositors declining `xdg-decoration-unstable-v1`.
+- **MCP & platform packaging:** MCP adapter expanded to 46 classic tools +
+  Code Mode parity; `aarch64` parameterization across provenance, Arch, Nix
+  (`x86_64-linux` + `aarch64-linux`), and release tooling; Fedora RPM
+  (`packaging/rpm/splinterm.spec`) and Debian/Ubuntu DEB (`packaging/debian/`)
+  recipes checked by non-graphical CI `packaging-lint`.
 
 ## Historical stable 0.2.0 publication
 
@@ -439,17 +483,20 @@ post-alpha3, pre-1.0 roadmap milestone.
 | Multi-client control | Implemented and validated | Exclusive controller ownership, transfer, denial, trusted forced takeover, disconnect cleanup, and observer fallback are bounded. See [Automation](automation.md). |
 | JSON/NDJSON automation | Implemented and validated | Versioned schema-major-2 one-shot and subscription contracts with stable exit categories and checked-in schemas. See [Automation](automation.md) and [CLI reference](cli.md). |
 | SSH relay | Implemented and validated | Policy-scoped stdio automation relay and private human graphical relay; no daemon network listener. See [Remote access](remote.md). |
-| Native remote graphical client | Implemented and validated | Profile-bound OpenSSH transport, native picker/window workflow, control, reconnect diagnostics, and client-local lifecycle; remote image transfer is not supported. See [Remote access](remote.md). |
-| MCP adapter | Implemented and validated | The optional adapter uses its own executable identity. Version 0.3.0 defaults to [Code Mode](mcp.md#use-code-mode) and keeps 34 classic tools via `SPLINTERM_MCP_SURFACE=classic`. |
+| Native remote graphical client | Implemented and validated (`0.3.0`); `0.4.0` extensions non-graphically validated | Profile-bound OpenSSH transport, native picker/window workflow, control, and reconnect diagnostics are validated in `0.3.0`. On the `0.4.0` branch, SPGR `v1..=v2` `BinaryChunks`-only remote images, supervised non-interactive reconnect, pooled subscriptions, and mixed local+remote tabs with unforgeable origin pills and `[remote] osc52` (default `copy`) are implemented and non-graphically tested; Omarchy VM graphical acceptance is pending. See [Remote access](remote.md). |
+| Optional GPU backend (`splinterm-gpu`) and CPU SHM fast paths | Implemented and non-graphically validated (`0.4.0` branch) | Bit-exact CPU SHM fast paths and the optional audited `splinterm-gpu` (`wgpu` Vulkan/GLES, hardware-only, automatic CPU SHM fallback) are implemented and unit-tested; CPU SHM remains the zero-tolerance ADR 0013 oracle; graphical VM/hardware acceptance is pending. See [ADR 0004](adr/0004-font-and-cpu-renderer.md). |
+| Layout surgery, floating scratchpads, sync-panes, and `preset export` | Implemented and non-graphically validated (`0.4.0` branch) | The Wayland shortcuts and command palette use the same endpoint-aware edits as the client. Headless checks cover keyboard dispatch, mutation results and controller leases. Omarchy VM graphical acceptance is pending. See [Usage](usage.md) and [Presets](presets.md). |
+| OSC 133/7/8/9;4, regex search, Quick-Select hints, `$EDITOR` capture, templates | Implemented and non-graphically validated (`0.4.0` branch) | Terminal kernel, protocol, daemon, CLI (`shell-init`, `search --regex`, `jump-prompt`, `last-command-output`), and pure client libraries pass non-graphical tests; graphical acceptance is pending. See [Usage](usage.md) and [Configuration](configuration.md). |
+| MCP adapter | Implemented and validated (`0.3.0`); `0.4.0` additions non-graphically validated | The optional adapter uses its own executable identity and defaults to [Code Mode](mcp.md#use-code-mode). Published `0.3.0` ships 34 classic tools; the `0.4.0` branch expands to 46 classic tools + Code Mode parity (layout surgery, floating Splints, regex search, OSC 133 helpers). |
 | Agent status reporting | Released in 0.2.0; accepted in the Omarchy VM | Agents explicitly report `working`, `needs_input`, `done`, `error`, or `idle` through `splinterm agent-status`, `--output json`, or the MCP tool `splinterm.report_agent_status`; `inspect` and `topology` outputs carry an optional `agent_status`. A process inside the Splint's session or ancestry self-reports without a grant; detached agents need `agent_status_report`. Nothing is inferred from terminal content. The graphical client shows a static built-in Tabler icon per Splint in the Explorer, a per-Dojo tab badge, stale and unavailable markers, state-word search, accessible state names and filtered announcements, and a **Clear agent status** palette command; `[explorer] agent-status=no` hides it. See [Automation](automation.md#agent-status), [Human usage](usage.md#agent-status-in-the-explorer-and-on-dojo-tabs), and [MCP](mcp.md). |
 | Easy agent access | Released in 0.2.0; accepted in the Omarchy VM | Per [ADR 0014](adr/0014-easy-agent-access.md): three access levels (Look, Look and type, Manage), three durations (just this once, while this workspace is open, always for this workspace), remembered grants for protected and Nix profile installs, a default-deny trusted prompt, and bounded, cancellable pending requests; a request a grant already covers is answered without a prompt. The access list with per-entry revoke and Revoke all access work through `splinterm access` (human and JSON), and `splinterm mcp setup` adds the MCP adapter to Claude Code, Codex, or VS Code in one step without granting anything (human and JSON). The **Agent access** list in the command palette revokes per entry, **Revoke all access** in the palette first shows exact counts, the Explorer marks which workspaces, Dojos, and Splints an agent can reach or is connected to, and a waiting indicator (an Explorer mark, the Window title, and the palette count) shows requests awaiting an answer. A click in the **Agent access** list only selects a row; Enter revokes. See [Automation](automation.md#easy-agent-access) and [MCP](mcp.md#easy-agent-access). |
-| Terminal images | Supported documented subset | Sixel, practical static Kitty, and inline iTerm2 PNG subsets are bounded; full Kitty graphics is not claimed. See [Images](images.md). |
-| Arch/Omarchy packaging | Stable release available | Immutable versioned GitHub and AUR split packages, service, desktop metadata, upgrade checks, trusted-client identity, and rollback guidance. See [Packaging](packaging.md). |
+| Terminal images | Supported documented subset | Sixel, practical static Kitty, and inline iTerm2 PNG subsets are bounded; full Kitty graphics is not claimed. On the `0.4.0` branch, SPGR v2 adds `BinaryChunks`-only remote images (non-graphically tested, graphical acceptance pending). See [Images](images.md). |
+| Arch/Omarchy packaging | Stable release available (`0.3.0`) | Immutable versioned GitHub and AUR split packages, service, desktop metadata, upgrade checks, trusted-client identity, and rollback guidance. `0.4.0` branch adds `aarch64` source-package parameterization (pending native `aarch64` builds). See [Packaging](packaging.md). |
 | AUR packages | 0.3.0-1 recipes verified | Prerelease-capable channel, not stable-only. Prebuilt [`splinterm-bin`](https://aur.archlinux.org/packages/splinterm-bin) publishes `splinterm-bin` and optional `splinterm-mcp-bin` from checksummed immutable versioned-release assets without local compilation. Source-built [`splinterm`](https://aur.archlinux.org/packages/splinterm) and `splinterm-mcp` remain available. |
 | Public source and versioned releases | Available | The repository, documentation, versioned GitHub releases and prereleases, and AUR packages are public. The retired rolling edge channel is no longer produced or consumed. |
-| Live daemon upgrade | Compatible Arch packages only | Moving from 0.2.0 or 0.1.x to 0.3.0 requires a restart that ends running shells. See [Packaging](packaging.md#upgrading-to-030). |
-| Stable release scope | 0.3.0 released | The documented Omarchy/Arch Linux target only; broader compatibility and a support lifetime are not promised. |
-| Nix and broader distribution | Release-scoped Nix checks | Stable 0.3.0 includes a source flake and desktop/headless module; wider deployment acceptance and broader Linux support remain separate. |
+| Live daemon upgrade | Compatible Arch packages at `0.3.0`. Headless checks cover range negotiation, chained handoff and Nix profile selection on the `0.4.0` branch. | Moving from `0.2.0`/`0.1.x` to `0.3.0`—and from `0.3.0` to `0.4.0`—requires a restart that ends running shells. The `0.4.0` branch adds protocol `51..=52` and checkpoint `v2..=v3` range negotiation, chained re-execs, Nix trusted-profile live upgrades, and `WindowResumeRecord` v2 mixed-tab restore (packaged upgrades and VM graphical acceptance pending). See [Packaging](packaging.md#upgrading-to-040) and [ADR 0011](adr/0011-guarded-in-place-daemon-reexec.md). |
+| Stable release scope | 0.3.0 released | The documented `x86_64` Omarchy/Arch Linux target only; broader compatibility and a support lifetime are not promised. |
+| Nix, Fedora RPM, Debian DEB, and `aarch64` | Non-graphical checks / recipes only (`0.4.0` branch) | `0.3.0` includes an `x86_64-linux` Nix flake and desktop/headless module. The `0.4.0` branch adds `aarch64-linux` flake evaluation, `splinterm-no-gpu`, and Fedora RPM (`packaging/rpm/splinterm.spec`) + Debian DEB (`packaging/debian/`) recipes passing CI `packaging-lint`. Native `aarch64`, RPM/DEB distro builds, and graphical acceptance remain pending. See [NixOS](nixos.md) and [Packaging](packaging.md). |
 
 **Classification meanings:** implemented means present in current code; validated
 means required recorded evidence exists for the named scope; supported means a
@@ -460,9 +507,11 @@ behavior; deferred means intentionally outside the present product.
 
 - A graphical Window is a disposable view. Topology commands do not map, focus,
   move, resize, or assign compositor windows.
-- Native Wayland does not imply GPU rendering, universal compositor support, or
-  automatic performance superiority. The renderer currently uses CPU composition
-  and Wayland shared-memory buffers.
+- Native Wayland does not imply universal compositor support or automatic
+  performance superiority. Published `0.3.0` uses CPU SHM composition; the
+  `0.4.0` branch adds bit-exact CPU SHM fast paths plus an optional hardware
+  `splinterm-gpu` (`wgpu` Vulkan/GLES) backend that rejects software rasterizers
+  and falls back automatically to CPU SHM (pending graphical acceptance).
 - Persistence follows the daemon lifetime. Stopping or upgrading an incompatible
   daemon ends its child processes; saved launch metadata is never executed
   automatically.
@@ -470,7 +519,9 @@ behavior; deferred means intentionally outside the present product.
   Rust protocol types are private interfaces.
 - Controller leases are exclusive and connection-owned. Observers may read only
   within their granted scope and do not implicitly gain input authority.
-- Remote graphical sessions currently exclude terminal image transfer.
+- Published `0.3.0` remote graphical sessions exclude terminal image transfer;
+  the `0.4.0` branch adds opt-out (`[remote] images = yes`) SPGR v2
+  `BinaryChunks`-only remote images (pending graphical acceptance).
 - Image compatibility is deliberately narrower than full Kitty graphics; external
   file and shared-memory media are rejected.
 - Configuration is focused rather than arbitrary `foot.ini` compatibility.

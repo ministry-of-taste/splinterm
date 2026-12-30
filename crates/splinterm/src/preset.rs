@@ -10,11 +10,12 @@ use std::{
     fmt, fs,
     io::Read as _,
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
-use splinterm_core::{Axis, SplitRatio};
+use serde::{Deserialize, Serialize};
+use splinterm_core::{Axis, Dojo, Lair, LayoutNode, Splint, SplitRatio};
 use splinterm_protocol::LaunchParameters;
 
 const PRESET_VERSION: u16 = 1;
@@ -88,9 +89,14 @@ pub struct DojoLaunchSpec {
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PresetCatalog {
+struct PresetCatalogInner {
     source: PresetFile,
     bundled: Option<PresetFile>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PresetCatalog {
+    inner: Arc<PresetCatalogInner>,
 }
 
 impl PresetCatalog {
@@ -113,8 +119,10 @@ impl PresetCatalog {
             "user preset catalogs cannot define packaged workflow kinds"
         );
         Ok(Self {
-            source,
-            bundled: None,
+            inner: Arc::new(PresetCatalogInner {
+                source,
+                bundled: None,
+            }),
         })
     }
 
@@ -145,7 +153,7 @@ impl PresetCatalog {
             "unsupported presets.toml version {}; expected {PRESET_VERSION}",
             source.version
         );
-        let bundled = Self::bundled().source;
+        let bundled = Self::bundled().inner.source.clone();
         let mut commands = bundled.commands.clone();
         commands.extend(source.commands.clone());
         ensure!(
@@ -157,8 +165,10 @@ impl PresetCatalog {
         );
         validate_catalog_with_commands(&source, &commands)?;
         Ok(Self {
-            source,
-            bundled: Some(bundled),
+            inner: Arc::new(PresetCatalogInner {
+                source,
+                bundled: Some(bundled),
+            }),
         })
     }
 
@@ -171,25 +181,29 @@ impl PresetCatalog {
         let source = parse_preset_file(BUNDLED_OMARCHY_PRESETS)
             .expect("bundled Omarchy presets must remain valid");
         Self {
-            source,
-            bundled: None,
+            inner: Arc::new(PresetCatalogInner {
+                source,
+                bundled: None,
+            }),
         }
     }
 
     pub fn names(&self) -> impl Iterator<Item = &str> {
-        self.source.presets.keys().map(String::as_str).chain(
-            self.bundled
+        self.inner.source.presets.keys().map(String::as_str).chain(
+            self.inner
+                .bundled
                 .iter()
                 .flat_map(|file| file.presets.keys())
-                .filter(|name| !self.source.presets.contains_key(*name))
+                .filter(|name| !self.inner.source.presets.contains_key(*name))
                 .map(String::as_str),
         )
     }
 
     #[must_use]
     pub fn contains(&self, name: &str) -> bool {
-        self.source.presets.contains_key(name)
+        self.inner.source.presets.contains_key(name)
             || self
+                .inner
                 .bundled
                 .as_ref()
                 .is_some_and(|file| file.presets.contains_key(name))
@@ -268,15 +282,17 @@ impl PresetCatalog {
         &self,
         name: &str,
     ) -> Result<(&PresetDefinition, BTreeMap<String, CommandDefinition>)> {
-        if let Some(preset) = self.source.presets.get(name) {
+        if let Some(preset) = self.inner.source.presets.get(name) {
             let mut commands = self
+                .inner
                 .bundled
                 .as_ref()
                 .map_or_else(BTreeMap::new, |file| file.commands.clone());
-            commands.extend(self.source.commands.clone());
+            commands.extend(self.inner.source.commands.clone());
             return Ok((preset, commands));
         }
         let bundled = self
+            .inner
             .bundled
             .as_ref()
             .with_context(|| format!("unknown preset {name:?}"))?;
@@ -292,10 +308,11 @@ impl PresetCatalog {
     #[must_use]
     pub fn workflow(&self, name: &str) -> Option<PresetWorkflow> {
         let preset = self
+            .inner
             .source
             .presets
             .get(name)
-            .or_else(|| self.bundled.as_ref()?.presets.get(name))?;
+            .or_else(|| self.inner.bundled.as_ref()?.presets.get(name))?;
         match preset.kind {
             PresetKind::Dojo => None,
             PresetKind::Attach => Some(PresetWorkflow::Attach),
@@ -305,11 +322,13 @@ impl PresetCatalog {
 
     #[must_use]
     pub fn summary(&self, name: &str) -> Option<PresetSummary<'_>> {
-        let (catalog_name, preset) = self.source.presets.get_key_value(name).or_else(|| {
-            self.bundled
-                .as_ref()
-                .and_then(|file| file.presets.get_key_value(name))
-        })?;
+        let (catalog_name, preset) =
+            self.inner.source.presets.get_key_value(name).or_else(|| {
+                self.inner
+                    .bundled
+                    .as_ref()
+                    .and_then(|file| file.presets.get_key_value(name))
+            })?;
         Some(PresetSummary {
             name: catalog_name,
             display_name: preset.display_name.as_deref().unwrap_or(catalog_name),
@@ -350,29 +369,37 @@ pub struct PresetCompileContext<'a> {
     pub scrollback_lines: usize,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if invokes predicates with &bool"
+)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresetFile {
     version: u16,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     commands: BTreeMap<String, CommandDefinition>,
     #[serde(default)]
     presets: BTreeMap<String, PresetDefinition>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 enum CommandDefinition {
     Argv {
         argv: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_false")]
         unrestricted: bool,
     },
     EditorEnv {
         fallback: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         append: Vec<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_false")]
         unrestricted: bool,
     },
 }
@@ -385,11 +412,11 @@ impl CommandDefinition {
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PresetDefinition {
     kind: PresetKind,
-    #[serde(rename = "display-name")]
+    #[serde(rename = "display-name", skip_serializing_if = "Option::is_none")]
     display_name: Option<String>,
     #[serde(default)]
     name: String,
@@ -397,13 +424,13 @@ struct PresetDefinition {
     root: String,
     #[serde(default)]
     focus: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     parameter: Vec<ParameterDefinition>,
     #[serde(default)]
     nodes: BTreeMap<String, NodeDefinition>,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum PresetKind {
     Dojo,
@@ -411,19 +438,21 @@ enum PresetKind {
     DirectorySet,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ParameterDefinition {
     name: String,
     #[serde(rename = "type")]
     kind: ParameterKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
     min: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     max: Option<u16>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "is_false")]
     required: bool,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum ParameterKind {
     Integer,
@@ -436,7 +465,7 @@ enum ResolvedParameter {
     Command(Vec<String>),
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 enum NodeDefinition {
     Split {
@@ -446,26 +475,31 @@ enum NodeDefinition {
         second: String,
     },
     Pane {
+        #[serde(skip_serializing_if = "Option::is_none")]
         command: Option<String>,
-        #[serde(rename = "parameter-command")]
+        #[serde(rename = "parameter-command", skip_serializing_if = "Option::is_none")]
         parameter_command: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "is_false")]
         shell: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
-        #[serde(rename = "when-parameter")]
+        #[serde(rename = "when-parameter", skip_serializing_if = "Option::is_none")]
         when_parameter: Option<String>,
     },
     Grid {
         count: String,
         #[serde(rename = "pane-command")]
         pane_command: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
         cwd: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum OrientationDefinition {
     Columns,
@@ -1271,7 +1305,7 @@ fn expand_placeholders(value: &str, root: &Path) -> Result<String> {
     Ok(expanded.replace("{cwd}", cwd))
 }
 
-fn validate_direct_argv(argv: &[String], kind: &str) -> Result<()> {
+pub(crate) fn validate_direct_argv(argv: &[String], kind: &str) -> Result<()> {
     ensure!(!argv.is_empty(), "{kind} argv must not be empty");
     validate_argv_items(argv, false, kind)?;
     let launch = LaunchParameters {
@@ -1554,6 +1588,399 @@ fn is_shell_metacharacter(character: char) -> bool {
             | '{'
             | '}'
     )
+}
+
+/// Options controlling live-topology preset export.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PresetExportOptions<'a> {
+    /// Explicit preset identifier for a single Dojo, or identifier prefix for a
+    /// multi-Dojo Lair. When `None`, derived deterministically from the Dojo or
+    /// Lair name.
+    pub preset_name: Option<&'a str>,
+    /// Optional human-readable display name for a single-Dojo export.
+    pub display_name: Option<&'a str>,
+    /// Optional absolute base directory to rewrite matching pane working
+    /// directories as `{cwd}` (or `{cwd}/<relative>`).
+    pub relative_to: Option<&'a Path>,
+}
+
+/// Exports one live [`Dojo`] topology into a clean static v1 `presets.toml`
+/// document, round-trip validated with [`PresetCatalog::parse`].
+///
+/// # Errors
+///
+/// Returns an error when `relative_to` is not absolute, a preset name or label
+/// is invalid, the layout exceeds preset depth/pane bounds, a pane command or
+/// working directory cannot be represented safely, or round-trip parsing fails.
+pub fn export_dojo_preset(dojo: &Dojo, options: &PresetExportOptions<'_>) -> Result<String> {
+    if let Some(base) = options.relative_to {
+        ensure!(
+            base.is_absolute(),
+            "preset export relative_to directory must be absolute"
+        );
+    }
+    let preset_id = match options.preset_name {
+        Some(explicit) => {
+            validate_identifier("preset", explicit)?;
+            explicit.to_owned()
+        }
+        None => slugify_identifier(&dojo.name, "dojo"),
+    };
+    let mut commands = BTreeMap::new();
+    let definition = build_dojo_preset_definition(
+        dojo,
+        options.display_name,
+        options.relative_to,
+        &mut commands,
+    )?;
+    let mut presets = BTreeMap::new();
+    presets.insert(preset_id, definition);
+    finalize_exported_preset_file(&PresetFile {
+        version: PRESET_VERSION,
+        commands,
+        presets,
+    })
+}
+
+/// Exports every [`Dojo`] in one live [`Lair`] into a single static v1
+/// `presets.toml` document with shared deduplicated command aliases, round-trip
+/// validated with [`PresetCatalog::parse`].
+///
+/// # Errors
+///
+/// Returns an error when the Lair has no Dojos, exceeds [`MAX_CATALOG_PRESETS`],
+/// `relative_to` is not absolute, any Dojo cannot be represented safely, or
+/// round-trip parsing fails.
+pub fn export_lair_preset(lair: &Lair, options: &PresetExportOptions<'_>) -> Result<String> {
+    if let Some(base) = options.relative_to {
+        ensure!(
+            base.is_absolute(),
+            "preset export relative_to directory must be absolute"
+        );
+    }
+    ensure!(!lair.dojos.is_empty(), "cannot export a Lair with no Dojos");
+    ensure!(
+        lair.dojos.len() <= MAX_CATALOG_PRESETS,
+        "Lair contains {} Dojos; preset catalog maximum is {MAX_CATALOG_PRESETS}",
+        lair.dojos.len()
+    );
+    let prefix = match options.preset_name {
+        Some(explicit) => {
+            validate_identifier("preset", explicit)?;
+            explicit.to_owned()
+        }
+        None => slugify_identifier(&lair.name, "lair"),
+    };
+    let mut commands = BTreeMap::new();
+    let mut presets = BTreeMap::new();
+    let single_dojo = lair.dojos.len() == 1;
+    for (index, dojo) in lair.dojos.iter().enumerate() {
+        let base_id = if single_dojo {
+            prefix.clone()
+        } else {
+            let suffix = slugify_identifier(&dojo.name, &format!("dojo-{}", index + 1));
+            join_identifier_bounded(&prefix, &suffix)
+        };
+        let preset_id = unique_identifier(&base_id, |candidate| presets.contains_key(candidate));
+        let display_override = single_dojo.then_some(options.display_name).flatten();
+        let definition = build_dojo_preset_definition(
+            dojo,
+            display_override,
+            options.relative_to,
+            &mut commands,
+        )
+        .with_context(|| format!("export Dojo {:?}", dojo.name))?;
+        presets.insert(preset_id, definition);
+    }
+    finalize_exported_preset_file(&PresetFile {
+        version: PRESET_VERSION,
+        commands,
+        presets,
+    })
+}
+
+fn finalize_exported_preset_file(file: &PresetFile) -> Result<String> {
+    let rendered = toml::to_string_pretty(&file).context("serialize exported presets.toml")?;
+    PresetCatalog::parse(&rendered).context("round-trip validate exported presets.toml")?;
+    Ok(rendered)
+}
+
+struct DojoExportState<'a> {
+    relative_to: Option<&'a Path>,
+    commands: &'a mut BTreeMap<String, CommandDefinition>,
+    nodes: BTreeMap<String, NodeDefinition>,
+    next_split: usize,
+    next_pane: usize,
+    focus_splint: splinterm_core::SplintId,
+    focus_node: Option<String>,
+    first_pane: Option<String>,
+}
+
+fn build_dojo_preset_definition(
+    dojo: &Dojo,
+    display_name_override: Option<&str>,
+    relative_to: Option<&Path>,
+    commands: &mut BTreeMap<String, CommandDefinition>,
+) -> Result<PresetDefinition> {
+    let dojo_name = sanitize_exported_label(&dojo.name, "Dojo")?;
+    let display_name = match display_name_override {
+        Some(explicit) => {
+            validate_label("preset display name", explicit)?;
+            Some(explicit.to_owned())
+        }
+        None => Some(dojo_name.clone()),
+    };
+    let mut state = DojoExportState {
+        relative_to,
+        commands,
+        nodes: BTreeMap::new(),
+        next_split: 0,
+        next_pane: 0,
+        focus_splint: dojo.default_focus,
+        focus_node: None,
+        first_pane: None,
+    };
+    let root = export_layout_node(&dojo.root, 1, &mut state)?;
+    ensure!(
+        state.next_pane <= MAX_PRESET_PANES,
+        "Dojo contains {} panes; preset maximum is {MAX_PRESET_PANES}",
+        state.next_pane
+    );
+    let focus = state
+        .focus_node
+        .or(state.first_pane)
+        .context("exported Dojo contains no panes")?;
+    Ok(PresetDefinition {
+        kind: PresetKind::Dojo,
+        display_name,
+        name: dojo_name,
+        root,
+        focus,
+        parameter: Vec::new(),
+        nodes: state.nodes,
+    })
+}
+
+fn export_layout_node(
+    node: &LayoutNode,
+    depth: usize,
+    state: &mut DojoExportState<'_>,
+) -> Result<String> {
+    ensure!(
+        depth <= MAX_PRESET_DEPTH,
+        "layout depth exceeds preset maximum of {MAX_PRESET_DEPTH}"
+    );
+    match node {
+        LayoutNode::Branch {
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            state.next_split += 1;
+            let name = if depth == 1 {
+                "main".to_owned()
+            } else {
+                format!("split-{}", state.next_split)
+            };
+            let first_name = export_layout_node(first, depth + 1, state)?;
+            let second_name = export_layout_node(second, depth + 1, state)?;
+            let orientation = match axis {
+                Axis::Horizontal => OrientationDefinition::Columns,
+                Axis::Vertical => OrientationDefinition::Rows,
+            };
+            state.nodes.insert(
+                name.clone(),
+                NodeDefinition::Split {
+                    orientation,
+                    ratio: ratio.get(),
+                    first: first_name,
+                    second: second_name,
+                },
+            );
+            Ok(name)
+        }
+        LayoutNode::Leaf(splint) => {
+            state.next_pane += 1;
+            ensure!(
+                state.next_pane <= MAX_PRESET_PANES,
+                "layout contains more than {MAX_PRESET_PANES} panes"
+            );
+            let name = format!("pane-{}", state.next_pane);
+            if state.first_pane.is_none() {
+                state.first_pane = Some(name.clone());
+            }
+            if splint.id == state.focus_splint {
+                state.focus_node = Some(name.clone());
+            }
+            let pane_node = export_splint_node(splint, state.relative_to, state.commands)?;
+            state.nodes.insert(name.clone(), pane_node);
+            Ok(name)
+        }
+    }
+}
+
+fn export_splint_node(
+    splint: &Splint,
+    relative_to: Option<&Path>,
+    commands: &mut BTreeMap<String, CommandDefinition>,
+) -> Result<NodeDefinition> {
+    let cwd = export_pane_cwd(&splint.cwd, relative_to)?;
+    let title = sanitize_exported_label(&splint.title, "shell")?;
+    let (command, shell) = if splint.command.is_empty() {
+        (None, true)
+    } else {
+        validate_direct_argv(&splint.command, "exported pane command")?;
+        let alias = intern_command_alias(&splint.command, commands)?;
+        (Some(alias), false)
+    };
+    Ok(NodeDefinition::Pane {
+        command,
+        parameter_command: None,
+        shell,
+        cwd: Some(cwd),
+        title: Some(title),
+        when_parameter: None,
+    })
+}
+
+fn intern_command_alias(
+    argv: &[String],
+    commands: &mut BTreeMap<String, CommandDefinition>,
+) -> Result<String> {
+    if let Some((existing, _)) = commands.iter().find(|(_, def)| {
+        matches!(def, CommandDefinition::Argv { argv: existing_argv, unrestricted: false } if existing_argv == argv)
+    }) {
+        return Ok(existing.clone());
+    }
+    ensure!(
+        commands.len() < MAX_CATALOG_COMMANDS,
+        "exported preset exceeds maximum of {MAX_CATALOG_COMMANDS} command aliases"
+    );
+    let executable_hint = Path::new(&argv[0])
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cmd");
+    let base = slugify_identifier(executable_hint, "cmd");
+    let alias = unique_identifier(&base, |candidate| commands.contains_key(candidate));
+    commands.insert(
+        alias.clone(),
+        CommandDefinition::Argv {
+            argv: argv.to_vec(),
+            unrestricted: false,
+        },
+    );
+    Ok(alias)
+}
+
+fn export_pane_cwd(cwd: &Path, relative_to: Option<&Path>) -> Result<String> {
+    let cwd_str = cwd
+        .to_str()
+        .context("exported pane cwd must be valid UTF-8")?;
+    ensure!(!cwd_str.is_empty(), "exported pane cwd must not be empty");
+    if let Some(base) = relative_to {
+        if cwd == base {
+            return Ok("{cwd}".to_owned());
+        }
+        if let Ok(relative) = cwd.strip_prefix(base)
+            && !relative.as_os_str().is_empty()
+            && relative
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+            && let Some(relative_str) = relative.to_str()
+        {
+            let templated = format!("{{cwd}}/{relative_str}");
+            validate_template("exported pane cwd", &templated)?;
+            return Ok(templated);
+        }
+    }
+    validate_template("exported pane cwd", cwd_str)?;
+    Ok(cwd_str.to_owned())
+}
+
+fn sanitize_exported_label(raw: &str, fallback: &str) -> Result<String> {
+    let cleaned: String = raw
+        .chars()
+        .filter(|&ch| !ch.is_control() && !matches!(ch, '{' | '}'))
+        .collect();
+    let trimmed = cleaned.trim();
+    let candidate = if trimmed.is_empty() {
+        fallback
+    } else {
+        trimmed
+    };
+    let mut bounded = String::new();
+    for ch in candidate.chars() {
+        if bounded.len() + ch.len_utf8() > MAX_LABEL_BYTES {
+            break;
+        }
+        bounded.push(ch);
+    }
+    let bounded = bounded.trim();
+    let final_label = if bounded.is_empty() {
+        fallback.to_owned()
+    } else {
+        bounded.to_owned()
+    };
+    validate_label("exported preset label", &final_label)?;
+    Ok(final_label)
+}
+
+fn slugify_identifier(raw: &str, fallback: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = false;
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() {
+            slug.push(char::from(byte.to_ascii_lowercase()));
+            last_dash = false;
+        } else if matches!(byte, b'.' | b'_') && !slug.is_empty() {
+            slug.push(char::from(byte));
+            last_dash = false;
+        } else if !slug.is_empty() && !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= MAX_IDENTIFIER_BYTES {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() {
+        fallback.to_owned()
+    } else {
+        slug
+    }
+}
+
+fn join_identifier_bounded(prefix: &str, suffix: &str) -> String {
+    let combined = format!("{prefix}.{suffix}");
+    if combined.len() <= MAX_IDENTIFIER_BYTES {
+        return combined;
+    }
+    let prefix_budget = MAX_IDENTIFIER_BYTES.saturating_sub(suffix.len() + 1);
+    if prefix_budget >= 4 {
+        format!("{}.{suffix}", &prefix[..prefix_budget])
+    } else {
+        combined[..MAX_IDENTIFIER_BYTES].to_owned()
+    }
+}
+
+fn unique_identifier(base: &str, exists: impl Fn(&str) -> bool) -> String {
+    if !exists(base) {
+        return base.to_owned();
+    }
+    for n in 2usize.. {
+        let suffix = format!("-{n}");
+        let budget = MAX_IDENTIFIER_BYTES.saturating_sub(suffix.len());
+        let stem = &base[..base.len().min(budget)];
+        let candidate = format!("{stem}{suffix}");
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!("unbounded counter yields a unique identifier")
 }
 
 #[cfg(test)]
@@ -2354,5 +2781,183 @@ command="editor"
             assert!(error.offset <= input.len());
             assert!(!error.to_string().contains("secret"));
         }
+    }
+
+    fn assert_pane(
+        node: &PresetLayoutLaunch,
+        expected_title: &str,
+        expected_cwd: &Path,
+        expected_argv: &[&str],
+    ) {
+        let PresetLayoutLaunch::Pane { title, launch, .. } = node else {
+            panic!("expected pane {expected_title:?}");
+        };
+        assert_eq!(title, expected_title);
+        assert_eq!(launch.cwd, expected_cwd);
+        assert_eq!(launch.command, expected_argv);
+    }
+
+    #[test]
+    fn export_dojo_preset_round_trips_split_layout_commands_and_relative_cwd() {
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("splinterm-export-{nonce}"));
+        let subdir = root.join("crates").join("app");
+        let outside = std::env::temp_dir().join(format!("splinterm-export-out-{nonce}"));
+        fs::create_dir_all(&subdir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let mut editor = Splint::shell(root.clone());
+        editor.title = "Editor".to_owned();
+        editor.title_set = true;
+        editor.command = vec!["nvim".to_owned(), "src/main.rs".to_owned()];
+
+        let mut tests = Splint::shell(subdir.clone());
+        tests.title = "Tests".to_owned();
+        tests.title_set = true;
+        tests.command = vec!["cargo".to_owned(), "test".to_owned()];
+
+        let mut logs = Splint::shell(outside.clone());
+        logs.title = "Logs".to_owned();
+        logs.title_set = true;
+
+        let focus_id = tests.id;
+        let dojo = Dojo {
+            id: splinterm_core::DojoId::new(),
+            name: "Review Workspace".to_owned(),
+            default_focus: focus_id,
+            root: LayoutNode::Branch {
+                axis: Axis::Horizontal,
+                ratio: SplitRatio::new(620).unwrap(),
+                first: Box::new(LayoutNode::Leaf(editor)),
+                second: Box::new(LayoutNode::Branch {
+                    axis: Axis::Vertical,
+                    ratio: SplitRatio::new(400).unwrap(),
+                    first: Box::new(LayoutNode::Leaf(tests)),
+                    second: Box::new(LayoutNode::Leaf(logs)),
+                }),
+            },
+        };
+
+        let toml = export_dojo_preset(
+            &dojo,
+            &PresetExportOptions {
+                preset_name: Some("review-dev"),
+                display_name: Some("Review Dev"),
+                relative_to: Some(&root),
+            },
+        )
+        .unwrap();
+        assert!(toml.contains("cwd = \"{cwd}\""));
+        assert!(toml.contains("cwd = \"{cwd}/crates/app\""));
+        assert!(toml.contains(&outside.display().to_string()));
+
+        let catalog = PresetCatalog::parse(&toml).unwrap();
+        let compiled = catalog
+            .compile(
+                "review-dev",
+                &PresetCompileContext {
+                    root_cwd: &root,
+                    editor: None,
+                    shell: None,
+                    login_shell: true,
+                    scrollback_lines: 1000,
+                },
+            )
+            .unwrap();
+        assert_eq!(compiled.name, "Review Workspace");
+        assert_eq!(compiled.focus.as_str(), "pane-2");
+        assert_eq!(compiled.root.pane_count(), 3);
+        let PresetLayoutLaunch::Split {
+            orientation,
+            ratio,
+            first,
+            second,
+        } = &compiled.root
+        else {
+            panic!("expected root split");
+        };
+        assert_eq!(
+            (*orientation, ratio.get()),
+            (PresetOrientation::Columns, 620)
+        );
+        assert_pane(first, "Editor", &root, &["nvim", "src/main.rs"]);
+        let PresetLayoutLaunch::Split {
+            orientation,
+            ratio,
+            first,
+            second,
+        } = second.as_ref()
+        else {
+            panic!("expected nested split");
+        };
+        assert_eq!((*orientation, ratio.get()), (PresetOrientation::Rows, 400));
+        assert_pane(first, "Tests", &subdir, &["cargo", "test"]);
+        assert_pane(second, "Logs", &outside, &[]);
+
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn export_lair_preset_deduplicates_commands_and_handles_multiple_dojos() {
+        let mut lair = Lair::new("Platform Ops", PathBuf::from("/srv/ops"));
+        let mut first_pane = Splint::shell(PathBuf::from("/srv/ops"));
+        first_pane.command = vec!["htop".to_owned()];
+        let second_dojo = Dojo {
+            id: splinterm_core::DojoId::new(),
+            name: "Metrics".to_owned(),
+            default_focus: first_pane.id,
+            root: LayoutNode::Leaf(first_pane),
+        };
+        let mut third_pane = Splint::shell(PathBuf::from("/srv/ops/sub"));
+        third_pane.command = vec!["htop".to_owned()];
+        let third_dojo = Dojo {
+            id: splinterm_core::DojoId::new(),
+            name: "Metrics".to_owned(),
+            default_focus: third_pane.id,
+            root: LayoutNode::Leaf(third_pane),
+        };
+        lair.dojos.push(second_dojo);
+        lair.dojos.push(third_dojo);
+
+        let toml = export_lair_preset(
+            &lair,
+            &PresetExportOptions {
+                preset_name: None,
+                display_name: None,
+                relative_to: Some(Path::new("/srv/ops")),
+            },
+        )
+        .unwrap();
+
+        let catalog = PresetCatalog::parse(&toml).unwrap();
+        let names: Vec<&str> = catalog.names().collect();
+        assert_eq!(names.len(), 3);
+        assert!(names.contains(&"platform-ops.dojo-1"));
+        assert!(names.contains(&"platform-ops.metrics"));
+        assert!(names.contains(&"platform-ops.metrics-2"));
+        // Shared `htop` command is deduplicated into a single alias.
+        assert_eq!(toml.matches("argv = [\"htop\"]").count(), 1);
+    }
+
+    #[test]
+    fn export_rejects_relative_base_and_empty_lair() {
+        let dojo = Dojo::with_shell("Work", PathBuf::from("/tmp"));
+        assert!(
+            export_dojo_preset(
+                &dojo,
+                &PresetExportOptions {
+                    relative_to: Some(Path::new("relative/dir")),
+                    ..PresetExportOptions::default()
+                },
+            )
+            .is_err()
+        );
+        let mut lair = Lair::new("Empty", PathBuf::from("/tmp"));
+        lair.dojos.clear();
+        assert!(export_lair_preset(&lair, &PresetExportOptions::default()).is_err());
     }
 }

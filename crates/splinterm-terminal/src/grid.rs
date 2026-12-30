@@ -18,7 +18,10 @@ use serde::{
     de::{SeqAccess, Visitor},
 };
 
-use crate::{Color, Coordinate, Cursor, Row, ScrollRegion, row::MAX_CHECKPOINT_COLUMNS};
+use crate::{
+    Color, Coordinate, Cursor, Row, ScrollRegion, hyperlink::HyperlinkTable,
+    row::MAX_CHECKPOINT_COLUMNS,
+};
 
 /// Covers the protocol maximum of 1,000,000 scrollback lines plus the screen,
 /// rounded up to the power-of-two ring capacity.
@@ -143,7 +146,11 @@ impl Grid {
         (self.next_row_id, self.history_generation)
     }
 
-    pub(crate) fn checkpoint_is_valid(&self, composed_entries: usize) -> bool {
+    pub(crate) fn checkpoint_is_valid(
+        &self,
+        composed_entries: usize,
+        hyperlinks: &HyperlinkTable,
+    ) -> bool {
         let capacity = self.rows.len();
         if !capacity.is_power_of_two()
             || capacity > MAX_CHECKPOINT_GRID_ROWS
@@ -180,7 +187,7 @@ impl Grid {
                     if *id == 0
                         || row.len() != self.columns
                         || !seen_ids.insert(*id)
-                        || !row.checkpoint_is_valid(composed_entries)
+                        || !row.checkpoint_is_valid(composed_entries, hyperlinks)
                     {
                         return false;
                     }
@@ -768,6 +775,45 @@ impl Grid {
             rows.push_back((id, row));
         }
         (rows.into(), has_older)
+    }
+
+    /// Retained rows oldest-first (scrollback followed by live screen), each with its stable id.
+    pub(crate) fn rows_chronological(&self) -> impl Iterator<Item = (u64, &Row)> {
+        let start = self.scrollback_start(self.screen_rows);
+        let mask = self.rows.len() - 1;
+        (0..self.rows.len()).filter_map(move |distance| {
+            let index = start.wrapping_add(distance) & mask;
+            let row = self.rows[index].as_ref()?;
+            let id = self.row_ids[index];
+            assert_ne!(id, 0, "allocated row has stable identity");
+            Some((id, row))
+        })
+    }
+
+    pub(crate) fn clear_all_semantic_prompts(&mut self) {
+        for row in self.rows.iter_mut().flatten() {
+            row.clear_semantic_prompt();
+        }
+    }
+
+    pub(crate) fn has_v3_extensions(&self) -> bool {
+        self.rows.iter().flatten().any(Row::has_v3_extensions)
+    }
+
+    pub(crate) fn clear_all_hyperlinks(&mut self) {
+        for row in self.rows.iter_mut().flatten() {
+            row.clear_hyperlinks();
+        }
+    }
+
+    pub(crate) fn strip_unknown_hyperlinks(&mut self, hyperlinks: &HyperlinkTable) {
+        for row in self.rows.iter_mut().flatten() {
+            row.strip_unknown_hyperlinks(hyperlinks);
+        }
+    }
+
+    pub(crate) fn rows_iter(&self) -> impl Iterator<Item = &Row> {
+        self.rows.iter().flatten()
     }
 
     /// Retained rows newest-first, each with its id and whether it is in

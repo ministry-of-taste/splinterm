@@ -299,6 +299,65 @@ class PrepareCandidateTests(unittest.TestCase):
             )
             self.assertTrue((root / "out" / "SHA256SUMS").is_file())
 
+    def test_assemble_supports_aarch64_candidates(self) -> None:
+        commit = "d" * 40
+        with tempfile.TemporaryDirectory(prefix="splinterm-assemble-arm-") as value:
+            root = Path(value)
+            main_package = root / "main.pkg.tar.zst"
+            mcp_package = root / "mcp.pkg.tar.zst"
+            main_package.write_bytes(b"main-arm")
+            mcp_package.write_bytes(b"mcp-arm")
+            arguments = MODULE.parser().parse_args(
+                [
+                    "create",
+                    "--repository", "ministry-of-taste/splinterm",
+                    "--commit", commit,
+                    "--version", "0.3.0",
+                    "--previous-version-tag", "v0.2.0",
+                    "--architecture", "aarch64",
+                    "--ci-attestation", str(root / "ci.json"),
+                    "--splinterm", str(main_package),
+                    "--splinterm-mcp", str(mcp_package),
+                    "--output", str(root / "out"),
+                    "--workflow-run", "https://github.com/ministry-of-taste/splinterm/actions/runs/2",
+                ]
+            )
+            with (
+                mock.patch.object(
+                    MODULE, "validate_candidate", return_value=(commit, "0.3.0", "v0.2.0")
+                ),
+                mock.patch.object(MODULE, "validate_ci_attestation", return_value={"run_id": 2}),
+                mock.patch.object(
+                    MODULE,
+                    "create_source_archive",
+                    side_effect=lambda c, v, out: out.write_bytes(b"archive"),
+                ),
+                mock.patch.object(
+                    MODULE, "validate_binary_release_urls", side_effect=lambda text, version: text
+                ),
+                mock.patch.object(
+                    MODULE,
+                    "write_srcinfo",
+                    side_effect=lambda recipe: (
+                        (recipe / ".SRCINFO").write_text("pkgbase = splinterm\n", encoding="utf-8"),
+                        recipe / ".SRCINFO",
+                    )[1],
+                ),
+                mock.patch.object(
+                    MODULE,
+                    "create_notes",
+                    side_effect=lambda c, v, out: out.write_text(f"# Splinterm {v}\n", encoding="utf-8"),
+                ),
+            ):
+                manifest = MODULE.assemble(arguments)
+            self.assertEqual(manifest["architecture"], "aarch64")
+            paths = {asset["path"] for asset in manifest["assets"]}
+            self.assertIn(f"splinterm-{commit}-aarch64.pkg.tar.zst", paths)
+            self.assertIn(f"splinterm-mcp-{commit}-aarch64.pkg.tar.zst", paths)
+            aur_bin = (root / "out" / "aur-bin" / "PKGBUILD").read_text(encoding="utf-8")
+            self.assertIn("arch=('aarch64')\n", aur_bin)
+            self.assertNotIn("arch=('x86_64')", aur_bin)
+
     def test_manifest_example_is_json_serializable(self) -> None:
         manifest = {
             "schema": MODULE.SCHEMA,

@@ -91,13 +91,14 @@ use rustix::{
     net::RecvFlags,
 };
 use splinterm_protocol::{
-    ClientFrame, ClientRole, ErrorCode, PROTOCOL_VERSION, ProtocolError, Request, Response,
-    ServerFrame, encode_frame,
+    ClientFrame, ClientRole, ErrorCode, MIN_COMPATIBLE_PROTOCOL_VERSION, PROTOCOL_VERSION,
+    ProtocolError, Request, Response, ServerFrame, encode_frame,
     handoff_outcome::{HandoffOutcome, HandoffOutcomeKind},
     handoff_prepare::{
         HandoffDescriptorError, HandoffPrepareDescriptors, ReceivedBytes, accept_handoff_prepare,
         recv_with_descriptors,
     },
+    protocol_version_supported,
     window_resume::{
         WindowResumeRecord, WindowResumeTab, seal_window_resume_record, valid_app_id,
         window_resume_arguments,
@@ -275,7 +276,7 @@ impl AnchorConnection {
         };
         anchor
             .write(&ClientFrame::Hello {
-                minimum_version: PROTOCOL_VERSION,
+                minimum_version: MIN_COMPATIBLE_PROTOCOL_VERSION,
                 maximum_version: PROTOCOL_VERSION,
                 role: ClientRole::TrustedUi,
                 handoff_window: true,
@@ -292,7 +293,7 @@ impl AnchorConnection {
                 version,
                 daemon_generation,
                 ..
-            } if version == PROTOCOL_VERSION && daemon_generation != 0 => {
+            } if protocol_version_supported(version) && daemon_generation != 0 => {
                 anchor.daemon_generation = daemon_generation;
                 Ok(anchor)
             }
@@ -610,12 +611,14 @@ impl Drop for ClientInheritance<'_> {
 /// The installed client this Window runs from: the canonical path of the
 /// running executable, when it is named `splinterm` and still names the
 /// running image itself. Captured when the Window starts, before an upgrade
-/// can replace the file. `None` for a Window running from a memfd (one
-/// already relaunched across an adoption) or from a replaced file.
+/// can replace the file. A sealed, relaunched Window resolves the installed
+/// rollback target within its package authority, including after another move.
 #[must_use]
 pub fn installed_client_path() -> Option<PathBuf> {
     let running = fs::metadata("/proc/self/exe").ok()?;
-    let path = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let Ok(path) = fs::canonicalize(std::env::current_exe().ok()?) else {
+        return splinterd::handoff_coordinator::rollback_client_for_snapshot();
+    };
     if path.file_name() != Some(OsStr::new("splinterm")) {
         return None;
     }

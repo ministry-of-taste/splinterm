@@ -1,7 +1,8 @@
 # ADR 0011: guarded in-place daemon re-exec for compatible upgrades
 
-- **Status:** Accepted for `0.2.0`; implementation pending; remembered agent grants across upgrade amended by [ADR 0014](0014-easy-agent-access.md) (amendment below)
+- **Status:** Accepted and implemented (`0.2.0`–`0.3.0`); remembered agent grants across upgrade amended by [ADR 0014](0014-easy-agent-access.md); amended for `0.4.0` with protocol `51..=52` and checkpoint `v2..=v3` range negotiation, chained re-execs, Nix trusted-profile live upgrades, and `WindowResumeRecord` v2 mixed-endpoint restore
 - **Date:** 2026-08-14
+- **Amended:** 2026-10-20, 2026-12-28 (`0.4.0`)
 
 ## Context
 
@@ -279,3 +280,57 @@ handoff state, and this ADR treats them as follows:
   remembered identities again. Loading a definition never restores an old
   connection's authority, and the resume ticket never restores an agent's
   controller.
+
+## Amendment (0.4.0): version ranges, chained re-execs, Nix trusted-profile upgrades, and mixed-tab resume v2
+
+Splinterm `0.4.0` closes four operational gaps left by the `0.2.0`–`0.3.0`
+implementation while keeping sealed executable snapshots, descriptor-only
+`execveat`, and fail-closed verification intact:
+
+1. **Version-range negotiation (`protocol 51..=52`, `checkpoint v2..=v3`):**
+   - `handoff_preflight.rs`, `handoff_checkpoint.rs`, and `splinterd` now
+     advertise explicit `MIN..=MAX` ranges (`MIN_COMPATIBLE_PROTOCOL_VERSION..=PROTOCOL_VERSION`,
+     `51..=52`, and `CHECKPOINT_SCHEMA_MIN..=CHECKPOINT_SCHEMA_MAX`, `2..=3`)
+     and negotiate the highest common wire version and terminal-checkpoint
+     schema across generations (`prepare_pty_handoff_within_schema` and
+     `restore_handoff_checkpoint_with_schema`).
+   - Upgrading from `0.3.0` to `0.4.0` remains the final one-time confirmed
+     restart boundary because `0.3.0` advertised exact version `51` / schema
+     `v2` only; subsequent compatible upgrades from `0.4.0` onward negotiate
+     overlapping ranges live.
+2. **Chained in-place re-execs:**
+   - Across `StagedAdoption::commit`, the adopted generation now retains the
+     already-verified forward sealed daemon+client memfd pair as its next
+     `RetainedRollbackExecutables` (`RollbackHandoffAuthority::from_adopted`),
+     removing the earlier `SpentByHandoff` barrier and advancing
+     `daemon_generation` across successive live upgrades without requiring an
+     intervening cold restart.
+3. **Nix trusted-profile live-upgrade path (`x86_64` and `aarch64`):**
+   - Because `/nix/store/<hash>-splinterm` outputs are immutable and never
+     update in place, `splinterd` now resolves the forward `/nix/store/<output>/bin/{splinterd,splinterm}`
+     pair from a trusted profile symlink (`SPLINTERD_NIX_PROFILE_BIN`,
+     `/run/current-system/sw/bin`, or `/etc/profiles/per-user/$USER/bin`) via
+     `openat2`.
+   - Before sealing, the daemon verifies `/nix/store` root ownership, store
+     output ownership and permissions, and the adjacent
+     `package-provenance-v1.json` (parameterized by `std::env::consts::ARCH`
+     for both `x86_64` and `aarch64`), then binds the forward manifest's
+     `install_prefix` to the new store output's `bin/`. Non-Nix prefixes
+     remain strictly bound to `inputs.install_prefix`.
+4. **`WindowResumeRecord` v2 for mixed local+remote Windows:**
+   - `crates/splinterm-protocol/src/window_resume.rs` preserves v1 decode and
+     adds `WINDOW_RESUME_RECORD_VERSION_V2 = 2` (passed via
+     `--splinterm-internal-window-resume-fd-v2` and
+     `--splinterm-internal-continuation-fd-v2`).
+   - Each tab entry carries `endpoint_kind: u8` (`0 = Local`, `1 = Remote`)
+     plus an index into a bounded deduplicated profile-name table (at most 16
+     validated profile names of at most 64 bytes each; still zero credentials
+     or terminal bodies; max record size `<= 4096` bytes).
+   - When a mixed local+remote Window re-execs through the sealed forward
+     client snapshot on a local daemon upgrade, local tabs resume through the
+     local-only continuation ticket as before, while remote tabs restore in
+     exact tab order in a visible **"Reconnecting..."** state and reconnect
+     automatically via non-interactive SSH (`BatchMode=yes`, askpass stripped),
+     falling back to an explicit **Reconnect** button if interactive auth is
+     required. Remote shells remain live because the remote `splinterd` owns
+     them independently of the local client process.

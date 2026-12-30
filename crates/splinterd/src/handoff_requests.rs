@@ -31,9 +31,9 @@
 //!
 //! Support is not the whole answer. The dry-run report also names, and
 //! `Execute` is refused before the gate for, open transient Lairs (D1), a
-//! daemon that is not an installed package build, and one without a
-//! retained rollback pair, which includes every daemon that was itself
-//! started by a live handoff (D8).
+//! daemon that is not an installed package build, one without a retained
+//! rollback pair, or a daemon with unverified required workload scopes after
+//! an in-process failed-exec resume.
 //!
 //! The test-only `vm-acceptance-live-handoff` feature (Plan 0061 M3.17,
 //! operator-approved 2026-10-19) treats window continuity as ready for a
@@ -51,6 +51,7 @@
 //! acknowledge (M3.13).
 
 use splinterd::{
+    executable_snapshot::RetainedRollbackExecutables,
     handoff_compatibility::{HandoffCapabilities, VersionRange},
     handoff_coordinator::{
         ForwardHandoffAuthority, HandoffCoordinatorError, RollbackHandoffAuthority,
@@ -135,8 +136,6 @@ const fn vm_acceptance_build() -> bool {
 /// in an `Execute` refusal's message and the daemon's log.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum LiveHandoffUnsupported {
-    /// A Nix-store build. These daemons upgrade by restarting.
-    NixStore,
     /// Window continuity is not ready: [`WINDOW_CONTINUITY_READY`] is false,
     /// as only in a build from before live handoff was enabled for 0.2.0.
     /// No build of this source reports it; it keeps the readiness input of
@@ -151,9 +150,6 @@ impl LiveHandoffUnsupported {
     /// The cause, worded for an `Execute` refusal.
     pub(crate) const fn message(self) -> &'static str {
         match self {
-            Self::NixStore => {
-                "live handoff is not supported for Nix-store installations. Restart the daemon to run the upgraded build"
-            }
             Self::WindowContinuityPending => {
                 "live handoff is not available in this build because open Windows cannot survive it; restart the daemon to run the upgraded build"
             }
@@ -164,21 +160,16 @@ impl LiveHandoffUnsupported {
     }
 }
 
-/// The one decision that allows live handoff (Plan 0061 M3.11b): the
-/// dry-run report adds `Unsupported` exactly when this refuses, `Execute`
-/// is refused before the gate whenever it refuses, and the binary arms the
-/// forward exec only when it allows.
+/// The one decision that allows live handoff: the dry-run report adds
+/// `Unsupported` exactly when this refuses, `Execute` is refused before the
+/// gate whenever it refuses, and the binary arms the forward exec only when
+/// it allows.
 ///
-/// Nix is detected from the compiled build provenance (`nix-store`, which
-/// `nix/package.nix` sets for a clean Nix build). A Nix build from a dirty
-/// tree is `unpackaged` and is refused as not packaged. A daemon under
-/// `/nix/store` that claims any other provenance cannot retain rollback
-/// authority, because a package record's location must match its kind.
+/// Since Splinterm 0.4.0, Nix-store builds support live handoff through
+/// trusted Nix profile symlinks alongside Arch/distribution packages.
 ///
 /// # Errors
-/// Returns the cause whenever live handoff is unavailable. Nix is checked
-/// first, so a Nix-store daemon is named as such whatever window continuity
-/// says, in the VM acceptance build too.
+/// Returns the cause whenever live handoff is unavailable.
 pub(crate) fn live_handoff_support(
     provenance: HandoffBuildProvenance,
 ) -> Result<(), LiveHandoffUnsupported> {
@@ -190,12 +181,9 @@ pub(crate) fn live_handoff_support(
 /// build since enablement; only unit tests pass `false`, to cover a build
 /// without window continuity.
 fn live_handoff_support_with(
-    provenance: HandoffBuildProvenance,
+    _provenance: HandoffBuildProvenance,
     window_continuity_ready: bool,
 ) -> Result<(), LiveHandoffUnsupported> {
-    if provenance == HandoffBuildProvenance::NixStore {
-        return Err(LiveHandoffUnsupported::NixStore);
-    }
     if !window_continuity_ready {
         return Err(LiveHandoffUnsupported::WindowContinuityPending);
     }
@@ -225,11 +213,13 @@ const fn wire_provenance(kind: BuildProvenanceKind) -> HandoffBuildProvenance {
     }
 }
 
-/// What startup learned about the daemon's rollback authority.
+/// What startup or handoff adoption learned about the daemon's rollback authority.
 pub(crate) enum RollbackAuthority {
     /// The sealed packaged daemon/client rollback pair is retained for the
     /// daemon's life. Each handoff attempt borrows it to prepare the forward
-    /// pair and never consumes it.
+    /// pair and never consumes it. Adopted generations re-establish this from
+    /// their retained sealed memfd pair so chained live upgrades work without
+    /// a restart.
     Retained {
         authority: Box<RollbackHandoffAuthority>,
     },
@@ -237,19 +227,7 @@ pub(crate) enum RollbackAuthority {
     NotPackaged,
     /// The daemon is packaged, but its rollback pair could not be retained.
     Unavailable,
-    /// This daemon was started by a live handoff: it is the adopted forward
-    /// daemon or the rollback daemon. Its sealed rollback pair closed at the
-    /// adoption commit, and no new one is captured, so it can perform no
-    /// further live handoff until it restarts (Plan 0061 D8). Rebuilding
-    /// rollback authority after a handoff is deferred to Milestone 4. On the
-    /// wire this is `RollbackUnavailable`; an `Execute` refusal names the
-    /// restart ([`SPENT_BY_HANDOFF`]).
-    SpentByHandoff,
 }
-
-/// Why an adopted or rollback daemon refuses another live handoff, worded
-/// for an `Execute` refusal (Plan 0061 D8).
-pub(crate) const SPENT_BY_HANDOFF: &str = "this daemon was itself started by a live upgrade or a rollback and keeps no rollback copy, so another live upgrade needs a daemon restart first";
 
 impl RollbackAuthority {
     /// Classifies the startup rollback capture, which must agree with the
@@ -284,11 +262,39 @@ impl RollbackAuthority {
         }
     }
 
-    /// The retained rollback pair, when startup retained one.
+    /// Re-establishes rollback authority after a live handoff commit from the
+    /// retained sealed daemon+client memfd pair so subsequent chained live
+    /// upgrades work without a restart. Fails closed to `Unavailable` if the
+    /// retained pair or installed provenance record cannot be verified.
+    pub(crate) fn from_adopted(
+        retained: Option<RetainedRollbackExecutables>,
+        install_prefix: &InstallPrefix,
+        rollback: bool,
+    ) -> Self {
+        let Some(executables) = retained else {
+            warn!("adopted daemon has no retained executable pair for chained handoff");
+            return Self::Unavailable;
+        };
+        match RollbackHandoffAuthority::from_adopted(executables, install_prefix, rollback) {
+            Ok(authority) => Self::Retained {
+                authority: Box::new(authority),
+            },
+            Err(HandoffCoordinatorError::NotPackaged) => {
+                debug!("adopted development daemon has no packaged rollback authority");
+                Self::NotPackaged
+            }
+            Err(error) => {
+                warn!(%error, "adopted daemon could not retain chained rollback handoff authority");
+                Self::Unavailable
+            }
+        }
+    }
+
+    /// The retained rollback pair, when startup or adoption retained one.
     pub(crate) fn retained(&self) -> Option<&RollbackHandoffAuthority> {
         match self {
             Self::Retained { authority } => Some(authority),
-            Self::NotPackaged | Self::Unavailable | Self::SpentByHandoff => None,
+            Self::NotPackaged | Self::Unavailable => None,
         }
     }
 
@@ -296,9 +302,7 @@ impl RollbackAuthority {
         match self {
             Self::Retained { .. } => None,
             Self::NotPackaged => Some(HandoffBlockingReason::NotPackaged),
-            Self::Unavailable | Self::SpentByHandoff => {
-                Some(HandoffBlockingReason::RollbackUnavailable)
-            }
+            Self::Unavailable => Some(HandoffBlockingReason::RollbackUnavailable),
         }
     }
 
@@ -372,6 +376,7 @@ pub(crate) fn handoff_report(
     topology: &Topology,
     live_splints: usize,
     rollback: &RollbackAuthority,
+    unverified_workload_scopes: bool,
 ) -> Result<HandoffReport, ProtocolError> {
     let unavailable =
         || ProtocolError::new(ErrorCode::Internal, "daemon build identity is unavailable");
@@ -383,7 +388,7 @@ pub(crate) fn handoff_report(
         provenance: wire_provenance(provenance.kind),
     };
     let support = live_handoff_support(build.provenance);
-    let report = report_from(
+    let mut report = report_from(
         daemon_generation,
         build,
         running.capabilities,
@@ -392,6 +397,15 @@ pub(crate) fn handoff_report(
         rollback,
         support,
     );
+    if unverified_workload_scopes
+        && !report
+            .blocking_reasons
+            .contains(&HandoffBlockingReason::Unsupported)
+    {
+        report
+            .blocking_reasons
+            .push(HandoffBlockingReason::Unsupported);
+    }
     report.validate().map_err(|_| unavailable())?;
     Ok(report)
 }
@@ -462,35 +476,30 @@ fn report_from(
 /// `support` is [`live_handoff_support`] for the report's build, evaluated
 /// by the caller at `Execute` time and not read back from the report. Unit
 /// tests that drive the gate pass `Ok(())`. A refusal for unsupported live
-/// handoff names its cause (Nix, an unknown provenance, or missing window
+/// handoff names its cause (unknown provenance or missing window
 /// continuity) in the message, and its reasons always include
 /// `Unsupported`. Since Plan 0061 M3.11b,
 /// `Unsupported` refuses like every other reason: no part of the gate runs
 /// (no forward preparation, fence, capture, or runtime stop) while live
 /// handoff is unavailable.
 ///
-/// `rollback` is this daemon's rollback authority. An adopted or rollback
-/// daemon ([`RollbackAuthority::SpentByHandoff`]) always refuses, because its
-/// report names a rollback reason, and the message also says that a restart
-/// is needed first (Plan 0061 D8).
+/// A fresh or adopted daemon must have verified rollback authority. Both
+/// report the reason that prevents them from retaining a usable pair.
 ///
 /// # Errors
 /// Returns `HandoffUnavailable` naming every reason the report names.
 pub(crate) fn refuse_blocked_execute(
     report: &HandoffReport,
     support: Result<(), LiveHandoffUnsupported>,
-    rollback: &RollbackAuthority,
+    _rollback: &RollbackAuthority,
 ) -> Result<(), ProtocolError> {
     let mut reasons = report.blocking_reasons.clone();
-    let mut causes = Vec::with_capacity(2);
+    let mut causes = Vec::with_capacity(1);
     if let Err(unsupported) = support {
         if !reasons.contains(&HandoffBlockingReason::Unsupported) {
             reasons.push(HandoffBlockingReason::Unsupported);
         }
         causes.push(unsupported.message());
-    }
-    if matches!(rollback, RollbackAuthority::SpentByHandoff) {
-        causes.push(SPENT_BY_HANDOFF);
     }
     if reasons.is_empty() && causes.is_empty() {
         return Ok(());
@@ -663,25 +672,25 @@ mod tests {
         );
     }
 
-    /// Nix is refused for all of 0.2.0, whatever window continuity says, and
-    /// the `Execute` refusal names it.
+    /// Nix-store builds support live handoff via trusted profile symlinks in 0.4.0.
     #[test]
-    fn a_nix_store_build_is_unsupported_and_execute_names_nix() {
-        for ready in [false, true] {
-            assert_eq!(
-                live_handoff_support_with(HandoffBuildProvenance::NixStore, ready),
-                Err(LiveHandoffUnsupported::NixStore)
-            );
-        }
+    fn a_nix_store_build_supports_live_handoff() {
+        assert_eq!(
+            live_handoff_support_with(HandoffBuildProvenance::NixStore, true),
+            Ok(())
+        );
+        assert_eq!(
+            live_handoff_support_with(HandoffBuildProvenance::NixStore, false),
+            Err(LiveHandoffUnsupported::WindowContinuityPending)
+        );
         assert_eq!(
             live_handoff_support(HandoffBuildProvenance::NixStore),
-            Err(LiveHandoffUnsupported::NixStore)
+            Ok(())
         );
         let nix = HandoffBuild {
             provenance: HandoffBuildProvenance::NixStore,
             ..build()
         };
-        // The shipped decision, with window continuity ready.
         let support = live_handoff_support(nix.provenance);
         let report = report_from(
             FRESH_DAEMON_GENERATION,
@@ -696,29 +705,12 @@ mod tests {
         assert_eq!(report.build.provenance, HandoffBuildProvenance::NixStore);
         assert_eq!(
             report.blocking_reasons,
-            [
-                HandoffBlockingReason::RollbackUnavailable,
-                HandoffBlockingReason::Unsupported
-            ]
+            [HandoffBlockingReason::RollbackUnavailable]
         );
         let refused =
             refuse_blocked_execute(&report, support, &RollbackAuthority::Unavailable).unwrap_err();
         assert_eq!(refused.code, ErrorCode::HandoffUnavailable);
-        assert_eq!(
-            refused.message,
-            "daemon handoff is unavailable: live handoff is not supported for Nix-store installations. Restart the daemon to run the upgraded build"
-        );
         assert_eq!(refused.handoff_blocking_reasons, report.blocking_reasons);
-        // With nothing else blocking, Nix alone still refuses, as Unsupported.
-        let mut alone = report;
-        alone.blocking_reasons.clear();
-        let refused =
-            refuse_blocked_execute(&alone, support, &RollbackAuthority::Unavailable).unwrap_err();
-        assert!(refused.message.contains("Nix-store"), "{}", refused.message);
-        assert_eq!(
-            refused.handoff_blocking_reasons,
-            [HandoffBlockingReason::Unsupported]
-        );
     }
 
     /// Live handoff is enabled: the shipped decision supports a packaged
@@ -957,97 +949,40 @@ mod tests {
         );
     }
 
-    /// Plan 0061 D8: a daemon started by a live handoff, whether the adopted
-    /// forward daemon or the rollback daemon, refuses another live handoff
-    /// until it restarts, although live handoff is enabled and nothing else
-    /// blocks. Its report names `RollbackUnavailable` and no rollback
-    /// copy, and the `Execute` refusal says a restart comes first.
+    /// When an adopted daemon lacks a retained rollback pair, it fails closed
+    /// to `Unavailable` rather than panicking or blocking startup.
     #[test]
-    fn a_daemon_started_by_a_handoff_refuses_another_until_restart() {
-        let spent = RollbackAuthority::SpentByHandoff;
-        assert!(spent.retained().is_none());
-        assert_eq!(spent.prepare_forward().err(), Some(ForwardRefusal::Failed));
-        for provenance in [
-            HandoffBuildProvenance::ReleaseCandidate,
-            HandoffBuildProvenance::LocalCommittedHead,
-        ] {
-            let packaged = HandoffBuild {
-                provenance,
-                ..build()
-            };
-            // The shipped decision supports the build: only D8 remains.
-            let support = live_handoff_support(provenance);
-            assert_eq!(support, Ok(()));
-            let report = report_from(
-                FRESH_DAEMON_GENERATION + 1,
-                packaged,
-                capabilities(),
-                &Topology::new(),
-                2,
-                &spent,
-                support,
-            );
-            report.validate().unwrap();
-            assert!(!report.rollback_available);
-            assert_eq!(
-                report.blocking_reasons,
-                [HandoffBlockingReason::RollbackUnavailable]
-            );
-            let refused = refuse_blocked_execute(&report, support, &spent).unwrap_err();
-            assert_eq!(refused.code, ErrorCode::HandoffUnavailable);
-            assert_eq!(
-                refused.message,
-                format!("daemon handoff is unavailable: {SPENT_BY_HANDOFF}")
-            );
-            assert_eq!(refused.handoff_blocking_reasons, report.blocking_reasons);
-            // Even a report stripped of its reasons is refused for D8.
-            let mut stripped = report.clone();
-            stripped.blocking_reasons.clear();
-            let refused = refuse_blocked_execute(&stripped, support, &spent).unwrap_err();
-            assert!(
-                refused.message.contains("needs a daemon restart first"),
-                "{}",
-                refused.message
-            );
-            // A build without window continuity would name both causes.
-            let pending = live_handoff_support_with(provenance, false);
-            let refused = refuse_blocked_execute(&report, pending, &spent).unwrap_err();
-            assert_eq!(
-                refused.message,
-                format!(
-                    "daemon handoff is unavailable: {}; {SPENT_BY_HANDOFF}",
-                    LiveHandoffUnsupported::WindowContinuityPending.message()
-                )
-            );
-            assert_eq!(
-                refused.handoff_blocking_reasons,
-                [
-                    HandoffBlockingReason::RollbackUnavailable,
-                    HandoffBlockingReason::Unsupported
-                ]
-            );
-        }
-        // An unpackaged build (the real-exec tests) reports `NotPackaged`, as
-        // every unpackaged build does, and still names the restart.
+    fn adopted_daemon_without_retained_pair_reports_rollback_unavailable() {
+        let prefix = InstallPrefix::from_directory(std::path::Path::new("/usr/bin"))
+            .or_else(|_| {
+                let exe = std::env::current_exe().unwrap();
+                let dir = std::fs::canonicalize(exe.parent().unwrap()).unwrap();
+                InstallPrefix::from_directory(&dir)
+            })
+            .unwrap();
+        let unavailable = RollbackAuthority::from_adopted(None, &prefix, false);
+        assert!(unavailable.retained().is_none());
+        assert_eq!(
+            unavailable.prepare_forward().err(),
+            Some(ForwardRefusal::Failed)
+        );
         let report = report_from(
             FRESH_DAEMON_GENERATION + 1,
-            build(),
+            HandoffBuild {
+                provenance: HandoffBuildProvenance::ReleaseCandidate,
+                ..build()
+            },
             capabilities(),
             &Topology::new(),
-            0,
-            &spent,
-            live_handoff_support(HandoffBuildProvenance::Unpackaged),
+            2,
+            &unavailable,
+            Ok(()),
         );
         report.validate().unwrap();
+        assert!(!report.rollback_available);
         assert_eq!(
             report.blocking_reasons,
-            [HandoffBlockingReason::NotPackaged]
-        );
-        let refused = refuse_blocked_execute(&report, Ok(()), &spent).unwrap_err();
-        assert!(
-            refused.message.contains(SPENT_BY_HANDOFF),
-            "{}",
-            refused.message
+            [HandoffBlockingReason::RollbackUnavailable]
         );
     }
 
@@ -1058,32 +993,34 @@ mod tests {
             &Topology::new(),
             0,
             &RollbackAuthority::NotPackaged,
+            false,
         )
         .unwrap();
         assert_eq!(report.build.version, env!("CARGO_PKG_VERSION"));
         assert_ne!(report.build.identity, [0; HANDOFF_BUILD_IDENTITY_BYTES]);
-        assert_eq!(report.private_protocol.minimum, PROTOCOL_VERSION);
-        // The exec boundary's view of this build agrees with the report's.
+        assert_eq!(
+            report.private_protocol.minimum,
+            splinterm_protocol::MIN_COMPATIBLE_PROTOCOL_VERSION
+        );
+        assert_eq!(report.private_protocol.maximum, PROTOCOL_VERSION);
+        assert_eq!(
+            report.terminal_checkpoint.minimum,
+            splinterm_terminal::CHECKPOINT_SCHEMA_MIN
+        );
+        assert_eq!(
+            report.terminal_checkpoint.maximum,
+            splinterm_terminal::CHECKPOINT_SCHEMA_MAX
+        );
         let support = live_handoff_support(report.build.provenance);
         assert_eq!(compiled_live_handoff_support(), support);
-        // A plain `cargo test` build is unpackaged; a package's `check()`
-        // builds the tests with its provenance. Either way live handoff is
-        // supported, except for a Nix-store build.
-        if report.build.provenance == HandoffBuildProvenance::NixStore {
-            assert_eq!(support, Err(LiveHandoffUnsupported::NixStore));
-        } else {
-            assert_eq!(support, Ok(()));
-        }
-        assert_eq!(
-            report
+        assert_eq!(support, Ok(()));
+        assert!(
+            !report
                 .blocking_reasons
                 .contains(&HandoffBlockingReason::Unsupported),
-            support.is_err(),
             "{:?}",
             report.blocking_reasons
         );
-        // Without a retained rollback pair it is still refused, as not
-        // packaged.
         assert!(
             report
                 .blocking_reasons
@@ -1091,12 +1028,10 @@ mod tests {
         );
     }
 
-    /// Window continuity is ready in every build, the shipped one and the
-    /// test-only VM acceptance build alike, so the two make the same
-    /// decision for every provenance: Nix is refused and every other kind is
-    /// supported (its report may still block it, as not packaged).
+    /// Window continuity is ready in every build, so every provenance kind is
+    /// supported for live handoff in 0.4.0.
     #[test]
-    fn window_continuity_is_ready_in_every_build_and_only_nix_is_refused() {
+    fn window_continuity_is_ready_in_every_build() {
         assert_eq!(
             VM_ACCEPTANCE_BUILD,
             cfg!(feature = "vm-acceptance-live-handoff")
@@ -1113,20 +1048,12 @@ mod tests {
                 continuity_ready_with(WINDOW_CONTINUITY_READY, false, provenance),
                 "the VM acceptance feature adds nothing: {provenance:?}"
             );
-            let expected = if provenance == HandoffBuildProvenance::NixStore {
-                Err(LiveHandoffUnsupported::NixStore)
-            } else {
-                Ok(())
-            };
-            assert_eq!(live_handoff_support(provenance), expected, "{provenance:?}");
+            assert_eq!(live_handoff_support(provenance), Ok(()), "{provenance:?}");
         }
     }
 
-    /// The VM acceptance override applies only to a local package build: a
-    /// feature build with release-candidate, Nix-store, or unpackaged
-    /// provenance would wait for window continuity if the shipped constant
-    /// were false (and Nix stays refused first), while the shipped constant,
-    /// now true, covers every kind.
+    /// The VM acceptance override applies only to a local package build when
+    /// window continuity is not shipped.
     #[test]
     fn the_vm_acceptance_override_covers_only_local_package_builds() {
         let kinds = [
@@ -1147,15 +1074,12 @@ mod tests {
         ] {
             let support =
                 live_handoff_support_with(refused, continuity_ready_with(false, true, refused));
-            assert!(support.is_err(), "{refused:?}: {support:?}");
+            assert_eq!(
+                support,
+                Err(LiveHandoffUnsupported::WindowContinuityPending),
+                "{refused:?}: {support:?}"
+            );
         }
-        assert_eq!(
-            live_handoff_support_with(
-                HandoffBuildProvenance::NixStore,
-                continuity_ready_with(false, true, HandoffBuildProvenance::NixStore),
-            ),
-            Err(LiveHandoffUnsupported::NixStore)
-        );
     }
 
     #[test]
@@ -1202,5 +1126,37 @@ mod tests {
             assert_eq!(error.message, message);
             assert_eq!(error.handoff_blocking_reasons, reasons);
         }
+    }
+
+    #[test]
+    fn unverified_workload_scopes_block_handoff_report_without_violating_validation() {
+        let topology = Topology::new();
+        let report = report_from(
+            FRESH_DAEMON_GENERATION,
+            build(),
+            capabilities(),
+            &topology,
+            1,
+            &RollbackAuthority::Unavailable,
+            live_handoff_support(HandoffBuildProvenance::LocalCommittedHead),
+        );
+        report.validate().unwrap();
+        let blocked = handoff_report(
+            FRESH_DAEMON_GENERATION,
+            &topology,
+            1,
+            &RollbackAuthority::Unavailable,
+            true,
+        )
+        .unwrap();
+        blocked.validate().unwrap();
+        assert!(!blocked.blocking_reasons.is_empty());
+        assert!(
+            blocked
+                .blocking_reasons
+                .contains(&HandoffBlockingReason::Unsupported),
+            "unverified workload scopes must report Unsupported: {:?}",
+            blocked.blocking_reasons
+        );
     }
 }

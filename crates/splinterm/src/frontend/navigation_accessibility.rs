@@ -1069,6 +1069,7 @@ mod tests {
             .target
             .splint_id;
         explorer.apply_agent_status(
+            &crate::endpoint::EndpointId::Local,
             splint_id,
             3,
             Some(crate::navigation_projection::NavigationAgentStatus {

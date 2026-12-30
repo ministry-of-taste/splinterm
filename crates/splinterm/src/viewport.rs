@@ -432,11 +432,15 @@ mod tests {
             row_id: None,
             linebreak: text.starts_with('h'),
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
         let history_row = |(index, text): (usize, &&str)| TerminalRow {
             row_id: Some(u64::try_from(index + 1).unwrap()),
             linebreak: text.starts_with('h'),
             cells: Vec::new(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         };
         TerminalSnapshot {
             splint_id: SplintId::new(),
@@ -473,6 +477,10 @@ mod tests {
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         }
     }
 

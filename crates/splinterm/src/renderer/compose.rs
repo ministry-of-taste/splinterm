@@ -17,25 +17,23 @@ use super::{
     round_to_i32,
 };
 
-pub(super) fn paint_placed_glyph(
-    canvas: &mut [u8],
-    width: u32,
-    height: u32,
-    frame: &SnapshotFrame,
-    geometry: &WindowGeometry,
-    placed: &SnapshotGlyph,
-    foreground: [u8; 3],
-) {
-    paint_placed_glyph_clipped(
-        canvas, width, height, frame, geometry, placed, foreground, None,
-    );
+#[inline]
+fn grid_clip_rect(geometry: &WindowGeometry) -> (i32, i32, i32, i32) {
+    let grid = geometry.grid_rect;
+    (
+        i32::try_from(grid.x).unwrap_or(i32::MAX),
+        i32::try_from(grid.y).unwrap_or(i32::MAX),
+        i32::try_from(grid.x.saturating_add(grid.width)).unwrap_or(i32::MAX),
+        i32::try_from(grid.y.saturating_add(grid.height)).unwrap_or(i32::MAX),
+    )
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "selection foreground repaint adds one explicit clip to normal glyph composition"
+    reason = "hot glyph painter accepts precomputed grid clip to avoid per-glyph bounds work"
 )]
-pub(super) fn paint_placed_glyph_clipped(
+#[inline]
+fn paint_placed_glyph_with_clip(
     canvas: &mut [u8],
     width: u32,
     height: u32,
@@ -43,9 +41,9 @@ pub(super) fn paint_placed_glyph_clipped(
     geometry: &WindowGeometry,
     placed: &SnapshotGlyph,
     foreground: [u8; 3],
-    clip: Option<(i32, i32, i32, i32)>,
+    clip: (i32, i32, i32, i32),
 ) {
-    let glyph = &frame.cache[&placed.key];
+    let glyph = frame.glyph_for(placed);
     let Some((cell_x, cell_y, _, _)) = frame.cell_rect(geometry, placed.column, placed.row) else {
         return;
     };
@@ -53,25 +51,6 @@ pub(super) fn paint_placed_glyph_clipped(
     // wide glyphs inside the declared terminal span.
     let pen_x = cell_x + round_to_i32(placed.x_offset);
     let baseline = cell_y + frame.baseline - round_to_i32(placed.y_offset);
-    let grid = geometry.grid_rect;
-    let grid_clip = (
-        i32::try_from(grid.x).unwrap_or(i32::MAX),
-        i32::try_from(grid.y).unwrap_or(i32::MAX),
-        i32::try_from(grid.x.saturating_add(grid.width)).unwrap_or(i32::MAX),
-        i32::try_from(grid.y.saturating_add(grid.height)).unwrap_or(i32::MAX),
-    );
-    let clip = clip.map_or(Some(grid_clip), |clip| {
-        let intersection = (
-            grid_clip.0.max(clip.0),
-            grid_clip.1.max(clip.1),
-            grid_clip.2.min(clip.2),
-            grid_clip.3.min(clip.3),
-        );
-        (intersection.0 < intersection.2 && intersection.1 < intersection.3).then_some(intersection)
-    });
-    let Some(clip) = clip else {
-        return;
-    };
     if placed.key.face == BOX_DRAWING_FACE {
         let character = char::from_u32(u32::from(placed.key.glyph));
         if let Some((rect_x, rect_y, rect_width, rect_height)) = character.and_then(|character| {
@@ -117,6 +96,60 @@ pub(super) fn paint_placed_glyph_clipped(
 }
 
 #[cfg(test)]
+pub(super) fn paint_placed_glyph(
+    canvas: &mut [u8],
+    width: u32,
+    height: u32,
+    frame: &SnapshotFrame,
+    geometry: &WindowGeometry,
+    placed: &SnapshotGlyph,
+    foreground: [u8; 3],
+) {
+    paint_placed_glyph_with_clip(
+        canvas,
+        width,
+        height,
+        frame,
+        geometry,
+        placed,
+        foreground,
+        grid_clip_rect(geometry),
+    );
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "selection foreground repaint adds one explicit clip to normal glyph composition"
+)]
+pub(super) fn paint_placed_glyph_clipped(
+    canvas: &mut [u8],
+    width: u32,
+    height: u32,
+    frame: &SnapshotFrame,
+    geometry: &WindowGeometry,
+    placed: &SnapshotGlyph,
+    foreground: [u8; 3],
+    clip: Option<(i32, i32, i32, i32)>,
+) {
+    let grid_clip = grid_clip_rect(geometry);
+    let clip = clip.map_or(Some(grid_clip), |clip| {
+        let intersection = (
+            grid_clip.0.max(clip.0),
+            grid_clip.1.max(clip.1),
+            grid_clip.2.min(clip.2),
+            grid_clip.3.min(clip.3),
+        );
+        (intersection.0 < intersection.2 && intersection.1 < intersection.3).then_some(intersection)
+    });
+    let Some(clip) = clip else {
+        return;
+    };
+    paint_placed_glyph_with_clip(
+        canvas, width, height, frame, geometry, placed, foreground, clip,
+    );
+}
+
+#[cfg(test)]
 pub(super) fn paint_glyphs(
     canvas: &mut [u8],
     width: u32,
@@ -125,6 +158,7 @@ pub(super) fn paint_glyphs(
     geometry: &WindowGeometry,
     dirty_rows: Option<&[bool]>,
 ) {
+    let grid_clip = grid_clip_rect(geometry);
     for row in 0..frame.rows {
         if dirty_rows.is_some_and(|rows| {
             !rows
@@ -140,7 +174,7 @@ pub(super) fn paint_glyphs(
         // when a glyph overhangs into its neighbor and both masks touch the
         // same antialiased pixel.
         for placed in frame.glyphs[start..end].iter().rev() {
-            paint_placed_glyph(
+            paint_placed_glyph_with_clip(
                 canvas,
                 width,
                 height,
@@ -148,6 +182,7 @@ pub(super) fn paint_glyphs(
                 geometry,
                 placed,
                 placed.foreground,
+                grid_clip,
             );
         }
     }
@@ -203,43 +238,26 @@ fn compose_snapshot_rows(
     paint_snapshot_images(
         canvas, width, height, frame, geometry, region, dirty_rows, 0,
     );
-    for row in 0..frame.rows {
-        if !row_is_dirty(row) {
-            continue;
-        }
-        for column in (0..frame.columns).rev() {
-            let index = usize::try_from(row * frame.columns + column).expect("cell index");
-            if frame.default_backgrounds[index] {
-                continue;
-            }
-            let Some((x, y, cell_width, cell_height)) = frame.cell_rect(geometry, column, row)
-            else {
-                continue;
-            };
-            fill_rect(
-                canvas,
-                width,
-                height,
-                (
-                    x,
-                    y,
-                    cell_width.saturating_mul(frame.cell_spans[index].max(1)),
-                    cell_height,
-                ),
-                [
-                    frame.backgrounds[index][0],
-                    frame.backgrounds[index][1],
-                    frame.backgrounds[index][2],
-                    u8::MAX,
-                ],
-            );
-        }
-    }
+    frame.for_each_background_span(geometry.columns, geometry.rows, dirty_rows, |span| {
+        let Some((x, y, cell_width, cell_height)) =
+            frame.cell_rect(geometry, span.start_column, span.row)
+        else {
+            return;
+        };
+        fill_rect(
+            canvas,
+            width,
+            height,
+            (x, y, cell_width.saturating_mul(span.columns), cell_height),
+            [span.color[0], span.color[1], span.color[2], u8::MAX],
+        );
+    });
     paint_snapshot_images(
         canvas, width, height, frame, geometry, region, dirty_rows, 1,
     );
 
     let effective = effective_cursor_shape(cursor_style, cursor_visible, presentation);
+    let grid_clip = grid_clip_rect(geometry);
     for row in 0..frame.rows {
         if !row_is_dirty(row) {
             continue;
@@ -268,7 +286,7 @@ fn compose_snapshot_rows(
             if !has_block_cursor || frame.font_ligatures != crate::font_shaping::FontLigatures::Off
             {
                 for placed in row_glyphs[glyph_start..glyph_end].iter().rev() {
-                    paint_placed_glyph(
+                    paint_placed_glyph_with_clip(
                         canvas,
                         width,
                         height,
@@ -276,6 +294,7 @@ fn compose_snapshot_rows(
                         geometry,
                         placed,
                         placed.foreground,
+                        grid_clip,
                     );
                 }
             }

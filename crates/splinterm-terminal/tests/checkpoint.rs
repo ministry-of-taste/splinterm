@@ -21,7 +21,7 @@ fn canonical_round_trip_preserves_state_and_pending_replies() {
     let bytes = original.encode_checkpoint().unwrap();
     assert_eq!(
         Terminal::validate_checkpoint_encoding(&bytes).unwrap(),
-        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V3
     );
     assert!(bytes.len() < MAX_TERMINAL_CHECKPOINT_BYTES);
     let mut restored = Terminal::restore_checkpoint(&bytes, config).unwrap();
@@ -567,4 +567,138 @@ fn image_catalogs_past_the_checkpoint_allowance_are_too_large() {
         bytes.encode_checkpoint(),
         Err(CheckpointError::TooLarge)
     ));
+}
+
+fn osc_and_image_handoff_terminal() -> (
+    Terminal,
+    TerminalConfig,
+    SharedImageBudget,
+    SharedKittyUploadBudget,
+) {
+    let image_budget = SharedImageBudget::new(4 * 1024 * 1024);
+    let kitty_budget = SharedKittyUploadBudget::new(2 * 1024 * 1024);
+    let config = TerminalConfig {
+        scrollback_lines: 64,
+        shared_image_budget: Some(image_budget.clone()),
+        shared_kitty_upload_budget: Some(kitty_budget.clone()),
+        ..TerminalConfig::default()
+    };
+    let mut original = Terminal::new(20, 4, config.clone());
+    original.set_cell_pixel_size(8, 16);
+    original.advance(b"plain-v2-text\r\n");
+    original.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    original.advance(b"\x1b]7;file://host/tmp/work\x07");
+    original.advance(b"\x1b]8;;https://example.test\x07link\x1b]8;;\x07");
+    original.advance(b"\x1b]9;4;1;42\x07");
+    original
+        .insert_image_content(NewImageContent {
+            width: 1,
+            height: 1,
+            source_format: ImageSourceFormat::KittyRgba,
+            alpha_mode: ImageAlphaMode::Premultiplied,
+            pixels: &[1, 2, 3, 4],
+            retention: ImageRetention::ExplicitDelete,
+        })
+        .unwrap();
+    (original, config, image_budget, kitty_budget)
+}
+
+#[test]
+fn versioned_checkpoint_codec_upgrades_v2_handoffs() {
+    assert_eq!(splinterm_terminal::CHECKPOINT_SCHEMA_MIN, 2);
+    assert_eq!(splinterm_terminal::CHECKPOINT_SCHEMA_MAX, 3);
+    assert_eq!(
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2,
+        splinterm_terminal::CHECKPOINT_SCHEMA_MIN
+    );
+    assert_eq!(
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V3,
+        splinterm_terminal::CHECKPOINT_SCHEMA_MAX
+    );
+
+    let (original, config, image_budget, kitty_budget) = osc_and_image_handoff_terminal();
+
+    assert!(matches!(
+        original.encode_checkpoint_for_schema(1),
+        Err(CheckpointError::UnsupportedSchema(1))
+    ));
+    assert!(matches!(
+        original.encode_checkpoint_for_schema(4),
+        Err(CheckpointError::UnsupportedSchema(4))
+    ));
+
+    let v2_bytes = original
+        .encode_checkpoint_for_schema(splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2)
+        .unwrap();
+    assert_eq!(
+        Terminal::validate_checkpoint_encoding(&v2_bytes).unwrap(),
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2
+    );
+
+    let (restored_v2, restored_v2_schema) = Terminal::restore_handoff_checkpoint_with_schema(
+        &v2_bytes,
+        SharedImageBudget::new(image_budget.limit()),
+        SharedKittyUploadBudget::new(kitty_budget.limit()),
+    )
+    .unwrap();
+    assert_eq!(
+        restored_v2_schema,
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2
+    );
+    assert_eq!(restored_v2.cwd(), None);
+    assert_eq!(
+        restored_v2.progress(),
+        splinterm_terminal::ProgressReport::default()
+    );
+    assert_eq!(restored_v2.hyperlink_count(), 0);
+    assert!(restored_v2.prompt_row_ids().is_empty());
+    assert_eq!(restored_v2.revision(), original.revision());
+    assert_eq!(restored_v2.cell_pixel_size(), Some((8, 16)));
+
+    let upgraded_v3 = restored_v2.encode_checkpoint().unwrap();
+    assert_eq!(
+        Terminal::validate_checkpoint_encoding(&upgraded_v3).unwrap(),
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V3
+    );
+
+    let (restored_plain, plain_schema) =
+        Terminal::restore_checkpoint_with_schema(&v2_bytes, config).unwrap();
+    assert_eq!(
+        plain_schema,
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V2
+    );
+    assert_eq!(restored_plain.revision(), original.revision());
+}
+
+#[test]
+fn versioned_checkpoint_codec_round_trips_v3_handoffs() {
+    let (original, _config, image_budget, kitty_budget) = osc_and_image_handoff_terminal();
+    let v3_bytes = original
+        .encode_checkpoint_for_schema(splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V3)
+        .unwrap();
+    assert_eq!(v3_bytes, original.encode_checkpoint().unwrap());
+    let (restored_v3, restored_v3_schema) = Terminal::restore_handoff_checkpoint_with_schema(
+        &v3_bytes,
+        SharedImageBudget::new(image_budget.limit()),
+        SharedKittyUploadBudget::new(kitty_budget.limit()),
+    )
+    .unwrap();
+    assert_eq!(
+        restored_v3_schema,
+        splinterm_terminal::TERMINAL_CHECKPOINT_SCHEMA_V3
+    );
+    assert_eq!(restored_v3.encode_checkpoint().unwrap(), v3_bytes);
+    assert_eq!(
+        restored_v3.cwd().map(|cwd| cwd.path.as_str()),
+        Some("/tmp/work")
+    );
+    assert_eq!(
+        restored_v3.progress(),
+        splinterm_terminal::ProgressReport {
+            state: splinterm_terminal::ProgressState::Normal,
+            progress: Some(42),
+        }
+    );
+    assert!(restored_v3.hyperlink_count() > 0);
+    assert_eq!(restored_v3.prompt_row_ids(), original.prompt_row_ids());
 }

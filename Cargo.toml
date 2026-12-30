@@ -10,6 +10,7 @@ members = [
     "crates/splinterm-pty",
     "crates/splinterm-terminal",
     "crates/splinterm-freetype",
+    "crates/splinterm-gpu",
     "crates/splinterm-pixman",
     "crates/splinterm-filemap",
     "crates/splinterm-mcp",
@@ -19,7 +20,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.88"
 license = "MIT"
@@ -30,12 +31,15 @@ accesskit = "0.25.0"
 anyhow = "1.0"
 atspi = { version = "0.29.0", default-features = false, features = ["proxies"] }
 base64 = "0.22"
+bytemuck = { version = "1", features = ["derive"] }
 flate2 = "1.1"
 clap = { version = "4.5", features = ["derive"] }
 fontdb = "0.23.0"
 freetype-rs = "0.38.0"
 pixman-sys = "0.1.0"
 png = "0.18"
+raw-window-handle = "0.6"
+regex-lite = "0.1"
 rmcp = { version = "=2.2.0", default-features = false, features = ["server", "transport-io"] }
 rquickjs = "0.15.0"
 seccompiler = { version = "0.5.0", default-features = false }
@@ -60,6 +64,7 @@ uuid = { version = "1.18", features = ["serde", "v4"] }
 zbus = { version = "5.12.0", default-features = false }
 wayland-client = "0.31.14"
 wayland-protocols = { version = "0.32.12", features = ["client", "staging"] }
+wgpu = { version = "25", default-features = false, features = ["vulkan", "gles", "wgsl"] }
 xkbcommon = "0.8.0"
 
 # Integration authentication hashes the exact client executable on every local

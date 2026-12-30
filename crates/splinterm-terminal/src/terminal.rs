@@ -8,13 +8,14 @@ mod checkpoint;
 mod keyboard;
 
 pub use checkpoint::{
-    CheckpointError, MAX_IMAGE_STATE_CHECKPOINT_BYTES, MAX_TERMINAL_CHECKPOINT_BYTES,
+    CHECKPOINT_SCHEMA_MAX, CHECKPOINT_SCHEMA_MIN, CheckpointError,
+    MAX_IMAGE_STATE_CHECKPOINT_BYTES, MAX_TERMINAL_CHECKPOINT_BYTES,
     MAX_TERMINAL_STATE_CHECKPOINT_BYTES, TERMINAL_CHECKPOINT_SCHEMA_V1,
-    TERMINAL_CHECKPOINT_SCHEMA_V2,
+    TERMINAL_CHECKPOINT_SCHEMA_V2, TERMINAL_CHECKPOINT_SCHEMA_V3,
 };
 
 use std::{
-    collections::{BTreeMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
 
@@ -22,17 +23,26 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::{
     ActiveScreen, Attributes, CellContent, ChangeSet, ClipboardSelection, Color, ColorSource,
-    ComposedTable, Coordinate, Cursor, CursorSnapshot, Dimensions, Grid, ImageAlphaMode,
-    ImageContent, ImageContentId, ImageErasePolicy, ImageError, ImageMetrics, ImagePlacement,
-    ImagePlacementId, ImagePlane, ImageRetention, ImageSourceFormat, MouseTracking,
-    NewImageContent, NewImagePlacement, NewImagePlacementOptions, OSC52_MAX_BYTES, PixelRect,
-    PixelSize, ReplyTerminator, ResnapshotRequired, RowSnapshot, ScrollDirection, ScrollRegion,
-    ScrollbackSnapshot, SearchMatch, SearchPage, SharedKittyUploadBudget, SnapshotRequest,
-    TerminalConfig, TerminalDamage, TerminalEvent, TerminalModes, TerminalRevision,
-    TerminalSnapshot, TerminalUpdate, UnderlineStyle, UpdateBatch,
+    CommandOutputSpan, ComposedTable, Coordinate, Cursor, CursorSnapshot, Dimensions, Grid,
+    Hyperlink, HyperlinkId, ImageAlphaMode, ImageContent, ImageContentId, ImageErasePolicy,
+    ImageError, ImageMetrics, ImagePlacement, ImagePlacementId, ImagePlane, ImageRetention,
+    ImageSourceFormat, MAX_SEARCH_PREVIEW_BYTES, MAX_SEARCH_QUERY_BYTES,
+    MAX_SEARCH_REGEX_SIZE_BYTES, MAX_SEARCH_RESULTS, MouseTracking, NewImageContent,
+    NewImagePlacement, NewImagePlacementOptions, OSC8_MAX_ENTRIES, OSC52_MAX_BYTES, PixelRect,
+    PixelSize, ProgressReport, ReplyTerminator, ResnapshotRequired, RowSnapshot, ScrollDirection,
+    ScrollRegion, ScrollbackSnapshot, SearchError, SearchMatch, SearchMode, SearchPage,
+    SemanticPromptEvent, SemanticPromptState, SemanticPromptZone, SharedKittyUploadBudget,
+    SnapshotRequest, TerminalConfig, TerminalDamage, TerminalEvent, TerminalModes,
+    TerminalRevision, TerminalSnapshot, TerminalUpdate, UnderlineStyle, UpdateBatch,
+    WorkingDirectory,
+    hyperlink::{HyperlinkTable, Osc8Action, parse_osc8},
     image::{
         KittyUploadReservation, MAX_SIXEL_COLORS, SixelDecoder, SixelError, SixelImage, iterm,
         kitty::{self, Command as KittyCommand, Error as KittyError},
+    },
+    semantic::{
+        Osc99Assembler, parse_osc7, parse_osc9_notification, parse_osc9_progress, parse_osc133,
+        parse_osc777_notification,
     },
     vt::{Action, Param, Params, Parser, StringTerminator},
 };
@@ -74,6 +84,13 @@ pub struct Terminal {
     sixel_maximum_width: u32,
     sixel_maximum_height: u32,
     title: String,
+    semantic_prompt: SemanticPromptState,
+    cwd: Option<WorkingDirectory>,
+    hyperlinks: HyperlinkTable,
+    active_hyperlink: Option<HyperlinkId>,
+    hyperlink_inserts_since_gc: usize,
+    progress: ProgressReport,
+    pending_osc99: Osc99Assembler,
     palette: [u32; 256],
     initial_palette: [u32; 256],
     default_colors: [u32; 3],
@@ -328,6 +345,13 @@ impl Terminal {
             sixel_maximum_width: config.image_limits.maximum_dimension,
             sixel_maximum_height: config.image_limits.maximum_dimension,
             title: String::new(),
+            semantic_prompt: SemanticPromptState::default(),
+            cwd: None,
+            hyperlinks: HyperlinkTable::default(),
+            active_hyperlink: None,
+            hyperlink_inserts_since_gc: 0,
+            progress: ProgressReport::default(),
+            pending_osc99: Osc99Assembler::default(),
             palette,
             initial_palette: palette,
             default_colors,
@@ -459,6 +483,8 @@ impl Terminal {
         }
         self.scroll_region = ScrollRegion::new(0, i32::try_from(rows).expect("rows fit in i32"));
         self.reset_tab_stops(columns);
+        self.clear_active_hyperlink();
+        self.gc_hyperlinks();
         let change = self
             .current_change
             .as_mut()
@@ -516,6 +542,166 @@ impl Terminal {
     #[must_use]
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Returns the current untrusted OSC 7 working-directory hint, if reported.
+    #[must_use]
+    pub const fn cwd(&self) -> Option<&WorkingDirectory> {
+        self.cwd.as_ref()
+    }
+
+    /// Returns the current OSC 9;4 progress indicator state.
+    #[must_use]
+    pub const fn progress(&self) -> ProgressReport {
+        self.progress
+    }
+
+    /// Returns the current normal-screen OSC 133 semantic prompt state.
+    #[must_use]
+    pub const fn semantic_prompt_state(&self) -> SemanticPromptState {
+        self.semantic_prompt
+    }
+
+    /// Resolves a retained OSC 8 hyperlink by its cell identifier.
+    #[must_use]
+    pub fn hyperlink(&self, id: HyperlinkId) -> Option<&Hyperlink> {
+        self.hyperlinks.get(id)
+    }
+
+    /// Returns the number of live entries retained in the OSC 8 hyperlink table.
+    #[must_use]
+    pub fn hyperlink_count(&self) -> usize {
+        self.hyperlinks.len()
+    }
+
+    /// Returns the currently open OSC 8 hyperlink identifier, if any.
+    #[must_use]
+    pub const fn active_hyperlink(&self) -> Option<HyperlinkId> {
+        self.active_hyperlink
+    }
+
+    /// Returns retained normal-screen row IDs that carry an `OSC 133;A` prompt
+    /// start mark, in chronological order (oldest scrollback to newest screen).
+    #[must_use]
+    pub fn prompt_row_ids(&self) -> Vec<u64> {
+        self.normal
+            .rows_chronological()
+            .filter_map(|(id, row)| {
+                row.semantic_prompt()
+                    .is_some_and(|mark| mark.prompt_start)
+                    .then_some(id)
+            })
+            .collect()
+    }
+
+    /// Finds the nearest retained normal-screen prompt (`133;A`) row strictly
+    /// older than `before_row_id`, or the most recent prompt row when `None`.
+    #[must_use]
+    pub fn previous_prompt_row(&self, before_row_id: Option<u64>) -> Option<u64> {
+        let mut last_prompt = None;
+        for (id, row) in self.normal.rows_chronological() {
+            if before_row_id == Some(id) {
+                return last_prompt;
+            }
+            if row.semantic_prompt().is_some_and(|mark| mark.prompt_start) {
+                last_prompt = Some(id);
+            }
+        }
+        if before_row_id.is_some() {
+            None
+        } else {
+            last_prompt
+        }
+    }
+
+    /// Finds the nearest retained normal-screen prompt (`133;A`) row strictly
+    /// newer than `after_row_id`, or the oldest prompt row when `None`.
+    #[must_use]
+    pub fn next_prompt_row(&self, after_row_id: Option<u64>) -> Option<u64> {
+        let mut seen_anchor = after_row_id.is_none();
+        for (id, row) in self.normal.rows_chronological() {
+            if !seen_anchor {
+                if after_row_id == Some(id) {
+                    seen_anchor = true;
+                }
+                continue;
+            }
+            if row.semantic_prompt().is_some_and(|mark| mark.prompt_start) {
+                return Some(id);
+            }
+        }
+        None
+    }
+
+    /// Returns the retained normal-screen row span for the most recent command's
+    /// output (in-progress if currently inside `133;C`, or the most recently
+    /// completed `133;D` command).
+    #[must_use]
+    pub fn last_command_output_span(&self) -> Option<CommandOutputSpan> {
+        let rows: Vec<(u64, crate::SemanticPromptMark)> = self
+            .normal
+            .rows_chronological()
+            .map(|(id, row)| (id, row.semantic_prompt().unwrap_or_default()))
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        if self.semantic_prompt.zone == SemanticPromptZone::Output {
+            let search = find_in_progress_output_start(&rows);
+            return compute_output_span(&rows, search, None, None);
+        }
+        let d_idx = rows.iter().rposition(|(_, mark)| mark.command_finished)?;
+        let exit_code = rows[d_idx].1.exit_code;
+        let search = if rows[d_idx].1.finished_after_output {
+            OutputStartSearch::Found(d_idx)
+        } else if rows[d_idx].1.finished_without_output {
+            OutputStartSearch::BoundaryWithoutOutputStart
+        } else {
+            find_matching_output_start(&rows, d_idx)
+        };
+        compute_output_span(&rows, search, Some(d_idx), exit_code)
+    }
+
+    /// Returns the retained normal-screen command output row span associated
+    /// with a specific `OSC 133;A` prompt row.
+    #[must_use]
+    pub fn command_output_span_for_prompt(&self, prompt_row_id: u64) -> Option<CommandOutputSpan> {
+        let rows: Vec<(u64, crate::SemanticPromptMark)> = self
+            .normal
+            .rows_chronological()
+            .map(|(id, row)| (id, row.semantic_prompt().unwrap_or_default()))
+            .collect();
+        let prompt_idx = rows
+            .iter()
+            .position(|(id, mark)| *id == prompt_row_id && mark.prompt_start)?;
+        let mut c_idx = None;
+        for (idx, (_, mark)) in rows.iter().enumerate().skip(prompt_idx) {
+            if idx > prompt_idx && mark.prompt_start {
+                break;
+            }
+            if mark.output_start {
+                c_idx = Some(idx);
+                break;
+            }
+        }
+        let c_idx = c_idx?;
+        let d_idx = if rows[c_idx].1.finished_after_output {
+            Some(c_idx)
+        } else {
+            let mut found = None;
+            for (idx, (_, mark)) in rows.iter().enumerate().skip(c_idx + 1) {
+                if mark.command_finished {
+                    found = Some(idx);
+                    break;
+                }
+                if mark.prompt_start || mark.output_start {
+                    break;
+                }
+            }
+            found
+        };
+        let exit_code = d_idx.and_then(|idx| rows[idx].1.exit_code);
+        compute_output_span(&rows, OutputStartSearch::Found(c_idx), d_idx, exit_code)
     }
 
     /// Returns the current 256-color palette.
@@ -660,7 +846,7 @@ impl Terminal {
         let visible_rows = grid
             .snapshot_identified_view_rows()
             .into_iter()
-            .map(|(id, row)| RowSnapshot::visible(id, row, &self.composed))
+            .map(|(id, row)| RowSnapshot::visible(id, row, &self.composed, &self.hyperlinks))
             .collect();
         let (scrollback_rows, available, omitted, oldest, newest) =
             if self.active == ActiveScreen::Normal {
@@ -677,7 +863,7 @@ impl Terminal {
         };
         let scrollback_rows = scrollback_rows
             .into_iter()
-            .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed))
+            .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed, &self.hyperlinks))
             .collect();
         TerminalSnapshot::new(
             self.revision,
@@ -694,6 +880,10 @@ impl Terminal {
             self.scroll_region,
             grid.view_follows_offset(),
             &self.title,
+            self.cwd.as_ref(),
+            self.progress,
+            self.semantic_prompt,
+            &self.hyperlinks,
             &self.palette,
             &self.default_colors,
             self.images.content_metadata(self.active).collect(),
@@ -729,7 +919,7 @@ impl Terminal {
             terminal_revision: self.revision,
             rows: rows
                 .into_iter()
-                .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed))
+                .map(|(id, row)| RowSnapshot::scrollback(id, row, &self.composed, &self.hyperlinks))
                 .collect(),
             has_older,
         }
@@ -745,22 +935,100 @@ impl Terminal {
         maximum_results: usize,
         deadline: Duration,
     ) -> SearchPage {
-        let from = from.into();
-        let (skip_rows, before_row_id) = match from {
-            crate::SearchFrom::Offset(skip_rows) => (skip_rows, None),
-            crate::SearchFrom::BeforeRow(row_id) => (0, Some(row_id)),
-        };
         let needle = if case_sensitive {
             query.to_owned()
         } else {
             query.to_lowercase()
         };
+        let row_search = RowSearch::literal(needle, case_sensitive);
+        self.search_normal_inner(row_search, from.into(), maximum_results, deadline)
+    }
+
+    /// Searches retained normal-screen rows newest-first using literal or bounded
+    /// regular expression matching (`regex-lite`, linear time, 256 KiB size cap).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::EmptyQuery`], [`SearchError::QueryTooLong`], or
+    /// [`SearchError::InvalidRegex`] when the query fails validation or exceeds
+    /// [`MAX_SEARCH_REGEX_SIZE_BYTES`].
+    pub fn search_normal_with_mode(
+        &self,
+        query: &str,
+        mode: SearchMode,
+        case_sensitive: bool,
+        from: impl Into<crate::SearchFrom>,
+        maximum_results: usize,
+        deadline: Duration,
+    ) -> Result<SearchPage, SearchError> {
+        if query.is_empty() {
+            return Err(SearchError::EmptyQuery);
+        }
+        if query.len() > MAX_SEARCH_QUERY_BYTES {
+            return Err(SearchError::QueryTooLong);
+        }
+        let row_search = match mode {
+            SearchMode::Literal => {
+                let needle = if case_sensitive {
+                    query.to_owned()
+                } else {
+                    query.to_lowercase()
+                };
+                RowSearch::literal(needle, case_sensitive)
+            }
+            SearchMode::Regex => {
+                let regex = regex_lite::RegexBuilder::new(query)
+                    .case_insensitive(!case_sensitive)
+                    .size_limit(MAX_SEARCH_REGEX_SIZE_BYTES)
+                    .nest_limit(64)
+                    .build()
+                    .map_err(|error| SearchError::InvalidRegex(error.to_string()))?;
+                RowSearch::regex(regex)
+            }
+        };
+        Ok(self.search_normal_inner(
+            row_search,
+            from.into(),
+            maximum_results.min(MAX_SEARCH_RESULTS),
+            deadline,
+        ))
+    }
+
+    fn search_normal_inner(
+        &self,
+        mut row_search: RowSearch,
+        from: crate::SearchFrom,
+        maximum_results: usize,
+        deadline: Duration,
+    ) -> SearchPage {
+        let (skip_rows, before_row_id) = match from {
+            crate::SearchFrom::Offset(skip_rows) => (skip_rows, None),
+            crate::SearchFrom::BeforeRow(row_id) => (0, Some(row_id)),
+        };
+        if maximum_results == 0 {
+            let has_older =
+                self.normal
+                    .rows_reverse_placed()
+                    .skip(skip_rows)
+                    .any(|(row_id, _, in_history)| {
+                        !before_row_id.is_some_and(|before| !in_history || row_id >= before)
+                    });
+            return SearchPage {
+                history_generation: self.normal.history_generation(),
+                terminal_revision: self.revision,
+                matches: Vec::new(),
+                has_older,
+                next_offset: has_older.then_some(skip_rows),
+                next_before_row_id: before_row_id.filter(|_| has_older),
+                revision_bound: skip_rows > 0 || (has_older && before_row_id.is_none()),
+                timed_out: false,
+            };
+        }
         let started = Instant::now();
-        let mut matches = Vec::with_capacity(maximum_results.min(64));
+        let mut matches = Vec::with_capacity(maximum_results.min(MAX_SEARCH_RESULTS));
         let mut scanned_rows = 0_usize;
         let mut timed_out = false;
         let mut has_older = false;
-        let mut row_search = RowSearch::new(needle, case_sensitive);
         let mut next_before_row_id = None;
         let mut revision_bound = skip_rows > 0;
         let mut rows = self
@@ -2245,19 +2513,7 @@ impl Terminal {
                 .expect("visible row")
                 .insert_cells(column, write_width, background);
         }
-        let attributes = self.attributes;
-        let row = self.grid_mut().row_mut(row_number).expect("visible row");
-        row.clear_wide_intersections(column..column + write_width);
-        row[column].set_content(CellContent::Scalar(character));
-        row[column].set_attributes(attributes);
-        row[column].attributes_mut().set_clean(false);
-        for offset in 1..write_width {
-            row[column + offset].set_content(CellContent::Spacer(
-                u32::try_from(write_width - offset).expect("character width fits in u32"),
-            ));
-            row[column + offset].set_attributes(Attributes::default());
-        }
-        row.set_linebreak(true);
+        self.write_printed_cell(row_number, column, write_width, character);
 
         if column + write_width >= columns {
             cursor.set_position(Coordinate::new(
@@ -2272,6 +2528,55 @@ impl Terminal {
             ));
         }
         self.grid_mut().set_cursor(cursor);
+    }
+
+    fn write_printed_cell(
+        &mut self,
+        row_number: i32,
+        column: usize,
+        write_width: usize,
+        character: char,
+    ) {
+        let mut attributes = self.attributes;
+        let active_hyperlink = self.active_hyperlink;
+        attributes.set_url(active_hyperlink.is_some());
+        let mark_output_row = self.active == ActiveScreen::Normal
+            && self.semantic_prompt.zone == SemanticPromptZone::Output;
+        let mut overwritten_links = Vec::new();
+        {
+            let row = self.grid_mut().row_mut(row_number).expect("visible row");
+            for offset in 0..write_width {
+                if let Some(old_id) = row[column + offset].hyperlink() {
+                    overwritten_links.push(old_id);
+                }
+            }
+            row.clear_wide_intersections(column..column + write_width);
+            row[column].set_content(CellContent::Scalar(character));
+            row[column].set_attributes(attributes);
+            row[column].set_hyperlink(active_hyperlink);
+            row[column].attributes_mut().set_clean(false);
+            for offset in 1..write_width {
+                let mut spacer_attrs = Attributes::default();
+                spacer_attrs.set_url(active_hyperlink.is_some());
+                row[column + offset].set_content(CellContent::Spacer(
+                    u32::try_from(write_width - offset).expect("character width fits in u32"),
+                ));
+                row[column + offset].set_attributes(spacer_attrs);
+                row[column + offset].set_hyperlink(active_hyperlink);
+            }
+            row.set_linebreak(true);
+            if mark_output_row {
+                row.update_semantic_prompt(|mark| mark.output_row = true);
+            }
+        }
+        for old_id in overwritten_links {
+            self.hyperlinks.release_cell_ref(old_id);
+        }
+        if let Some(id) = active_hyperlink {
+            for _ in 0..write_width {
+                self.hyperlinks.add_cell_ref(id);
+            }
+        }
     }
 
     fn combine(&mut self, character: char) {
@@ -2734,7 +3039,12 @@ impl Terminal {
                         .erase_all(background);
                 }
             }
-            3 => self.grid_mut().clear_scrollback(),
+            3 => {
+                self.grid_mut().clear_scrollback();
+                if !self.hyperlinks.is_empty() {
+                    self.gc_hyperlinks();
+                }
+            }
             _ => {}
         }
     }
@@ -2927,9 +3237,12 @@ impl Terminal {
             if save_restore {
                 self.save_cursor();
             }
+            self.clear_active_hyperlink();
             let normal_cursor = self.normal.cursor().position();
             let background = self.attributes.background();
             self.alternate.reset_visible(background);
+            self.alternate.clear_all_hyperlinks();
+            self.gc_hyperlinks();
             self.keyboard
                 .enter_alternate(&mut self.modes.kitty_keyboard);
             self.images.clear_screen(ActiveScreen::Alternate);
@@ -2938,6 +3251,9 @@ impl Terminal {
             self.alternate.set_cursor(Cursor::new(alternate_position));
             self.active = ActiveScreen::Alternate;
         } else if !enabled && self.active == ActiveScreen::Alternate {
+            self.clear_active_hyperlink();
+            self.alternate.clear_all_hyperlinks();
+            self.gc_hyperlinks();
             self.keyboard
                 .leave_alternate(&mut self.modes.kitty_keyboard);
             let alternate_cursor = self.alternate.cursor().position();
@@ -3074,7 +3390,13 @@ impl Terminal {
                 self.push_event(TerminalEvent::TitleChanged(self.title.clone()));
             }
             "4" => self.osc_palette(data, terminator),
+            "7" => self.osc_cwd(data),
+            "8" => self.osc_hyperlink(data),
+            "9" => self.osc_nine(data),
             "52" => self.osc_clipboard(data, terminator),
+            "99" => self.osc_kitty_notification(data),
+            "133" => self.osc_semantic_prompt(data),
+            "777" => self.osc_urxvt_notification(data),
             "10" | "11" | "12" => {
                 let slot = command.parse::<usize>().unwrap() - 10;
                 if data == "?" {
@@ -3116,6 +3438,152 @@ impl Terminal {
             }
             _ => {}
         }
+    }
+
+    fn osc_cwd(&mut self, data: &str) {
+        let Some(cwd) = parse_osc7(data) else {
+            return;
+        };
+        self.cwd = Some(cwd.clone());
+        self.push_event(TerminalEvent::CwdChanged(cwd));
+    }
+
+    fn osc_hyperlink(&mut self, data: &str) {
+        match parse_osc8(data) {
+            Osc8Action::Close | Osc8Action::Invalid => {
+                self.clear_active_hyperlink();
+            }
+            Osc8Action::Open(link) => {
+                if let Some(existing) = self.hyperlinks.lookup_and_touch(&link) {
+                    if self.active_hyperlink != Some(existing) {
+                        self.clear_active_hyperlink();
+                        self.active_hyperlink = Some(existing);
+                    }
+                    return;
+                }
+                self.clear_active_hyperlink();
+                if self.hyperlinks.is_full() && self.hyperlink_inserts_since_gc >= OSC8_MAX_ENTRIES
+                {
+                    self.gc_hyperlinks();
+                }
+                let id = self.hyperlinks.intern(link, None);
+                if id.is_some() {
+                    self.hyperlink_inserts_since_gc =
+                        self.hyperlink_inserts_since_gc.saturating_add(1);
+                }
+                self.active_hyperlink = id;
+            }
+        }
+    }
+
+    fn clear_active_hyperlink(&mut self) {
+        if let Some(previous) = self.active_hyperlink.take() {
+            self.hyperlinks.drop_if_unreferenced(previous);
+        }
+    }
+
+    fn gc_hyperlinks(&mut self) {
+        self.hyperlink_inserts_since_gc = 0;
+        if self.hyperlinks.is_empty() {
+            return;
+        }
+        let counts = count_live_hyperlinks(&self.normal, &self.alternate);
+        self.hyperlinks
+            .reconcile_counts(&counts, self.active_hyperlink);
+        if let Some(active) = self.active_hyperlink
+            && !self.hyperlinks.contains(active)
+        {
+            self.active_hyperlink = None;
+        }
+    }
+
+    fn osc_nine(&mut self, data: &str) {
+        if data == "4" {
+            return;
+        }
+        if let Some(rest) = data.strip_prefix("4;") {
+            if let Some(report) = parse_osc9_progress(rest, self.progress.progress) {
+                self.progress = report;
+                self.push_event(TerminalEvent::ProgressChanged(report));
+            }
+            return;
+        }
+        if let Some(notification) = parse_osc9_notification(data) {
+            self.push_event(TerminalEvent::Notification(notification));
+        }
+    }
+
+    fn osc_kitty_notification(&mut self, data: &str) {
+        if let Some(notification) = self.pending_osc99.handle(data) {
+            self.push_event(TerminalEvent::Notification(notification));
+        }
+    }
+
+    fn osc_urxvt_notification(&mut self, data: &str) {
+        if let Some(notification) = parse_osc777_notification(data) {
+            self.push_event(TerminalEvent::Notification(notification));
+        }
+    }
+
+    fn osc_semantic_prompt(&mut self, data: &str) {
+        let Some(event) = parse_osc133(data) else {
+            return;
+        };
+        let cursor_row = self.grid().cursor().position().row;
+        let row_id = self.cursor_row_id();
+        {
+            let row = self
+                .grid_mut()
+                .row_mut(cursor_row)
+                .expect("active cursor row is allocated");
+            row.update_semantic_prompt(|mark| match event {
+                SemanticPromptEvent::PromptStart => {
+                    mark.prompt_start = true;
+                }
+                SemanticPromptEvent::CommandStart => {
+                    mark.command_start = true;
+                }
+                SemanticPromptEvent::OutputStart => {
+                    mark.output_start = true;
+                }
+                SemanticPromptEvent::CommandFinished { exit_code } => {
+                    mark.command_finished = true;
+                    if mark.output_start {
+                        mark.finished_after_output = true;
+                        mark.finished_without_output = false;
+                    } else {
+                        mark.finished_without_output = mark.prompt_start || mark.command_start;
+                    }
+                    mark.exit_code = exit_code;
+                }
+            });
+        }
+        // OSC 133 can arrive in a separate read after the last printed cell.
+        // The prompt flags and exit status are part of the retained row.
+        if let Some(change) = &mut self.current_change {
+            change.row(usize::try_from(cursor_row).expect("cursor is in the visible grid"));
+        }
+        if self.active == ActiveScreen::Normal {
+            match event {
+                SemanticPromptEvent::PromptStart => {
+                    self.semantic_prompt.zone = SemanticPromptZone::Prompt;
+                }
+                SemanticPromptEvent::CommandStart => {
+                    self.semantic_prompt.zone = SemanticPromptZone::Input;
+                }
+                SemanticPromptEvent::OutputStart => {
+                    self.semantic_prompt.zone = SemanticPromptZone::Output;
+                }
+                SemanticPromptEvent::CommandFinished { exit_code } => {
+                    self.semantic_prompt.zone = SemanticPromptZone::None;
+                    self.semantic_prompt.last_exit_code = exit_code;
+                }
+            }
+        }
+        self.push_event(TerminalEvent::SemanticPrompt {
+            mark: event,
+            row_id,
+        });
     }
 
     fn osc_palette(&mut self, data: &str, terminator: StringTerminator) {
@@ -3203,6 +3671,7 @@ impl Terminal {
         let config = self.config.clone();
         let normal_history_namespace = self.normal.history_namespace();
         let alternate_history_namespace = self.alternate.history_namespace();
+        let hyperlink_next_id = self.hyperlinks.next_id();
         let cell_pixels = self.cell_pixels;
         let events = std::mem::take(&mut self.events);
         let event_overflowed = self.event_overflowed;
@@ -3214,6 +3683,7 @@ impl Terminal {
             .continue_history_namespace(normal_history_namespace);
         self.alternate
             .continue_history_namespace(alternate_history_namespace);
+        self.hyperlinks.continue_id_namespace(hyperlink_next_id);
         self.cell_pixels = cell_pixels;
         self.events = events;
         self.event_overflowed = event_overflowed;
@@ -3229,13 +3699,20 @@ impl Terminal {
     }
 }
 
+enum SearchMatcher {
+    Literal {
+        needle: String,
+        case_sensitive: bool,
+    },
+    Regex(regex_lite::Regex),
+}
+
 /// One search query matched against rows, with buffers reused across them.
 struct RowSearch {
-    needle: String,
-    case_sensitive: bool,
-    /// A match can reach past a row's last written cell only through blanks
-    /// the query itself ends with, so a row is read that far past it. Search
-    /// time then follows the row's content, not its width.
+    matcher: SearchMatcher,
+    /// A literal match can reach past a row's last written cell only through
+    /// blanks the query itself ends with, so a row is read that far past it.
+    /// Search time then follows the row's content, not its width.
     trailing_blanks: usize,
     original: String,
     searchable: String,
@@ -3243,12 +3720,24 @@ struct RowSearch {
 }
 
 impl RowSearch {
-    fn new(needle: String, case_sensitive: bool) -> Self {
+    fn literal(needle: String, case_sensitive: bool) -> Self {
         let trailing_blanks = needle.chars().rev().take_while(|&c| c == ' ').count();
         Self {
-            needle,
-            case_sensitive,
+            matcher: SearchMatcher::Literal {
+                needle,
+                case_sensitive,
+            },
             trailing_blanks,
+            original: String::new(),
+            searchable: String::new(),
+            byte_columns: Vec::new(),
+        }
+    }
+
+    fn regex(regex: regex_lite::Regex) -> Self {
+        Self {
+            matcher: SearchMatcher::Regex(regex),
+            trailing_blanks: 0,
             original: String::new(),
             searchable: String::new(),
             byte_columns: Vec::new(),
@@ -3272,6 +3761,13 @@ impl RowSearch {
         self.original.clear();
         self.searchable.clear();
         self.byte_columns.clear();
+        let lowercase_searchable = matches!(
+            self.matcher,
+            SearchMatcher::Literal {
+                case_sensitive: false,
+                ..
+            }
+        );
         for (column, cell) in cells.iter().enumerate() {
             let end_column = cells
                 .get(column + 1)
@@ -3283,17 +3779,17 @@ impl RowSearch {
                 })
                 .unwrap_or(column + 1);
             let mut push = |character: char| {
+                let before_original = self.original.len();
                 self.original.push(character);
-                let before = self.searchable.len();
-                if self.case_sensitive {
-                    self.searchable.push(character);
-                } else {
+                let byte_count = if lowercase_searchable {
+                    let before = self.searchable.len();
                     self.searchable.extend(character.to_lowercase());
-                }
-                self.byte_columns.extend(std::iter::repeat_n(
-                    (column, end_column),
-                    self.searchable.len() - before,
-                ));
+                    self.searchable.len() - before
+                } else {
+                    self.original.len() - before_original
+                };
+                self.byte_columns
+                    .extend(std::iter::repeat_n((column, end_column), byte_count));
             };
             match cell.content() {
                 CellContent::Empty => push(' '),
@@ -3306,25 +3802,159 @@ impl RowSearch {
                 CellContent::Spacer(_) => {}
             }
         }
-        let start = self.searchable.find(&self.needle)?;
-        let end = start + self.needle.len();
+        let (start, end) = match &self.matcher {
+            SearchMatcher::Literal {
+                needle,
+                case_sensitive,
+            } => {
+                let haystack = if *case_sensitive {
+                    &self.original
+                } else {
+                    &self.searchable
+                };
+                let start = haystack.find(needle)?;
+                (start, start + needle.len())
+            }
+            SearchMatcher::Regex(regex) => {
+                let found = regex.find_iter(&self.original).find(|m| !m.is_empty())?;
+                (found.start(), found.end())
+            }
+        };
         let (start_column, _) = self.byte_columns.get(start).copied()?;
         let (_, end_column) = self.byte_columns.get(end.saturating_sub(1)).copied()?;
         let mut preview = self.original.trim_end().to_owned();
-        while preview.len() > 256 {
+        while preview.len() > MAX_SEARCH_PREVIEW_BYTES {
             preview.pop();
         }
         Some((start_column, end_column, preview))
     }
 }
 
+fn count_live_hyperlinks(normal: &Grid, alternate: &Grid) -> HashMap<HyperlinkId, u64> {
+    let mut counts = HashMap::new();
+    for grid in [normal, alternate] {
+        for row in grid.rows_iter() {
+            for cell in row.cells() {
+                if let Some(id) = cell.hyperlink() {
+                    let count = counts.entry(id).or_insert(0_u64);
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
+    }
+    counts
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum OutputStartSearch {
+    Found(usize),
+    BoundaryWithoutOutputStart,
+    ScrolledOff,
+}
+
+fn find_matching_output_start(
+    rows: &[(u64, crate::SemanticPromptMark)],
+    d_idx: usize,
+) -> OutputStartSearch {
+    for idx in (0..d_idx).rev() {
+        let mark = rows[idx].1;
+        if mark.output_start {
+            return OutputStartSearch::Found(idx);
+        }
+        if mark.command_finished || mark.prompt_start {
+            return OutputStartSearch::BoundaryWithoutOutputStart;
+        }
+    }
+    OutputStartSearch::ScrolledOff
+}
+
+fn find_in_progress_output_start(rows: &[(u64, crate::SemanticPromptMark)]) -> OutputStartSearch {
+    for idx in (0..rows.len()).rev() {
+        let mark = rows[idx].1;
+        if mark.output_start {
+            return OutputStartSearch::Found(idx);
+        }
+        if mark.command_finished || mark.prompt_start {
+            return OutputStartSearch::BoundaryWithoutOutputStart;
+        }
+    }
+    OutputStartSearch::ScrolledOff
+}
+
+fn compute_output_span(
+    rows: &[(u64, crate::SemanticPromptMark)],
+    search: OutputStartSearch,
+    d_idx: Option<usize>,
+    exit_code: Option<i32>,
+) -> Option<CommandOutputSpan> {
+    let (c_idx, start_idx, truncated) = match search {
+        OutputStartSearch::Found(idx) => {
+            let start = if rows[idx].1.output_row {
+                idx
+            } else {
+                idx.checked_add(1)?
+            };
+            (Some(idx), start, false)
+        }
+        OutputStartSearch::BoundaryWithoutOutputStart => return None,
+        OutputStartSearch::ScrolledOff => {
+            // `133;C` scrolled out of history; include oldest retained rows only
+            // when output rows remain before `d_idx` (or end of history).
+            let limit = d_idx.unwrap_or(rows.len().saturating_sub(1));
+            let has_output = rows
+                .get(..=limit)
+                .is_some_and(|slice| slice.iter().any(|(_, mark)| mark.output_row));
+            if !has_output {
+                return None;
+            }
+            (None, 0, true)
+        }
+    };
+
+    let end_idx = match d_idx {
+        Some(idx) => {
+            if Some(idx) == c_idx {
+                if rows[idx].1.output_row {
+                    idx
+                } else {
+                    return None;
+                }
+            } else if rows[idx].1.output_row {
+                idx
+            } else {
+                idx.checked_sub(1)?
+            }
+        }
+        None => rows
+            .iter()
+            .enumerate()
+            .skip(start_idx)
+            .rev()
+            .find_map(|(idx, (_, mark))| mark.output_row.then_some(idx))?,
+    };
+
+    if start_idx > end_idx || end_idx >= rows.len() {
+        return None;
+    }
+    Some(CommandOutputSpan {
+        start_row_id: rows[start_idx].0,
+        end_row_id: rows[end_idx].0,
+        row_count: end_idx - start_idx + 1,
+        exit_code,
+        finished: d_idx.is_some(),
+        truncated,
+    })
+}
+
 fn rows_semantically_equal(left: &crate::Row, right: &crate::Row) -> bool {
     left.has_linebreak() == right.has_linebreak()
+        && left.semantic_prompt() == right.semantic_prompt()
         && left.len() == right.len()
         && left.cells().iter().zip(right.cells()).all(|(left, right)| {
             let left_attributes = left.attributes();
             let right_attributes = right.attributes();
             left.content() == right.content()
+                && left.hyperlink() == right.hyperlink()
                 && left_attributes.bold() == right_attributes.bold()
                 && left_attributes.dim() == right_attributes.dim()
                 && left_attributes.italic() == right_attributes.italic()
@@ -4547,6 +5177,243 @@ mod tests {
     }
 
     #[test]
+    fn search_normal_with_mode_supports_regex_and_case_sensitivity() {
+        let mut terminal = Terminal::new(
+            32,
+            2,
+            TerminalConfig {
+                scrollback_lines: 16,
+                ..TerminalConfig::default()
+            },
+        );
+        terminal.advance(
+            "ERR-404: alpha\r\nerr-500: 界beta\r\nwarn-100: ok\r\nERR-200: done".as_bytes(),
+        );
+
+        let sensitive = terminal
+            .search_normal_with_mode(
+                r"^ERR-[0-9]{3}:",
+                crate::SearchMode::Regex,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("valid case-sensitive regex");
+        assert_eq!(sensitive.matches.len(), 2);
+        assert_eq!(sensitive.matches[0].preview, "ERR-200: done");
+        assert_eq!(
+            (
+                sensitive.matches[0].start_column,
+                sensitive.matches[0].end_column
+            ),
+            (0, 8)
+        );
+        assert_eq!(sensitive.matches[1].preview, "ERR-404: alpha");
+
+        let insensitive = terminal
+            .search_normal_with_mode(
+                r"err-(404|500): \S+$",
+                crate::SearchMode::Regex,
+                false,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("valid case-insensitive regex");
+        assert_eq!(insensitive.matches.len(), 2);
+        assert_eq!(insensitive.matches[0].preview, "err-500: 界beta");
+        assert_eq!(
+            (
+                insensitive.matches[0].start_column,
+                insensitive.matches[0].end_column
+            ),
+            (0, 15)
+        );
+        assert_eq!(insensitive.matches[1].preview, "ERR-404: alpha");
+    }
+
+    #[test]
+    fn search_normal_with_mode_handles_zero_length_regex_and_literal_mode() {
+        let mut terminal = Terminal::new(
+            32,
+            2,
+            TerminalConfig {
+                scrollback_lines: 16,
+                ..TerminalConfig::default()
+            },
+        );
+        terminal.advance(
+            "ERR-404: alpha\r\nerr-500: 界beta\r\nwarn-100: ok\r\nERR-200: done".as_bytes(),
+        );
+
+        // Zero-length-capable regexes skip empty matches and highlight the first non-empty match.
+        let optional = terminal
+            .search_normal_with_mode(
+                "0*",
+                crate::SearchMode::Regex,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("zero-length-capable regex");
+        assert_eq!(optional.matches.len(), 4);
+        assert_eq!(optional.matches[0].preview, "ERR-200: done");
+        assert_eq!(
+            (
+                optional.matches[0].start_column,
+                optional.matches[0].end_column
+            ),
+            (5, 7)
+        );
+
+        let anchor_only = terminal
+            .search_normal_with_mode(
+                "^$",
+                crate::SearchMode::Regex,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("anchor-only regex");
+        assert!(anchor_only.matches.is_empty());
+
+        // Literal mode via search_normal_with_mode does not treat regex metacharacters specially.
+        let literal_meta = terminal
+            .search_normal_with_mode(
+                "ERR-[0-9]{3}",
+                crate::SearchMode::Literal,
+                false,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("literal query with regex syntax");
+        assert!(literal_meta.matches.is_empty());
+
+        let literal_case = terminal
+            .search_normal_with_mode(
+                "err-500",
+                crate::SearchMode::Literal,
+                true,
+                0,
+                8,
+                Duration::from_secs(1),
+            )
+            .expect("case-sensitive literal query");
+        assert_eq!(literal_case.matches.len(), 1);
+        assert_eq!(literal_case.matches[0].preview, "err-500: 界beta");
+    }
+
+    #[test]
+    fn search_normal_with_mode_enforces_query_regex_and_result_bounds() {
+        let mut terminal = Terminal::new(
+            16,
+            2,
+            TerminalConfig {
+                scrollback_lines: 128,
+                ..TerminalConfig::default()
+            },
+        );
+        for index in 0..80 {
+            terminal.advance(format!("row-{index:03}\r\n").as_bytes());
+        }
+        let run = |query: &str, mode, max_results| {
+            terminal.search_normal_with_mode(
+                query,
+                mode,
+                true,
+                0,
+                max_results,
+                Duration::from_secs(1),
+            )
+        };
+
+        assert_eq!(
+            run("", crate::SearchMode::Literal, 8),
+            Err(crate::SearchError::EmptyQuery)
+        );
+        assert_eq!(
+            run("", crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::EmptyQuery)
+        );
+
+        let too_long = "a".repeat(crate::MAX_SEARCH_QUERY_BYTES + 1);
+        assert_eq!(
+            run(&too_long, crate::SearchMode::Literal, 8),
+            Err(crate::SearchError::QueryTooLong)
+        );
+        assert_eq!(
+            run(&too_long, crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::QueryTooLong)
+        );
+
+        assert!(matches!(
+            run("[unclosed", crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::InvalidRegex(_))
+        ));
+
+        // Compiled regex exceeding MAX_SEARCH_REGEX_SIZE_BYTES (256 KiB) must be rejected.
+        assert!(matches!(
+            run("a{100000}", crate::SearchMode::Regex, 8),
+            Err(crate::SearchError::InvalidRegex(_))
+        ));
+
+        // Result count is strictly capped at MAX_SEARCH_RESULTS.
+        let capped = run(
+            r"^row-\d{3}$",
+            crate::SearchMode::Regex,
+            crate::MAX_SEARCH_RESULTS + 32,
+        )
+        .expect("capped regex search");
+        assert_eq!(capped.matches.len(), crate::MAX_SEARCH_RESULTS);
+        assert!(capped.has_older);
+
+        // Zero requested results returns an empty page while reporting older rows.
+        let zero = run(r"^row-\d{3}$", crate::SearchMode::Regex, 0).expect("zero-result search");
+        assert!(zero.matches.is_empty());
+        assert!(zero.has_older);
+        assert_eq!(zero.next_offset, Some(0));
+    }
+
+    #[test]
+    fn search_normal_with_mode_regex_respects_deadlines_and_row_cursors() {
+        let mut terminal = Terminal::new(
+            20,
+            2,
+            TerminalConfig {
+                scrollback_lines: 16,
+                ..TerminalConfig::default()
+            },
+        );
+        terminal.advance(b"item-1\r\nitem-2\r\nitem-3\r\nitem-4\r\n\r\n");
+
+        let mut found = Vec::new();
+        let mut from = crate::SearchFrom::Offset(0);
+        for _ in 0..32 {
+            let page = terminal
+                .search_normal_with_mode(
+                    r"^item-[1-4]$",
+                    crate::SearchMode::Regex,
+                    true,
+                    from,
+                    8,
+                    Duration::ZERO,
+                )
+                .expect("paginated regex search");
+            found.extend(page.matches.into_iter().map(|item| item.preview));
+            from = match (page.next_before_row_id, page.next_offset) {
+                (Some(before), _) => crate::SearchFrom::BeforeRow(before),
+                (None, Some(offset)) => crate::SearchFrom::Offset(offset),
+                (None, None) => break,
+            };
+        }
+        assert_eq!(found, ["item-4", "item-3", "item-2", "item-1"]);
+    }
+
+    #[test]
     fn oversized_tab_counts_stop_at_the_edges_promptly() {
         let mut terminal = Terminal::new(20, 2, TerminalConfig::default());
         let started = std::time::Instant::now();
@@ -4713,5 +5580,45 @@ mod tests {
             assert!(cursor.column >= 0 && usize::try_from(cursor.column).unwrap() < 8);
             assert!(cursor.row >= 0 && usize::try_from(cursor.row).unwrap() < 2);
         }
+    }
+
+    #[test]
+    fn osc8_ids_do_not_collide_across_ris_terminal_reset() {
+        let mut terminal = terminal(20, 2);
+        terminal.advance(b"\x1b]8;;https://old.example\x07old\x1b]8;;\x07\r\nline2\r\nline3");
+        let old_id = {
+            let snap = terminal.snapshot(SnapshotRequest {
+                max_scrollback_rows: 10,
+            });
+            snap.scrollback_rows()
+                .next()
+                .expect("old link scrolled into scrollback")
+                .cells()
+                .next()
+                .unwrap()
+                .hyperlink_id()
+                .expect("old cell has hyperlink id")
+        };
+        assert_eq!(
+            terminal.hyperlink(old_id).map(|link| link.uri.as_str()),
+            Some("https://old.example")
+        );
+
+        // Full terminal reset (RIS) clears the table and scrollback, then a
+        // new hyperlink must allocate a strictly newer ID so stale clients or
+        // retained history rows never alias old IDs onto new URIs.
+        terminal.advance(b"\x1bc\x1b]8;;https://new.example\x07new\x1b]8;;\x07");
+        let new_id = terminal.grid().row(0).unwrap()[0]
+            .hyperlink()
+            .expect("new cell has hyperlink id");
+        assert!(
+            new_id > old_id,
+            "post-RIS hyperlink id {new_id:?} must exceed pre-RIS id {old_id:?}"
+        );
+        assert_eq!(terminal.hyperlink(old_id), None);
+        assert_eq!(
+            terminal.hyperlink(new_id).map(|link| link.uri.as_str()),
+            Some("https://new.example")
+        );
     }
 }

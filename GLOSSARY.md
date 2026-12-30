@@ -15,12 +15,14 @@ zero or more Dojos.
 ### Dojo
 
 A persistent terminal layout within a Lair. A Dojo owns one binary layout tree
-whose leaves are Splints, plus a stable ID, name, and default-focus hint.
+whose leaves are tiled Splints, up to 8 optional z-ordered floating scratchpad
+Splints, plus a stable ID, name, and default-focus hint.
 
 ### Splint
 
-An individual terminal pane within a Dojo. A Splint has a stable ID, terminal
-state, launch metadata, and a process lifecycle.
+An individual terminal pane within a Dojo (either a leaf in its tiled binary
+layout tree or a z-ordered floating scratchpad pane). A Splint has a stable ID,
+terminal state, launch metadata, and a process lifecycle.
 
 ### Layout tree
 
@@ -43,9 +45,11 @@ to `splinterd` to display Dojos or perform supported operations.
 ### Window
 
 A compositor-managed native Wayland toplevel. One Window may present an ordered
-client-local set of up to 32 distinct Dojos, including Dojos from different
-Lairs. Opening, closing, moving, or focusing a Window is separate from changing
-the daemon's persistent topology.
+client-local set of up to 32 distinct Dojos across different Lairs and (as of
+`0.4.0`) across both local and remote endpoints, keyed by
+`(EndpointId, DojoId)` with unforgeable per-tab remote origin pills. Opening,
+closing, moving, or focusing a Window is separate from changing the daemon's
+persistent topology.
 
 ### Tab
 

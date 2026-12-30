@@ -382,8 +382,14 @@
         "kind": {
           "enum": [
             "lair_created", "splint_split", "splint_closed", "split_ratio_changed",
-            "dojo_created", "dojo_closed", "lair_renamed", "dojo_renamed",
-            "dojo_default_focus_changed", "splint_renamed", "runtime_changed"
+            "dojo_created", "preset_materialized", "dojo_closed", "lair_terminated",
+            "lair_renamed", "lair_retention_changed", "dojo_renamed",
+            "dojo_default_focus_changed", "splint_renamed", "splints_swapped",
+            "dojo_rotated", "split_transposed", "dojo_equalized",
+            "splint_broken_to_dojo", "splint_joined_into_dojo",
+            "floating_splint_added", "floating_splint_toggled",
+            "floating_splint_rect_changed", "floating_splint_closed",
+            "runtime_changed"
           ]
         },
         "lair_count": { "type": "integer", "minimum": 0 },

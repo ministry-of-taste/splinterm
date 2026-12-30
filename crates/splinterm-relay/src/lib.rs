@@ -23,9 +23,12 @@ use std::{
 use anyhow::{Context, Result, bail};
 use rustix::fs::{SealFlags, fcntl_get_seals};
 use splinterm_graphical_relay::{
-    FairData, FairDataChannel, Frame as GraphicalFrame, MAX_CHANNEL_QUEUED_BYTES, MAX_DATA_BYTES,
-    MAX_LOGICAL_CHANNELS, fair_data_queue, read_frame as read_graphical_frame,
-    write_data_frame as write_graphical_data_frame, write_frame as write_graphical_frame,
+    ChannelKind, FairData, FairDataChannel, Frame as GraphicalFrame, MAX_CHANNEL_QUEUED_BYTES,
+    MAX_DATA_BYTES, MAX_IMAGE_TRANSFERS_PER_DAEMON, MAX_LOGICAL_CHANNELS, MAX_TOTAL_CHANNELS,
+    MAX_VERSION, MIN_VERSION, VERSION_V2, fair_data_queue, highest_common_version,
+    read_client_hello, read_frame_versioned as read_graphical_frame_versioned,
+    write_data_frame_versioned as write_graphical_data_frame_versioned,
+    write_frame_versioned as write_graphical_frame_versioned, write_server_hello_ack,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -64,6 +67,15 @@ pub fn socket_path() -> Result<PathBuf> {
         .map(PathBuf::from)
         .context("XDG_RUNTIME_DIR is unset; set SPLINTERM_SOCKET explicitly")?;
     Ok(runtime.join("splinterm/splinterd.sock"))
+}
+
+/// Derives the adjacent daemon's binary image-content socket path from its
+/// control socket path (matching `splinterm_protocol::image_content_socket_path`).
+#[must_use]
+pub fn image_socket_path(control_socket: &Path) -> PathBuf {
+    let mut name = control_socket.as_os_str().to_os_string();
+    name.push(".content");
+    PathBuf::from(name)
 }
 
 fn validate_socket_path(path: &Path) -> Result<SocketIdentity> {
@@ -447,7 +459,7 @@ pub async fn run_stdio() -> Result<()> {
 }
 
 const CHANNEL_QUEUE_FRAMES: usize = MAX_CHANNEL_QUEUED_BYTES / MAX_DATA_BYTES;
-const CONTROL_QUEUE_FRAMES: usize = MAX_LOGICAL_CHANNELS * 2 + 16;
+const CONTROL_QUEUE_FRAMES: usize = MAX_TOTAL_CHANNELS * 2 + 16;
 
 #[derive(Debug)]
 enum ChannelCommand {
@@ -471,6 +483,7 @@ enum ScheduledOutput {
 
 #[derive(Debug)]
 struct ActiveChannel {
+    kind: ChannelKind,
     commands: mpsc::Sender<ChannelCommand>,
     cancellation: CancellationToken,
 }
@@ -630,6 +643,7 @@ async fn run_graphical_channel(
 
 async fn run_graphical_input_reader<R>(
     mut input: R,
+    version: u16,
     input_tx: mpsc::Sender<Result<Option<GraphicalFrame>>>,
     cancellation: CancellationToken,
 ) where
@@ -638,7 +652,7 @@ async fn run_graphical_input_reader<R>(
     loop {
         let frame = tokio::select! {
             () = cancellation.cancelled() => return,
-            frame = read_graphical_frame(&mut input) => frame,
+            frame = read_graphical_frame_versioned(&mut input, version) => frame,
         };
         let terminal = !matches!(frame, Ok(Some(_)));
         let sent = tokio::select! {
@@ -651,13 +665,10 @@ async fn run_graphical_input_reader<R>(
     }
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "the bounded coordinator keeps one explicit session state machine"
-)]
+#[cfg(test)]
 async fn run_graphical_streams_with_connector<R, W, C, F>(
-    mut input: R,
-    mut output: W,
+    input: R,
+    output: W,
     connector: C,
 ) -> Result<()>
 where
@@ -666,24 +677,70 @@ where
     C: Fn() -> F,
     F: Future<Output = Result<ValidatedConnection>>,
 {
-    match read_graphical_frame(&mut input).await? {
-        Some(GraphicalFrame::Hello) => {}
-        Some(_) => bail!("graphical relay handshake must begin with Hello"),
-        None => bail!("graphical relay input closed before Hello"),
-    }
-    write_graphical_frame(&mut output, &GraphicalFrame::HelloAck).await?;
+    run_graphical_streams_with_connectors(
+        input,
+        output,
+        MIN_VERSION,
+        MAX_VERSION,
+        connector,
+        || {
+            std::future::ready(Err(anyhow::anyhow!(
+                "image socket connector is unavailable"
+            )))
+        },
+    )
+    .await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "the bounded coordinator keeps one explicit session state machine"
+)]
+async fn run_graphical_streams_with_connectors<R, W, CC, CF, IC, IF>(
+    mut input: R,
+    mut output: W,
+    min_version: u16,
+    max_version: u16,
+    control_connector: CC,
+    image_connector: IC,
+) -> Result<()>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+    CC: Fn() -> CF,
+    CF: Future<Output = Result<ValidatedConnection>>,
+    IC: Fn() -> IF,
+    IF: Future<Output = Result<ValidatedConnection>>,
+{
+    let Some((client_min, client_max)) = read_client_hello(&mut input).await? else {
+        bail!("graphical relay input closed before Hello");
+    };
+    let Some(version) = highest_common_version(client_min, client_max, min_version, max_version)
+    else {
+        let _ = write_graphical_frame_versioned(
+            &mut output,
+            max_version,
+            &GraphicalFrame::SessionError {
+                reason: "graphical relay version is incompatible".to_owned(),
+            },
+        )
+        .await;
+        bail!("graphical relay version is incompatible");
+    };
+    write_server_hello_ack(&mut output, version).await?;
 
     let cancellation = CancellationToken::new();
     let input_cancellation = cancellation.clone();
     let (input_tx, mut input_rx) = mpsc::channel(1);
     let input_reader = tokio::spawn(run_graphical_input_reader(
         input,
+        version,
         input_tx,
         input_cancellation,
     ));
     let (control_tx, mut control_rx) = mpsc::channel::<GraphicalFrame>(CONTROL_QUEUE_FRAMES);
     let (data_tx, mut data_rx) = fair_data_queue();
-    let (event_tx, mut event_rx) = mpsc::channel::<GraphicalEvent>(MAX_LOGICAL_CHANNELS * 2 + 1);
+    let (event_tx, mut event_rx) = mpsc::channel::<GraphicalEvent>(MAX_TOTAL_CHANNELS * 2 + 1);
     let writer_events = event_tx.clone();
     let writer = tokio::spawn(async move {
         let mut control_open = true;
@@ -708,9 +765,17 @@ where
                 continue;
             };
             let result = match &scheduled {
-                ScheduledOutput::Control(frame) => write_graphical_frame(&mut output, frame).await,
+                ScheduledOutput::Control(frame) => {
+                    write_graphical_frame_versioned(&mut output, version, frame).await
+                }
                 ScheduledOutput::Data(data) => {
-                    write_graphical_data_frame(&mut output, data.channel_id(), data.bytes()).await
+                    write_graphical_data_frame_versioned(
+                        &mut output,
+                        version,
+                        data.channel_id(),
+                        data.bytes(),
+                    )
+                    .await
                 }
             };
             if let Err(error) = result {
@@ -726,13 +791,24 @@ where
     });
 
     let mut channels = HashMap::<u32, ActiveChannel>::new();
+    let mut active_logical_channels = 0_usize;
+    let mut active_image_channels = 0_usize;
     let mut last_channel_id = 0_u32;
     let mut terminal_error = None;
     loop {
         tokio::select! {
             event = event_rx.recv() => match event {
                 Some(GraphicalEvent::ChannelFinished(channel_id)) => {
-                    channels.remove(&channel_id);
+                    if let Some(channel) = channels.remove(&channel_id) {
+                        match channel.kind {
+                            ChannelKind::Logical => {
+                                active_logical_channels = active_logical_channels.saturating_sub(1);
+                            }
+                            ChannelKind::Image => {
+                                active_image_channels = active_image_channels.saturating_sub(1);
+                            }
+                        }
+                    }
                 }
                 Some(GraphicalEvent::DaemonExited) => {
                     terminal_error = Some("validated splinterd process exited".to_owned());
@@ -761,7 +837,17 @@ where
                     }
                 };
                 match frame {
-                    GraphicalFrame::OpenChannel { channel_id } => {
+                    GraphicalFrame::OpenChannel { channel_id }
+                    | GraphicalFrame::OpenImageChannel { channel_id } => {
+                        let kind = if matches!(frame, GraphicalFrame::OpenImageChannel { .. }) {
+                            if version < VERSION_V2 {
+                                terminal_error = Some("image channels require SPGR v2".to_owned());
+                                break;
+                            }
+                            ChannelKind::Image
+                        } else {
+                            ChannelKind::Logical
+                        };
                         if channel_id <= last_channel_id {
                             terminal_error = Some(
                                 "graphical relay channel IDs must increase without reuse".to_owned(),
@@ -771,26 +857,48 @@ where
                         last_channel_id = channel_id;
                         // Never block this coordinator on physical-output backpressure;
                         // it must remain able to process close and session-failure events.
-                        if channels.len() >= MAX_LOGICAL_CHANNELS {
+                        let limit_reason = match kind {
+                            ChannelKind::Logical if active_logical_channels >= MAX_LOGICAL_CHANNELS => {
+                                Some("graphical relay logical channel limit reached")
+                            }
+                            ChannelKind::Image if active_image_channels >= MAX_IMAGE_TRANSFERS_PER_DAEMON => {
+                                Some("graphical relay image channel limit reached")
+                            }
+                            _ => None,
+                        };
+                        if let Some(reason) = limit_reason {
                             if control_tx.try_send(GraphicalFrame::ChannelRejected {
                                 channel_id,
-                                reason: "graphical relay logical channel limit reached".to_owned(),
+                                reason: reason.to_owned(),
                             }).is_err() {
                                 terminal_error = Some("graphical relay output queue closed or full".to_owned());
                                 break;
                             }
                             continue;
                         }
-                        match connector().await {
+                        let connection = match kind {
+                            ChannelKind::Logical => control_connector().await,
+                            ChannelKind::Image => image_connector().await,
+                        };
+                        match connection {
                             Ok(connection) => {
                                 let channel_cancellation = cancellation.child_token();
                                 let (commands, command_rx) =
                                     mpsc::channel(CHANNEL_QUEUE_FRAMES);
                                 let (daemon_reader, daemon_writer) = connection.stream.into_split();
                                 channels.insert(channel_id, ActiveChannel {
+                                    kind,
                                     commands,
                                     cancellation: channel_cancellation.clone(),
                                 });
+                                match kind {
+                                    ChannelKind::Logical => {
+                                        active_logical_channels += 1;
+                                    }
+                                    ChannelKind::Image => {
+                                        active_image_channels += 1;
+                                    }
+                                }
                                 // Queue the admission acknowledgement before either channel task
                                 // can emit data or a daemon-lifetime failure.
                                 if control_tx
@@ -868,10 +976,24 @@ where
                         // Treat that close as idempotent without accepting data or a
                         // half-close for any retired or unknown channel.
                     }
+                    GraphicalFrame::KeepalivePing { nonce } => {
+                        if version < VERSION_V2 {
+                            terminal_error = Some("keepalive requires SPGR v2".to_owned());
+                            break;
+                        }
+                        if control_tx
+                            .try_send(GraphicalFrame::KeepalivePong { nonce })
+                            .is_err()
+                        {
+                            terminal_error = Some("graphical relay output queue closed or full".to_owned());
+                            break;
+                        }
+                    }
                     GraphicalFrame::Hello
                     | GraphicalFrame::HelloAck
                     | GraphicalFrame::ChannelOpened { .. }
                     | GraphicalFrame::ChannelRejected { .. }
+                    | GraphicalFrame::KeepalivePong { .. }
                     | GraphicalFrame::SessionError { .. } => {
                         terminal_error = Some("client sent an invalid graphical relay frame".to_owned());
                         break;
@@ -910,11 +1032,17 @@ where
 /// Returns an error for invalid outer framing, socket validation failure, daemon
 /// death, or stdio transport failure.
 pub async fn run_graphical_stdio() -> Result<()> {
-    let path = socket_path()?;
+    let control_path = socket_path()?;
+    let image_path = image_socket_path(&control_path);
     let verified = VerifiedDaemonCopy::default();
-    run_graphical_streams_with_connector(tokio::io::stdin(), tokio::io::stdout(), || {
-        connect_validated(&path, &verified)
-    })
+    run_graphical_streams_with_connectors(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        MIN_VERSION,
+        MAX_VERSION,
+        || connect_validated(&control_path, &verified),
+        || connect_validated(&image_path, &verified),
+    )
     .await
 }
 
@@ -935,6 +1063,11 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::UnixListener,
         time,
+    };
+
+    use splinterm_graphical_relay::{
+        ClientMultiplexer, VERSION_V1, read_frame as read_graphical_frame, write_client_hello,
+        write_frame as write_graphical_frame,
     };
 
     use super::*;
@@ -1520,6 +1653,7 @@ mod tests {
         let cancellation = CancellationToken::new();
         let reader = tokio::spawn(run_graphical_input_reader(
             input_reader,
+            VERSION_V1,
             input_tx,
             cancellation.clone(),
         ));
@@ -1949,5 +2083,549 @@ mod tests {
             "session EOF did not close every active daemon channel"
         );
         let _ = heavy.await;
+    }
+
+    #[test]
+    fn image_socket_path_appends_content_suffix() {
+        assert_eq!(
+            image_socket_path(Path::new("/run/user/1000/splinterm/splinterd.sock")),
+            PathBuf::from("/run/user/1000/splinterm/splinterd.sock.content")
+        );
+    }
+
+    #[tokio::test]
+    async fn graphical_relay_negotiates_v1_and_v2_and_rejects_incompatible_versions() {
+        // 1. Legacy v1 client negotiates v1 with a v1..=v2 relay and cannot open image channels.
+        let (control, _control_peer) = validated_pair();
+        let control_queue = Arc::new(Mutex::new(VecDeque::from([control])));
+        let (mut client_input, relay_input) = tokio::io::duplex(32 * 1024);
+        let (relay_output, mut client_output) = tokio::io::duplex(32 * 1024);
+        let relay = tokio::spawn(run_graphical_streams_with_connectors(
+            relay_input,
+            relay_output,
+            MIN_VERSION,
+            MAX_VERSION,
+            queued_connector(control_queue),
+            || std::future::ready(Err(anyhow::anyhow!("image connector should not run on v1"))),
+        ));
+        write_client_hello(&mut client_input, VERSION_V1, VERSION_V1)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_graphical_frame(&mut client_output).await.unwrap(),
+            Some(GraphicalFrame::HelloAck)
+        );
+        // Sending raw SPGR v1 header stamped with OpenImageChannel (kind 10) fails closed.
+        let mut bad_v1 = [0_u8; 16];
+        bad_v1[..4].copy_from_slice(b"SPGR");
+        bad_v1[4..6].copy_from_slice(&VERSION_V1.to_be_bytes());
+        bad_v1[6] = 10;
+        bad_v1[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        client_input.write_all(&bad_v1).await.unwrap();
+        assert!(matches!(
+            read_graphical_frame(&mut client_output).await.unwrap(),
+            Some(GraphicalFrame::SessionError { reason }) if reason.contains("frame kind is invalid")
+        ));
+        time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+
+        // 2. Disjoint future version range receives SessionError and relay exits with error.
+        let (mut client_input, relay_input) = tokio::io::duplex(32 * 1024);
+        let (relay_output, mut client_output) = tokio::io::duplex(32 * 1024);
+        let relay = tokio::spawn(run_graphical_streams_with_connectors(
+            relay_input,
+            relay_output,
+            MIN_VERSION,
+            MAX_VERSION,
+            || std::future::ready(Err(anyhow::anyhow!("unused"))),
+            || std::future::ready(Err(anyhow::anyhow!("unused"))),
+        ));
+        let mut future_hello = Vec::with_capacity(20);
+        future_hello.extend_from_slice(b"SPGR");
+        future_hello.extend_from_slice(&3_u16.to_be_bytes());
+        future_hello.push(1);
+        future_hello.push(0);
+        future_hello.extend_from_slice(&0_u32.to_be_bytes());
+        future_hello.extend_from_slice(&4_u32.to_be_bytes());
+        future_hello.extend_from_slice(&3_u16.to_be_bytes());
+        future_hello.extend_from_slice(&3_u16.to_be_bytes());
+        client_input.write_all(&future_hello).await.unwrap();
+        assert!(matches!(
+            read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                .await
+                .unwrap(),
+            Some(GraphicalFrame::SessionError { reason }) if reason.contains("version is incompatible")
+        ));
+        assert!(
+            time::timeout(Duration::from_secs(2), relay)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_err()
+        );
+
+        // 3. v2 client downgrades cleanly to v1 when server only supports v1..=v1.
+        let (client_to_relay, relay_input) = tokio::io::duplex(32 * 1024);
+        let (relay_output, relay_to_client) = tokio::io::duplex(32 * 1024);
+        let relay = tokio::spawn(run_graphical_streams_with_connectors(
+            relay_input,
+            relay_output,
+            VERSION_V1,
+            VERSION_V1,
+            || std::future::ready(Ok(validated_pair().0)),
+            || std::future::ready(Err(anyhow::anyhow!("unused"))),
+        ));
+        let client = ClientMultiplexer::negotiate_range(
+            relay_to_client,
+            client_to_relay,
+            MIN_VERSION,
+            MAX_VERSION,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.protocol_version(), VERSION_V1);
+        assert!(!client.supports_image_channels());
+        drop(client);
+        time::timeout(Duration::from_secs(2), relay)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end test covers open, cap rejection, close drain, and reopen in sequence"
+    )]
+    async fn graphical_relay_routes_image_channels_and_enforces_concurrency_cap_before_connect() {
+        time::timeout(Duration::from_secs(4), async {
+            let control_opens = Arc::new(AtomicUsize::new(0));
+            let image_opens = Arc::new(AtomicUsize::new(0));
+            let image_peers = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
+            let control_peers = Arc::new(Mutex::new(Vec::<UnixStream>::new()));
+
+            let control_connector = {
+                let control_opens = control_opens.clone();
+                let control_peers = control_peers.clone();
+                move || {
+                    let (connection, peer) = validated_pair();
+                    control_peers.lock().unwrap().push(peer);
+                    control_opens.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(connection))
+                }
+            };
+            let image_connector = {
+                let image_opens = image_opens.clone();
+                let image_peers = image_peers.clone();
+                move || {
+                    let (connection, peer) = validated_pair();
+                    image_peers.lock().unwrap().push(peer);
+                    image_opens.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Ok(connection))
+                }
+            };
+
+            let (mut client_input, relay_input) = tokio::io::duplex(64 * 1024);
+            let (relay_output, mut client_output) = tokio::io::duplex(64 * 1024);
+            let relay = tokio::spawn(run_graphical_streams_with_connectors(
+                relay_input,
+                relay_output,
+                MIN_VERSION,
+                MAX_VERSION,
+                control_connector,
+                image_connector,
+            ));
+
+            write_client_hello(&mut client_input, MIN_VERSION, MAX_VERSION)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::HelloAck)
+            );
+
+            // Open one control channel (id 1) and MAX_IMAGE_TRANSFERS_PER_DAEMON image channels (ids 2..=5).
+            write_graphical_frame_versioned(
+                &mut client_input,
+                VERSION_V2,
+                &GraphicalFrame::OpenChannel { channel_id: 1 },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::ChannelOpened { channel_id: 1 })
+            );
+            assert_eq!(control_opens.load(Ordering::SeqCst), 1);
+
+            for offset in 0..u32::try_from(MAX_IMAGE_TRANSFERS_PER_DAEMON).unwrap() {
+                let channel_id = 2 + offset;
+                write_graphical_frame_versioned(
+                    &mut client_input,
+                    VERSION_V2,
+                    &GraphicalFrame::OpenImageChannel { channel_id },
+                )
+                .await
+                .unwrap();
+                assert_eq!(
+                    read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                        .await
+                        .unwrap(),
+                    Some(GraphicalFrame::ChannelOpened { channel_id })
+                );
+            }
+            assert_eq!(
+                image_opens.load(Ordering::SeqCst),
+                MAX_IMAGE_TRANSFERS_PER_DAEMON
+            );
+
+            // 5th concurrent image channel MUST be rejected BEFORE calling image_connector.
+            let rejected_id = u32::try_from(MAX_IMAGE_TRANSFERS_PER_DAEMON + 2).unwrap();
+            write_graphical_frame_versioned(
+                &mut client_input,
+                VERSION_V2,
+                &GraphicalFrame::OpenImageChannel {
+                    channel_id: rejected_id,
+                },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::ChannelRejected { channel_id, reason })
+                    if channel_id == rejected_id && reason.contains("image channel limit")
+            ));
+            assert_eq!(
+                image_opens.load(Ordering::SeqCst),
+                MAX_IMAGE_TRANSFERS_PER_DAEMON
+            );
+
+            // Close one image peer so the relay finishes that channel and frees its slot.
+            let mut finished_peer = image_peers.lock().unwrap().pop().unwrap();
+            finished_peer.write_all(b"SPIM-binary").await.unwrap();
+            finished_peer.shutdown().await.unwrap();
+            drop(finished_peer);
+            assert_eq!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::Data {
+                    channel_id: u32::try_from(MAX_IMAGE_TRANSFERS_PER_DAEMON + 1).unwrap(),
+                    bytes: b"SPIM-binary".to_vec(),
+                })
+            );
+            assert_eq!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::CloseChannel {
+                    channel_id: u32::try_from(MAX_IMAGE_TRANSFERS_PER_DAEMON + 1).unwrap(),
+                })
+            );
+
+            // A replacement image channel now opens cleanly.
+            let next_id = rejected_id + 1;
+            write_graphical_frame_versioned(
+                &mut client_input,
+                VERSION_V2,
+                &GraphicalFrame::OpenImageChannel {
+                    channel_id: next_id,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::ChannelOpened {
+                    channel_id: next_id,
+                })
+            );
+            assert_eq!(
+                image_opens.load(Ordering::SeqCst),
+                MAX_IMAGE_TRANSFERS_PER_DAEMON + 1
+            );
+
+            client_input.shutdown().await.unwrap();
+            relay.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn image_channel_repeats_socket_mode_and_adjacent_daemon_validation_per_open() {
+        time::timeout(Duration::from_secs(4), async {
+            let directory = test_directory("img-valid");
+            let control_path = directory.join("splinterd.sock");
+            let image_path = image_socket_path(&control_path);
+            let image_listener = UnixListener::bind(&image_path).unwrap();
+            fs::set_permissions(&image_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            let expected_peer = Arc::new(Mutex::new(env::current_exe().unwrap()));
+            let verified = Arc::new(VerifiedDaemonCopy::default());
+
+            let accept_task = tokio::spawn(async move {
+                let (mut stream, _) = image_listener.accept().await.unwrap();
+                let mut token = [0_u8; 8];
+                stream.read_exact(&mut token).await.unwrap();
+                assert_eq!(&token, b"tok-1234");
+                stream.write_all(b"SPIM-ok").await.unwrap();
+                stream.shutdown().await.unwrap();
+                // Keep listener alive for subsequent rejected opens.
+                image_listener
+            });
+
+            let (client_to_relay, relay_input) = tokio::io::duplex(64 * 1024);
+            let (relay_output, relay_to_client) = tokio::io::duplex(64 * 1024);
+            let image_path_clone = image_path.clone();
+            let expected_peer_clone = expected_peer.clone();
+            let verified_clone = verified.clone();
+            let relay = tokio::spawn(run_graphical_streams_with_connectors(
+                relay_input,
+                relay_output,
+                MIN_VERSION,
+                MAX_VERSION,
+                || std::future::ready(Err(anyhow::anyhow!("control unused"))),
+                move || {
+                    let path = image_path_clone.clone();
+                    let expected = expected_peer_clone.lock().unwrap().clone();
+                    let verified = verified_clone.clone();
+                    async move { connect_validated_for(&path, &expected, &verified).await }
+                },
+            ));
+
+            let client = ClientMultiplexer::negotiate_range(
+                relay_to_client,
+                client_to_relay,
+                MIN_VERSION,
+                MAX_VERSION,
+            )
+            .await
+            .unwrap();
+            assert_eq!(client.protocol_version(), VERSION_V2);
+
+            // First image channel succeeds against the owner-only .content socket.
+            let mut image = client.open_image_channel().await.unwrap();
+            image.write_all(b"tok-1234").await.unwrap();
+            let mut reply = Vec::new();
+            image.read_to_end(&mut reply).await.unwrap();
+            assert_eq!(reply, b"SPIM-ok");
+            drop(image);
+            let listener = accept_task.await.unwrap();
+
+            // Weakening the .content socket mode fails the next OpenImageChannel closed.
+            fs::set_permissions(&image_path, fs::Permissions::from_mode(0o660)).unwrap();
+            let err = client.open_image_channel().await.unwrap_err();
+            assert!(err.to_string().contains("owner-only Unix socket"));
+            fs::set_permissions(&image_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+            // Pointing expected_peer at a different executable fails the next OpenImageChannel.
+            let accept_second = tokio::spawn(async move {
+                let _ = listener.accept().await;
+            });
+            *expected_peer.lock().unwrap() = PathBuf::from("/bin/sh");
+            let err = client.open_image_channel().await.unwrap_err();
+            assert!(err.to_string().contains("adjacent splinterd"));
+            accept_second.await.unwrap();
+
+            assert_eq!(client.terminal_failure(), None);
+            drop(client);
+            relay.await.unwrap().unwrap();
+            fs::remove_dir_all(directory).unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn daemon_death_on_active_image_channel_fails_session_closed() {
+        time::timeout(Duration::from_secs(4), async {
+            let mut child = std::process::Command::new("sleep")
+                .arg("0.1")
+                .spawn()
+                .unwrap();
+            let pid = rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+            let peer_pidfd =
+                rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty()).unwrap();
+            let (stream, _daemon) = UnixStream::pair().unwrap();
+            let image_connections = Arc::new(Mutex::new(VecDeque::from([ValidatedConnection {
+                stream,
+                peer_pidfd,
+            }])));
+            let (client_to_relay, relay_input) = tokio::io::duplex(32 * 1024);
+            let (relay_output, relay_to_client) = tokio::io::duplex(32 * 1024);
+            let relay = tokio::spawn(run_graphical_streams_with_connectors(
+                relay_input,
+                relay_output,
+                MIN_VERSION,
+                MAX_VERSION,
+                || std::future::ready(Err(anyhow::anyhow!("control unused"))),
+                queued_connector(image_connections),
+            ));
+            let client = ClientMultiplexer::negotiate_range(
+                relay_to_client,
+                client_to_relay,
+                MIN_VERSION,
+                MAX_VERSION,
+            )
+            .await
+            .unwrap();
+            let mut image = client.open_image_channel().await.unwrap();
+            let reason = client.wait_closed().await;
+            assert!(reason.contains("splinterd process exited"));
+            let mut buf = Vec::new();
+            image.read_to_end(&mut buf).await.unwrap();
+            assert!(buf.is_empty());
+            drop(image);
+            drop(client);
+            relay.await.unwrap().unwrap();
+            child.wait().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_keepalive_and_small_logical_channel_are_not_starved_by_saturated_image_channels() {
+        time::timeout(Duration::from_secs(4), async {
+            let (ctrl_conn, mut ctrl_daemon) = validated_pair();
+            let mut img_conns = VecDeque::new();
+            let mut img_daemons = Vec::new();
+            for _ in 0..MAX_IMAGE_TRANSFERS_PER_DAEMON {
+                let (conn, daemon) = validated_pair();
+                img_conns.push_back(conn);
+                img_daemons.push(daemon);
+            }
+            let ctrl_queue = Arc::new(Mutex::new(VecDeque::from([ctrl_conn])));
+            let img_queue = Arc::new(Mutex::new(img_conns));
+            let (client_to_relay, relay_input) = tokio::io::duplex(64 * 1024);
+            let (relay_output, relay_to_client) = tokio::io::duplex(64 * 1024);
+            let relay = tokio::spawn(run_graphical_streams_with_connectors(
+                relay_input,
+                relay_output,
+                MIN_VERSION,
+                MAX_VERSION,
+                queued_connector(ctrl_queue),
+                queued_connector(img_queue),
+            ));
+            let client = ClientMultiplexer::negotiate_range(
+                relay_to_client,
+                client_to_relay,
+                MIN_VERSION,
+                MAX_VERSION,
+            )
+            .await
+            .unwrap();
+            let mut ctrl = client.open_channel().await.unwrap();
+            let mut images = Vec::new();
+            for _ in 0..MAX_IMAGE_TRANSFERS_PER_DAEMON {
+                images.push(client.open_image_channel().await.unwrap());
+            }
+
+            // Flood all 4 image channels concurrently.
+            let flooders: Vec<_> = img_daemons
+                .into_iter()
+                .map(|mut daemon| {
+                    tokio::spawn(async move {
+                        for _ in 0..(CHANNEL_QUEUE_FRAMES * 2) {
+                            if daemon.write_all(&vec![0x77; MAX_DATA_BYTES]).await.is_err() {
+                                break;
+                            }
+                        }
+                    })
+                })
+                .collect();
+
+            // Keepalive ping MUST succeed promptly over the prioritized control queue.
+            let rtt = client.keepalive(Duration::from_secs(1)).await.unwrap();
+            assert!(rtt < Duration::from_secs(1));
+
+            // Small logical channel MUST still receive bytes without being starved.
+            ctrl_daemon.write_all(b"interactive").await.unwrap();
+            let mut buf = [0_u8; 11];
+            ctrl.read_exact(&mut buf).await.unwrap();
+            assert_eq!(&buf, b"interactive");
+            assert_eq!(client.terminal_failure(), None);
+
+            drop(images);
+            drop(ctrl);
+            drop(client);
+            relay.await.unwrap().unwrap();
+            for task in flooders {
+                let _ = task.await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn unsolicited_keepalive_pong_from_client_fails_relay_session_closed() {
+        time::timeout(Duration::from_secs(2), async {
+            let (connection, mut daemon) = validated_pair();
+            let connections = Arc::new(Mutex::new(VecDeque::from([connection])));
+            let (mut client_input, relay_input) = tokio::io::duplex(32 * 1024);
+            let (relay_output, mut client_output) = tokio::io::duplex(32 * 1024);
+            let relay = tokio::spawn(run_graphical_streams_with_connectors(
+                relay_input,
+                relay_output,
+                MIN_VERSION,
+                MAX_VERSION,
+                queued_connector(connections),
+                || std::future::ready(Err(anyhow::anyhow!("unused"))),
+            ));
+            write_client_hello(&mut client_input, MIN_VERSION, MAX_VERSION)
+                .await
+                .unwrap();
+            assert_eq!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::HelloAck)
+            );
+            write_graphical_frame_versioned(
+                &mut client_input,
+                VERSION_V2,
+                &GraphicalFrame::OpenChannel { channel_id: 1 },
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::ChannelOpened { channel_id: 1 })
+            );
+            write_graphical_frame_versioned(
+                &mut client_input,
+                VERSION_V2,
+                &GraphicalFrame::KeepalivePong { nonce: 42 },
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                read_graphical_frame_versioned(&mut client_output, VERSION_V2)
+                    .await
+                    .unwrap(),
+                Some(GraphicalFrame::SessionError { reason }) if reason.contains("invalid graphical relay frame")
+            ));
+            relay.await.unwrap().unwrap();
+            let mut byte = [0_u8; 1];
+            assert_eq!(daemon.read(&mut byte).await.unwrap(), 0);
+        })
+        .await
+        .unwrap();
     }
 }

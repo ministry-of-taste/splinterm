@@ -692,6 +692,26 @@ pub struct WindowOptions {
     pub osc52: Option<crate::osc52::Osc52Hub>,
     /// Fixed endpoint authority, not inferred from a UI capability or terminal data.
     pub local_endpoint: bool,
+    /// Stable initial endpoint identity (`Local` or `Remote(profile)`).
+    pub endpoint: crate::endpoint::EndpointId,
+    /// The saved tab to select once its frontend arrives, unless the user moved on.
+    pub restore_active_tab: Option<crate::tab::WindowTabKey>,
+    /// Per-endpoint OSC 52 policies (`[clipboard] osc52` local, `[remote] osc52` remote).
+    pub osc52_policies: crate::osc52::EndpointOsc52Policies,
+    /// Initial floating scratchpad Splints for the initial Dojo, if any.
+    pub floating_splints: Vec<splinterm_core::FloatingSplint>,
+    /// Configured renderer backend (`[renderer] backend`, with env override).
+    pub renderer_backend: crate::config::RendererBackend,
+    /// Whether remote SPGR v2 binary-chunk terminal images are enabled (`[remote] images`).
+    pub remote_images: bool,
+    /// Declarative tab bar configuration (`[bar]`).
+    pub bar: crate::config::BarConfig,
+    /// Declarative status bar configuration (`[status]`).
+    pub status_bar: crate::config::StatusBarConfig,
+    /// Quick-Select hint scanner configuration (`[hints]`).
+    pub hints: crate::hints::HintScannerConfig,
+    /// Direct-argv editor command for scrollback-in-`$EDITOR` (`[scrollback] editor`).
+    pub scrollback_editor: Option<Vec<String>>,
     /// Multi-pane input. Empty retains the legacy one-pane fields above.
     pub panes: Vec<WindowPaneOptions>,
     pub layout: Option<LayoutNode>,
@@ -702,6 +722,8 @@ pub struct WindowOptions {
     /// Where Reload configuration publishes the settings the topology manager
     /// reads; shared state, so a busy command queue cannot drop a reload.
     pub topology_settings: Option<WatchSender<TopologyReloadSettings>>,
+    /// Keyboard focus observed by this Window's desktop notification dispatcher.
+    pub notification_focus: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Coalesced ephemeral keyboard/pane focus publication for the supported adapter API.
     pub graphical_focus: Option<WatchSender<Option<SplintId>>>,
     /// Whether trusted graphical force-transfer actions may be offered or dispatched.
@@ -796,12 +818,23 @@ impl Default for WindowOptions {
             osc52_policy: crate::osc52::Osc52Policy::CopyPaste,
             osc52: None,
             local_endpoint: false,
+            endpoint: crate::endpoint::EndpointId::Local,
+            restore_active_tab: None,
+            osc52_policies: crate::osc52::EndpointOsc52Policies::default(),
+            floating_splints: Vec::new(),
+            renderer_backend: crate::config::RendererBackend::default(),
+            remote_images: true,
+            bar: crate::config::BarConfig::default(),
+            status_bar: crate::config::StatusBarConfig::default(),
+            hints: crate::hints::HintScannerConfig::default(),
+            scrollback_editor: None,
             panes: Vec::new(),
             layout: None,
             active_splint: None,
             topology_updates: None,
             topology_commands: None,
             topology_settings: None,
+            notification_focus: None,
             graphical_focus: None,
             forced_control_transfer: true,
             forced_control_follows_remote_prompts: false,

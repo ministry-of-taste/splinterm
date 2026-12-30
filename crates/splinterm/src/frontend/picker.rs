@@ -932,12 +932,16 @@ pub(crate) fn synthetic_text_snapshot(
                     attributes,
                 })
                 .collect(),
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
         })
         .collect();
     visible_rows.resize_with(rows, || TerminalRow {
         row_id: None,
         linebreak: false,
         cells: Vec::new(),
+        prompt_mark: None,
+        hyperlinks: Vec::new(),
     });
     for (index, row) in visible_rows.iter_mut().enumerate() {
         row.row_id = u64::try_from(index)
@@ -978,6 +982,10 @@ pub(crate) fn synthetic_text_snapshot(
         images: None,
         exited_code: None,
         exited_signal: None,
+        prompt_state: None,
+        cwd: None,
+        progress: None,
+        hyperlinks: Vec::new(),
     }
 }
 

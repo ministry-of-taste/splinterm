@@ -1,5 +1,6 @@
 {
   lib,
+  stdenv,
   rustPlatform,
   pkg-config,
   freetype,
@@ -7,6 +8,9 @@
   fontconfig,
   libxkbcommon,
   wayland,
+  libGL,
+  vulkan-loader,
+  addDriverRunpath,
   systemd,
   coreutils,
   util-linux,
@@ -20,8 +24,26 @@
   # A build of an uncommitted tree keeps its commit for diagnostics only.
   sourceDirty ? false,
   withMcp ? false,
+  withGpu ? true,
 }:
 
+let
+  architecture = stdenv.hostPlatform.uname.processor;
+  gpuRuntimeLibPath = lib.concatStringsSep ":" [
+    (lib.makeLibraryPath [
+      vulkan-loader
+      libGL
+      wayland
+    ])
+    "${addDriverRunpath.driverLink}/lib"
+  ];
+in
+assert lib.assertMsg
+  (builtins.elem architecture [
+    "x86_64"
+    "aarch64"
+  ])
+  "Unsupported Splinterm target architecture: ${architecture}";
 assert lib.assertMsg
   (sourceRevision != null && builtins.match "[0-9a-f]{40}" sourceRevision != null)
   "Splinterm requires an exact sourceRevision; build from a Git flake, or pass the source commit when calling package.nix.";
@@ -36,6 +58,7 @@ rustPlatform.buildRustPackage {
         "Cargo.toml"
         "Cargo.lock"
         "crates"
+        "crates/splinterm-gpu"
         "config"
         "dist"
         "docs"
@@ -51,6 +74,7 @@ rustPlatform.buildRustPackage {
     );
   };
   cargoLock.lockFile = ../Cargo.lock;
+  buildNoDefaultFeatures = !withGpu;
   # A clean store output is a packaged generation that may take part in upgrade
   # handoff; a dirty tree build is not.
   SPLINTERM_BUILD_PROVENANCE = if sourceDirty then "unpackaged" else "nix-store";
@@ -112,7 +136,7 @@ rustPlatform.buildRustPackage {
     # of trusted UI authentication and PTY/relay discovery.
     substituteInPlace crates/splinterm/src/renderer/fonts.rs \
       --replace-fail 'Command::new("fc-match")' 'Command::new("${fontconfig}/bin/fc-match")'
-    substituteInPlace crates/splinterm/src/wayland.rs \
+    substituteInPlace crates/splinterm/src/wayland/features.rs \
       --replace-fail 'Command::new("xdg-open")' 'Command::new("${xdg-utils}/bin/xdg-open")'
     substituteInPlace crates/splinterm/src/app/local_service.rs \
       --replace-fail 'ProcessCommand::new("systemctl")' 'ProcessCommand::new("${systemd}/bin/systemctl")'
@@ -168,15 +192,23 @@ rustPlatform.buildRustPackage {
   '';
 
   # Hash the final binaries, after fixup has stripped and patched them.
-  postFixup = lib.optionalString (!sourceDirty) ''
-    python3 "$NIX_BUILD_TOP/$sourceRoot/tools/package/generate-package-provenance.py" \
-      --commit ${sourceRevision} \
-      --provenance nix-store \
-      --version "$version" \
-      --daemon "$out/bin/splinterd" \
-      --client "$out/bin/splinterm" \
-      --output "$out/share/splinterm/package-provenance-v1.json"
-  '';
+  postFixup =
+    lib.optionalString withGpu ''
+      # wgpu dlopens Vulkan and EGL loaders; add them to splinterm's RUNPATH
+      # after shrink-rpath (never wrap/rename the ELF, which breaks sibling
+      # /proc/self/exe authentication) and before provenance hashing.
+      patchelf --add-rpath "${gpuRuntimeLibPath}" "$out/bin/splinterm"
+    ''
+    + lib.optionalString (!sourceDirty) ''
+      python3 "$NIX_BUILD_TOP/$sourceRoot/tools/package/generate-package-provenance.py" \
+        --commit ${sourceRevision} \
+        --provenance nix-store \
+        --version "$version" \
+        --architecture ${architecture} \
+        --daemon "$out/bin/splinterd" \
+        --client "$out/bin/splinterm" \
+        --output "$out/share/splinterm/package-provenance-v1.json"
+    '';
 
   doInstallCheck = true;
   installCheckPhase = ''
@@ -186,6 +218,30 @@ rustPlatform.buildRustPackage {
       test ! -L "$out/bin/$binary"
       test ! -e "$out/bin/.$binary-wrapped"
     done
+    runpath=$(patchelf --print-rpath "$out/bin/splinterm")
+    ${
+      if withGpu then
+        ''
+          case ":$runpath:" in
+            *":${vulkan-loader}/lib:"*) ;;
+            *) echo "splinterm RUNPATH missing vulkan-loader: $runpath" >&2; exit 1 ;;
+          esac
+          case ":$runpath:" in
+            *":${libGL}/lib:"*) ;;
+            *) echo "splinterm RUNPATH missing libGL: $runpath" >&2; exit 1 ;;
+          esac
+          case ":$runpath:" in
+            *":${addDriverRunpath.driverLink}/lib:"*) ;;
+            *) echo "splinterm RUNPATH missing driver link: $runpath" >&2; exit 1 ;;
+          esac
+        ''
+      else
+        ''
+          case ":$runpath:" in
+            *vulkan-loader*|*libglvnd*) echo "no-GPU splinterm RUNPATH unexpectedly references GPU loader: $runpath" >&2; exit 1 ;;
+          esac
+        ''
+    }
     test "$(head -n 1 "$out/bin/splinterm-xdg-terminal-exec")" = '#!${runtimeShell}'
     ${if withMcp then "test -x \"$out/bin/splinterm-mcp\"" else "test ! -e \"$out/bin/splinterm-mcp\""}
     test -s "$out/share/doc/splinterm/accessibility.md"
@@ -198,6 +254,7 @@ rustPlatform.buildRustPackage {
         ''
           python3 tools/package/generate-package-provenance.py \
             --commit ${sourceRevision} --provenance nix-store --version "$version" \
+            --architecture ${architecture} \
             --daemon "$out/bin/splinterd" --client "$out/bin/splinterm" \
             --output "$TMPDIR/expected-provenance.json"
           cmp "$TMPDIR/expected-provenance.json" "$out/share/splinterm/package-provenance-v1.json"
@@ -215,7 +272,10 @@ rustPlatform.buildRustPackage {
     description = "Persistent Wayland terminal with a headless session daemon and SSH relay";
     homepage = "https://github.com/ministry-of-taste/splinterm";
     license = lib.licenses.mit;
-    platforms = [ "x86_64-linux" ];
+    platforms = [
+      "x86_64-linux"
+      "aarch64-linux"
+    ];
     mainProgram = "splinterm";
   };
 }

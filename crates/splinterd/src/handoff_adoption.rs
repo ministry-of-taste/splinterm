@@ -71,7 +71,8 @@ use std::{
 };
 
 use rustix::{
-    fs::fstat,
+    fs::{SealFlags, fstat},
+    io::fcntl_dupfd_cloexec,
     process::{Pid, WaitId, WaitIdOptions, waitid},
 };
 use splinterm_core::{DojoId, LairId, LayoutNode, SplintId, SplintState, Topology};
@@ -96,16 +97,21 @@ use crate::{
         ActiveWorkloadScope, DojoSliceReclaim, RetainedWorkloadScope, WorkloadUnitError,
         WorkloadUnitManager,
     },
+    executable_snapshot::{
+        ExecutableSnapshotIdentity, ExecutableSourceIdentity, RetainedRollbackExecutables,
+    },
     handoff_coordinator::{HandoffLifecycle, HandoffPhase},
     handoff_descriptors::HandoffDescriptorSlot,
     handoff_manifest::{
-        ExitDisposition, HandoffManifestV1, ManifestExcludedSplint, ManifestKind, ManifestSplint,
+        ExitDisposition, HandoffManifestV1, ManifestExcludedSplint, ManifestExecutableImage,
+        ManifestExecutablePair, ManifestKind, ManifestSplint,
     },
     handoff_prepare::ListenerDescriptors,
     handoff_window_carry::{
         HANDOFF_WINDOW_RESUME_HOLD, HandoffWindowHold, WindowAnnouncement, announce_and_hold,
     },
     install_prefix::{CLIENT_EXECUTABLE, DAEMON_EXECUTABLE, InstallPrefix, InstallPrefixError},
+    package_provenance::is_nix_store_bin_prefix,
 };
 
 /// The workload scope authority adoption needs, so tests can stand in for
@@ -176,12 +182,30 @@ impl WorkloadScopeAdopter for WorkloadUnitManager {
 pub enum AdoptedPlacement<S> {
     /// Its carried workload scope, now counted by this generation.
     Scope(S),
+    /// No verified workload scope, but retaining the Splint's original launch
+    /// Dojo slice for optional-cgroup environments.
+    UncontainedWithLaunchDojo(DojoId),
     /// No workload scope: no manager, or a child that exited before systemd
     /// could confirm its scope.
     Uncontained,
 }
 
 impl<S: ProcessPlacement> ProcessPlacement for AdoptedPlacement<S> {
+    fn workload_dojo_id(&self) -> Option<DojoId> {
+        match self {
+            Self::Scope(scope) => scope.workload_dojo_id(),
+            Self::UncontainedWithLaunchDojo(dojo_id) => Some(*dojo_id),
+            Self::Uncontained => None,
+        }
+    }
+
+    fn has_verified_workload_scope(&self) -> bool {
+        match self {
+            Self::Scope(scope) => scope.has_verified_workload_scope(),
+            Self::UncontainedWithLaunchDojo(_) | Self::Uncontained => false,
+        }
+    }
+
     fn release(self) {
         if let Self::Scope(scope) = self {
             scope.release();
@@ -435,6 +459,9 @@ pub struct CommittedAdoption {
     pub handoff_listeners: ListenerDescriptors,
     /// The sealed forward client snapshot (see the type documentation).
     pub forward_client: OwnedFd,
+    /// The adopted generation's sealed daemon/client rollback executables,
+    /// retained across commit so chained live upgrades work without a restart.
+    pub retained_rollback: Option<RetainedRollbackExecutables>,
     /// Carried Splints whose child had already exited when adoption staged
     /// them; each committed actor reaps it and publishes its exit.
     pub exited_before_adoption: Vec<SplintId>,
@@ -770,6 +797,7 @@ struct AdoptionShell {
     image_listener: OwnedFd,
     current_manifest_descriptor: OwnedFd,
     counterpart_manifest_descriptor: OwnedFd,
+    running_daemon: Option<OwnedFd>,
     forward_client: OwnedFd,
     rollback_daemon: OwnedFd,
     rollback_client: OwnedFd,
@@ -789,6 +817,7 @@ impl AdoptionShell {
             image_listener,
             current_manifest_descriptor,
             counterpart_manifest_descriptor,
+            running_daemon,
             forward_client,
             rollback_daemon,
             rollback_client,
@@ -804,6 +833,7 @@ impl AdoptionShell {
                 image_listener,
                 current_manifest_descriptor,
                 counterpart_manifest_descriptor,
+                running_daemon,
                 forward_client,
                 rollback_daemon,
                 rollback_client,
@@ -836,6 +866,7 @@ impl AdoptionShell {
                     image_listener: self.image_listener,
                     current_manifest_descriptor: self.current_manifest_descriptor,
                     counterpart_manifest_descriptor: self.counterpart_manifest_descriptor,
+                    running_daemon: self.running_daemon,
                     forward_client: self.forward_client,
                     rollback_daemon: self.rollback_daemon,
                     rollback_client: self.rollback_client,
@@ -1111,7 +1142,14 @@ fn verify_install_prefix(
 ) -> Result<(InstallPrefix, bool), AdoptionError> {
     let prefix = InstallPrefix::from_directory(&manifest.install_prefix)
         .map_err(AdoptionError::InstallPrefix)?;
-    if forward_pair_installed(&prefix, manifest) {
+    let expected_pair = if manifest.kind == ManifestKind::Rollback
+        && is_nix_store_bin_prefix(&manifest.install_prefix)
+    {
+        &manifest.executable_pairs.rollback
+    } else {
+        &manifest.executable_pairs.forward
+    };
+    if pair_installed(&prefix, expected_pair) {
         return Ok((prefix, false));
     }
     match manifest.kind {
@@ -1126,10 +1164,9 @@ fn verify_install_prefix(
     }
 }
 
-/// Whether `<prefix>/splinterd` and `<prefix>/splinterm` are exactly the
-/// forward pair's recorded sources.
-fn forward_pair_installed(prefix: &InstallPrefix, manifest: &HandoffManifestV1) -> bool {
-    let pair = &manifest.executable_pairs.forward;
+/// Whether `<prefix>/splinterd` and `<prefix>/splinterm` are exactly `pair`'s
+/// recorded sources.
+fn pair_installed(prefix: &InstallPrefix, pair: &ManifestExecutablePair) -> bool {
     [
         (DAEMON_EXECUTABLE, &pair.daemon),
         (CLIENT_EXECUTABLE, &pair.client),
@@ -1184,7 +1221,12 @@ fn verify_topology(manifest: &HandoffManifestV1, topology: &Topology) -> Result<
         let placed = topology
             .find_lair(splint.lair_id)
             .and_then(|lair| lair.dojos.iter().find(|dojo| dojo.id == splint.dojo_id))
-            .is_some_and(|dojo| dojo.root.find_splint(splint.splint_id).is_some());
+            .is_some_and(|dojo| {
+                dojo.root.find_splint(splint.splint_id).is_some()
+                    || topology
+                        .find_floating_splint(splint.splint_id)
+                        .is_some_and(|(dojo_id, _)| dojo_id == dojo.id)
+            });
         if !placed {
             return Err(AdoptionError::SplintPlacement(splint.splint_id));
         }
@@ -1206,19 +1248,31 @@ fn verify_listener(slot: HandoffDescriptorSlot, listener: &OwnedFd) -> Result<()
 /// marked exited (Plan 0061 M3.7b review). The durable projection already
 /// stores every Splint as exited; this keeps the rule independent of that.
 fn mark_adopted_states(topology: &mut Topology, carried: &HashSet<SplintId>) {
-    let mut recorded = Vec::new();
-    for lair in topology.lairs() {
-        for dojo in &lair.dojos {
-            collect_splint_states(&dojo.root, &mut recorded);
-        }
-    }
-    for (splint_id, state) in recorded {
+    for (splint_id, state) in recorded_splint_states(topology) {
         if carried.contains(&splint_id) {
             topology.set_splint_state(splint_id, SplintState::Running);
         } else if !matches!(state, SplintState::Exited(_)) {
             topology.set_splint_state(splint_id, SplintState::Exited(0));
         }
     }
+}
+
+// Both restoration and incarnation allocation must visit the same set,
+// including floating panes, which live outside the tiled layout tree.
+fn recorded_splint_states(topology: &Topology) -> Vec<(SplintId, SplintState)> {
+    let mut recorded = Vec::new();
+    for lair in topology.lairs() {
+        for dojo in &lair.dojos {
+            collect_splint_states(&dojo.root, &mut recorded);
+            recorded.extend(
+                topology
+                    .floating_splints(dojo.id)
+                    .iter()
+                    .map(|entry| (entry.splint.id, entry.splint.state)),
+            );
+        }
+    }
+    recorded
 }
 
 fn collect_splint_states(node: &LayoutNode, states: &mut Vec<(SplintId, SplintState)>) {
@@ -1234,13 +1288,7 @@ fn collect_splint_states(node: &LayoutNode, states: &mut Vec<(SplintId, SplintSt
 /// Reserves every incarnation the Topology records, so this generation never
 /// reissues one, as a fresh start does.
 fn reserve_recorded_incarnations(topology: &Topology) {
-    let mut recorded = Vec::new();
-    for lair in topology.lairs() {
-        for dojo in &lair.dojos {
-            collect_splint_states(&dojo.root, &mut recorded);
-        }
-    }
-    for (splint_id, _) in recorded {
+    for (splint_id, _) in recorded_splint_states(topology) {
         if let Some(incarnation) = topology
             .find_splint(splint_id)
             .and_then(|splint| splint.last_incarnation)
@@ -1367,14 +1415,28 @@ async fn reclaim_leftover_slices<A: WorkloadScopeAdopter>(
     let carried = guard
         .pending
         .iter()
-        .map(|pending| pending.evidence.dojo_id)
-        .chain(excluded.iter().map(|splint| splint.dojo_id))
+        .map(|pending| {
+            pending
+                .evidence
+                .workload_dojo_id
+                .unwrap_or(pending.evidence.dojo_id)
+        })
+        .chain(
+            excluded
+                .iter()
+                .map(|splint| splint.workload_dojo_id.unwrap_or(splint.dojo_id)),
+        )
         .collect::<BTreeSet<_>>();
     let counted = guard
         .pending
         .iter()
         .filter(|pending| matches!(pending.placement.get(), Some(AdoptedPlacement::Scope(_))))
-        .map(|pending| pending.evidence.dojo_id)
+        .map(|pending| {
+            pending
+                .evidence
+                .workload_dojo_id
+                .unwrap_or(pending.evidence.dojo_id)
+        })
         .collect::<BTreeSet<_>>();
     let leftovers = carried.difference(&counted).copied().collect::<Vec<_>>();
     if leftovers.is_empty() {
@@ -1515,6 +1577,10 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
     /// announced is dropped rather than failing the commit. This is the last step before the
     /// first post-checkpoint PTY read; after it, no cooperative rollback is
     /// permitted.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "the single commit transition retains rollback executables, releases rollback descriptors, and announces carried Windows atomically"
+    )]
     #[must_use]
     pub fn commit(self) -> CommittedAdoption {
         let Self {
@@ -1533,6 +1599,7 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
             image_listener,
             current_manifest_descriptor,
             counterpart_manifest_descriptor,
+            running_daemon,
             forward_client,
             rollback_daemon,
             rollback_client,
@@ -1553,12 +1620,29 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
                 runtime: parts.staged.commit(),
             })
             .collect();
+        // Retain the adopted generation's sealed daemon/client memfd pair so
+        // chained live upgrades work without a restart. For a forward adoption,
+        // `forward_client` is duplicated close-on-exec so both the pinned
+        // trusted client snapshot and the retained rollback authority keep
+        // their own owners on the exact same sealed memfd.
+        let retained_rollback = match manifest.kind {
+            ManifestKind::Forward => retain_adopted_rollback_pair(
+                prepared.install_prefix.directory(),
+                running_daemon,
+                fcntl_dupfd_cloexec(&forward_client, 0).ok(),
+                &manifest.executable_pairs.forward,
+            ),
+            ManifestKind::Rollback => retain_adopted_rollback_pair(
+                prepared.install_prefix.directory(),
+                Some(rollback_daemon),
+                Some(rollback_client),
+                &manifest.executable_pairs.rollback,
+            ),
+        };
         drop((
             counterpart_manifest,
             current_manifest_descriptor,
             counterpart_manifest_descriptor,
-            rollback_daemon,
-            rollback_client,
             listener,
             image_listener,
         ));
@@ -1607,6 +1691,7 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
             image_listener: prepared.image_listener,
             handoff_listeners,
             forward_client,
+            retained_rollback,
             exited_before_adoption,
             reclaimed_slices: prepared.reclaimed_slices,
             unreclaimed_slices: prepared.unreclaimed_slices,
@@ -1619,9 +1704,66 @@ impl<S: ProcessPlacement> StagedAdoption<S> {
     }
 }
 
+fn retain_adopted_rollback_pair(
+    install_prefix: &Path,
+    daemon: Option<OwnedFd>,
+    client: Option<OwnedFd>,
+    pair: &ManifestExecutablePair,
+) -> Option<RetainedRollbackExecutables> {
+    let (Some(daemon_fd), Some(client_fd)) = (daemon, client) else {
+        return None;
+    };
+    let (daemon_source, daemon_snapshot) =
+        manifest_image_identities(install_prefix.join(DAEMON_EXECUTABLE), &pair.daemon);
+    let (client_source, client_snapshot) =
+        manifest_image_identities(install_prefix.join(CLIENT_EXECUTABLE), &pair.client);
+    match RetainedRollbackExecutables::from_adopted_pair(
+        install_prefix,
+        daemon_fd,
+        daemon_source,
+        daemon_snapshot,
+        client_fd,
+        client_source,
+        client_snapshot,
+    ) {
+        Ok(retained) => Some(retained),
+        Err(error) => {
+            warn!(
+                %error,
+                "daemon handoff: could not retain adopted executable pair for chained upgrades"
+            );
+            None
+        }
+    }
+}
+
+fn manifest_image_identities(
+    path: PathBuf,
+    image: &ManifestExecutableImage,
+) -> (ExecutableSourceIdentity, ExecutableSnapshotIdentity) {
+    (
+        ExecutableSourceIdentity {
+            path,
+            device: image.source_device,
+            inode: image.source_inode,
+            owner_uid: image.source_owner_uid,
+            mode: image.source_mode,
+            size: image.source_size,
+            sha256: image.source_sha256,
+        },
+        ExecutableSnapshotIdentity {
+            device: image.snapshot_device,
+            inode: image.snapshot_inode,
+            size: image.snapshot_size,
+            sha256: image.snapshot_sha256,
+            seals: SealFlags::from_bits_retain(image.snapshot_seals),
+        },
+    )
+}
+
 fn retained_scope(evidence: &ManifestSplint) -> RetainedWorkloadScope {
     RetainedWorkloadScope::new(
-        evidence.dojo_id,
+        evidence.workload_dojo_id.unwrap_or(evidence.dojo_id),
         evidence.splint_id,
         evidence.incarnation,
         evidence.pty.child_pid,
@@ -1667,9 +1809,25 @@ mod tests {
         HandedOffSplint, LiveSplintHandle,
         candidate_bootstrap::{CandidateBootstrapError, RuntimeStageForTest},
         handoff_prepare::tests::{
-            ADOPTION_BUDGET_BYTES, CAT, OldSideHandoff, config, hand_off_fleet, snapshot_text,
+            ADOPTION_BUDGET_BYTES, CAT, OldSideHandoff, TestFleet, config, hand_off_fleet,
+            snapshot_text,
         },
     };
+
+    #[test]
+    fn uncontained_with_launch_dojo_preserves_slice_without_verifying_workload_scope() {
+        let dojo_id = DojoId::new();
+        let placement: AdoptedPlacement<FakeScope> =
+            AdoptedPlacement::UncontainedWithLaunchDojo(dojo_id);
+        assert_eq!(placement.workload_dojo_id(), Some(dojo_id));
+        assert!(!placement.has_verified_workload_scope());
+        placement.release();
+
+        let uncontained: AdoptedPlacement<FakeScope> = AdoptedPlacement::Uncontained;
+        assert_eq!(uncontained.workload_dojo_id(), None);
+        assert!(!uncontained.has_verified_workload_scope());
+        uncontained.release();
+    }
 
     /// Records what adoption did with each scope. A scope dropped without a
     /// release or retain would have stopped its systemd unit.
@@ -1701,11 +1859,16 @@ mod tests {
     }
 
     struct FakeScope {
+        slice: DojoId,
         adopter: FakeAdopter,
         settled: bool,
     }
 
     impl ProcessPlacement for FakeScope {
+        fn workload_dojo_id(&self) -> Option<DojoId> {
+            Some(self.slice)
+        }
+
         fn release(mut self) {
             self.settled = true;
             self.adopter.record("release");
@@ -1743,6 +1906,7 @@ mod tests {
             }
             self.record("adopt");
             Ok(FakeScope {
+                slice: retained.dojo_id(),
                 adopter: self.clone(),
                 settled: false,
             })
@@ -1849,6 +2013,21 @@ mod tests {
             windows: Vec<WindowFixture>,
             before_staging: impl FnOnce(&[(u16, HandedOffSplint)], &mut HandoffManifestV1),
         ) -> Result<Self, (CandidateBootstrapError, HandoffManifestV1)> {
+            Self::stage_fleet(
+                TestFleet::Scripts(scripts),
+                ManifestKind::Forward,
+                windows,
+                before_staging,
+            )
+            .await
+        }
+
+        async fn stage_fleet(
+            source: TestFleet<'_>,
+            kind: ManifestKind,
+            windows: Vec<WindowFixture>,
+            before_staging: impl FnOnce(&[(u16, HandedOffSplint)], &mut HandoffManifestV1),
+        ) -> Result<Self, (CandidateBootstrapError, HandoffManifestV1)> {
             static NEXT: AtomicU64 = AtomicU64::new(1);
             let directory = std::env::temp_dir().join(format!(
                 "sd-adopt-{}-{}",
@@ -1859,14 +2038,27 @@ mod tests {
             let listener_fd = listener(&directory.join("daemon.sock"));
             let image_listener_fd = listener(&directory.join("image.sock"));
             let mut old = hand_off_fleet(
-                scripts,
+                source,
                 ListenerDescriptors {
                     listener: listener_fd.as_raw_fd(),
                     image_listener: image_listener_fd.as_raw_fd(),
                 },
             )
             .await;
-            let mut manifest = old.forward.clone();
+            let (mut manifest, counterpart, current_fd, other_fd) = match kind {
+                ManifestKind::Forward => (
+                    old.forward.clone(),
+                    &old.rollback,
+                    &old.forward_storage,
+                    &old.rollback_storage,
+                ),
+                ManifestKind::Rollback => (
+                    old.rollback.clone(),
+                    &old.forward,
+                    &old.rollback_storage,
+                    &old.forward_storage,
+                ),
+            };
             let window_owners = add_windows(&mut manifest, windows);
             let mut handed_off = Vec::new();
             let mut checkpoints = Vec::new();
@@ -1896,13 +2088,17 @@ mod tests {
             let stage = CandidateRuntimeStage::stage_for_test(
                 RuntimeStageForTest {
                     manifest: manifest.clone(),
-                    counterpart_manifest: old.rollback.clone(),
+                    counterpart_manifest: counterpart.clone(),
                     splints,
                     windows: window_owners,
                     listener: listener_fd,
                     image_listener: image_listener_fd,
-                    current_manifest_descriptor: duplicate(&old.forward_storage),
-                    counterpart_manifest_descriptor: duplicate(&old.rollback_storage),
+                    current_manifest_descriptor: duplicate(current_fd),
+                    counterpart_manifest_descriptor: duplicate(other_fd),
+                    running_daemon: Some(duplicate(match manifest.kind {
+                        ManifestKind::Forward => &old.forward_daemon,
+                        ManifestKind::Rollback => &old.rollback_daemon,
+                    })),
                     forward_client: duplicate(&old.forward_client),
                     rollback_daemon: duplicate(&old.rollback_daemon),
                     rollback_client: duplicate(&old.rollback_client),
@@ -2320,6 +2516,77 @@ mod tests {
     async fn shut_down(committed: CommittedAdoption) {
         for adopted in committed.splints {
             adopted.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires a systemd user manager and creates disposable PTY scopes"]
+    async fn systemd_moved_splint_and_witness_survive_forward_and_rollback_adoption() {
+        use crate::cgroup::WorkloadMemoryPolicy;
+
+        let manager =
+            || WorkloadUnitManager::connect(WorkloadMemoryPolicy::default(), None).unwrap();
+        for kind in [ManifestKind::Forward, ManifestKind::Rollback] {
+            let old = manager();
+            let mut harness =
+                Harness::stage_fleet(TestFleet::MovedInSystemd(&old), kind, Vec::new(), no_change)
+                    .await
+                    .unwrap();
+            old.shutdown().unwrap();
+            let records = &harness.manifest.splints;
+            assert_eq!(records.len(), 2);
+            let scopes: Vec<_> = records.iter().map(retained_scope).collect();
+            assert_ne!(records[0].dojo_id, records[1].dojo_id);
+            assert_eq!(scopes[0].dojo_slice(), scopes[1].dojo_slice());
+            let fresh = manager();
+            let inputs = AdoptionInputs {
+                topology: harness.topology.clone(),
+                workload_units: Some(fresh.clone()),
+                workload_cgroups_required: true,
+                policy_path: None,
+                live_config: config(),
+            };
+            let stage = harness.stage.take().unwrap();
+            let committed = Box::pin(stage.adopt(inputs)).await.unwrap().commit();
+            assert_eq!(committed.rollback, kind == ManifestKind::Rollback);
+            assert_eq!(committed.splints.len(), 2);
+            for pane in &committed.splints {
+                assert_echoes(&pane.runtime.handle(), "both-survived").await;
+            }
+            shut_down(committed).await;
+            for scope in &scopes {
+                assert!(fresh.retained_units_absent(scope).unwrap());
+            }
+            fresh.shutdown().unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moved_shell_keeps_its_launch_slice_across_adoption_and_rollback() {
+        for kind in [ManifestKind::Forward, ManifestKind::Rollback] {
+            let launch = DojoId::new();
+            let mut harness = Harness::new(&[CAT, CAT], |_, manifest| {
+                manifest.kind = kind;
+                manifest.splints[0].workload_dojo_id = Some(launch);
+            })
+            .await;
+            let adopter = FakeAdopter::default();
+            let committed = harness
+                .adopt(harness.inputs(Some(adopter.clone())))
+                .await
+                .unwrap()
+                .commit();
+            assert!(adopter.0.reclaims.lock().unwrap().is_empty());
+            let moved = &committed.splints[0];
+            assert_eq!(moved.dojo_id, harness.manifest.splints[0].dojo_id);
+            assert_ne!(moved.dojo_id, launch);
+            let lease = moved.runtime.handle().prepare_pty_handoff().await.unwrap();
+            assert_eq!(lease.evidence().workload_dojo_id, Some(launch));
+            lease.resume().await.unwrap();
+            for pane in &committed.splints {
+                assert_echoes(&pane.runtime.handle(), "still-running").await;
+            }
+            shut_down(committed).await;
         }
     }
 
@@ -2820,6 +3087,7 @@ mod tests {
             manifest.excluded_splints.push(ManifestExcludedSplint {
                 lair_id: LairId::new(),
                 dojo_id: excluded_dojo,
+                workload_dojo_id: None,
                 splint_id: SplintId::new(),
                 incarnation: 7,
                 child_pid: 999_999,
@@ -2870,6 +3138,7 @@ mod tests {
         let record = |index: usize, child_pid, incarnation, exit| ManifestExcludedSplint {
             lair_id: LairId::new(),
             dojo_id: DojoId::new(),
+            workload_dojo_id: None,
             splint_id: splint_ids[index],
             incarnation,
             child_pid,
@@ -3070,5 +3339,158 @@ mod tests {
             topology.find_splint(stale).unwrap().state,
             SplintState::Exited(0)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn committed_forward_adoption_retains_rollback_executables_for_chained_reexec() {
+        let mut harness = Harness::new(&[CAT], no_change).await;
+        let expected_daemon_sha256 = harness
+            .manifest
+            .executable_pairs
+            .forward
+            .daemon
+            .source_sha256;
+        let expected_client_sha256 = harness
+            .manifest
+            .executable_pairs
+            .forward
+            .client
+            .source_sha256;
+
+        let staged = harness
+            .adopt(harness.inputs(Some(FakeAdopter::default())))
+            .await
+            .unwrap();
+        assert_eq!(staged.daemon_generation(), 2);
+        let committed = staged.commit();
+        assert_eq!(committed.source_daemon_generation, 1);
+        assert_eq!(committed.daemon_generation, 2);
+
+        // Adopted generation retains its sealed daemon+client rollback pair across commit
+        // so a second consecutive live upgrade (generation 2 -> 3) needs no restart.
+        let retained = committed
+            .retained_rollback
+            .expect("committed forward adoption must retain rollback executables");
+        assert_eq!(
+            retained.pair().daemon().snapshot().sha256,
+            expected_daemon_sha256
+        );
+        assert_eq!(
+            retained.pair().client().snapshot().sha256,
+            expected_client_sha256
+        );
+        assert!(committed.install_prefix.names_pair(retained.pair()));
+
+        // Verify the next generation advances cleanly to 3.
+        assert_eq!(committed.daemon_generation.checked_add(1), Some(3));
+
+        for adopted in committed.splints {
+            adopted.runtime.shutdown().await.unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_and_exited_floats_survive_durable_forward_and_rollback_adoption() {
+        for kind in [ManifestKind::Forward, ManifestKind::Rollback] {
+            let mut harness =
+                Harness::stage_fleet(TestFleet::Floating, kind, Vec::new(), no_change)
+                    .await
+                    .unwrap();
+            let dojo = harness.manifest.splints[0].dojo_id;
+            let floats = harness.topology.floating_splints(dojo);
+            assert_eq!(floats.len(), 2);
+            assert!(
+                floats
+                    .iter()
+                    .all(|pane| matches!(pane.splint.state, SplintState::Exited(_)))
+            );
+            let committed = harness
+                .adopt(harness.inputs(Some(FakeAdopter::default())))
+                .await
+                .unwrap()
+                .commit();
+            assert_eq!(committed.rollback, kind == ManifestKind::Rollback);
+            let floats = committed.topology.floating_splints(dojo);
+            assert_eq!(floats.len(), 2);
+            let mut live = 0;
+            for entry in floats {
+                let pane = &entry.splint;
+                let carried = committed.splints.iter().find(|s| s.splint_id == pane.id);
+                if let Some(carried) = carried {
+                    live += 1;
+                    assert_eq!(pane.state, SplintState::Running);
+                    assert_eq!(pane.last_incarnation, Some(carried.incarnation.value()));
+                    assert_echoes(&carried.runtime.handle(), "float-survived").await;
+                } else {
+                    assert!(matches!(pane.state, SplintState::Exited(_)));
+                    assert!(
+                        ProcessIncarnation::allocate().value() > pane.last_incarnation.unwrap()
+                    );
+                }
+            }
+            assert_eq!(live, 1);
+            shut_down(committed).await;
+        }
+    }
+
+    #[test]
+    fn verify_topology_accepts_carried_floating_splints() {
+        let mut topology = Topology::new();
+        let (lair_id, dojo_id) = {
+            let lair = topology
+                .create_lair("float", PathBuf::from("/tmp"))
+                .unwrap();
+            (lair.id, lair.dojos[0].id)
+        };
+        let rev = topology.revision();
+        let floating_splint = splinterm_core::Splint::shell(PathBuf::from("/tmp"));
+        let floating_id = floating_splint.id;
+        let rect = splinterm_core::FloatingRect::new(100, 100, 500, 500).unwrap();
+        topology
+            .add_floating_splint_at(rev, dojo_id, floating_splint, true, rect)
+            .unwrap();
+        assert!(topology.set_splint_last_incarnation(floating_id, 42));
+        assert!(topology.set_splint_state(floating_id, SplintState::Running));
+        let excluded = splinterm_core::Splint::shell(PathBuf::from("/tmp"));
+        let excluded_id = excluded.id;
+        topology
+            .add_floating_splint_at(topology.revision(), dojo_id, excluded, false, rect)
+            .unwrap();
+        assert!(topology.set_splint_last_incarnation(excluded_id, 43));
+        assert!(topology.set_splint_state(excluded_id, SplintState::Running));
+        let mut topology = TopologyDocument::from_topology(&topology)
+            .unwrap()
+            .into_topology()
+            .unwrap();
+        assert!(matches!(
+            topology.find_splint(floating_id).unwrap().state,
+            SplintState::Exited(_)
+        ));
+
+        let mut manifest = crate::handoff_manifest::tests::minimal_manifest_for_splint(
+            lair_id,
+            dojo_id,
+            floating_id,
+        );
+        manifest.topology_revision = topology.revision().get();
+        manifest.durable_state_generation = topology.revision().get();
+        verify_topology(&manifest, &topology).unwrap();
+        mark_adopted_states(&mut topology, &HashSet::from([floating_id]));
+        reserve_recorded_incarnations(&topology);
+        assert_eq!(
+            topology.find_splint(floating_id).unwrap().state,
+            SplintState::Running
+        );
+        assert!(matches!(
+            topology.find_splint(excluded_id).unwrap().state,
+            SplintState::Exited(_)
+        ));
+        assert_eq!(
+            topology.close_floating_splint_at(topology.revision(), floating_id),
+            Err(splinterm_core::TopologyError::SplintStillLive(floating_id))
+        );
+        topology
+            .close_floating_splint_at(topology.revision(), excluded_id)
+            .unwrap();
     }
 }

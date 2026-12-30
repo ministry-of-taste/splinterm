@@ -13,13 +13,17 @@ use serde_json::{Value, json};
 use splinterm_automation_client::{
     Connection, is_connection_loss, project_terminal_rows, protocol_error, request_cancellation,
 };
-use splinterm_core::{Axis, DojoId, LairId, LayoutNode, SplintId, SplitRatio, SplitSide};
+use splinterm_core::{
+    Axis, DojoId, FloatingRect, LairId, LayoutNode, RotateDirection, Splint, SplintId, SplitRatio,
+    SplitSide,
+};
 use splinterm_protocol::{
     AccessGrant, AccessGrantSource, AccessScope, ActiveScreen, AgentState, AgentStatusReport,
-    AuditDecision, AuditOutcome, AutomationLaunch, ErrorCode, MAX_SCROLLBACK_PAGE_ROWS,
-    MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS, MutationPreflight, MutationPreparation, Request,
-    Response, RestoreLeafResult, ScrollbackPage, SearchPage, SplintLifecycle, SplintRuntimeSummary,
-    TerminalProvenance, TerminalRow, TerminalSnapshot, TopologySnapshot,
+    AuditDecision, AuditOutcome, AutomationLaunch, ErrorCode, FloatingSplintMetadata,
+    MAX_SCROLLBACK_PAGE_ROWS, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_RESULTS, MutationPreflight,
+    MutationPreparation, PromptJumpDirection, Request, Response, RestoreLeafResult, ScrollbackPage,
+    SearchMode, SearchPage, SplintLifecycle, SplintRuntimeSummary, TerminalProgress,
+    TerminalProvenance, TerminalRow, TerminalSnapshot, TerminalWorkingDirectory, TopologySnapshot,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -54,6 +58,7 @@ enum TerminalCursorState {
         daemon_cursor: String,
         query_binding: [u64; 2],
         case_sensitive: bool,
+        mode: SearchMode,
     },
 }
 
@@ -162,6 +167,7 @@ impl CursorRegistry {
         daemon_cursor: String,
         query: &str,
         case_sensitive: bool,
+        mode: SearchMode,
     ) -> Result<String, DispatchFailure> {
         let query_binding = self.query_binding(query);
         self.insert(TerminalCursorState::Search {
@@ -172,6 +178,7 @@ impl CursorRegistry {
             daemon_cursor,
             query_binding,
             case_sensitive,
+            mode,
         })
     }
 
@@ -180,7 +187,7 @@ impl CursorRegistry {
         token: &str,
         expected_splint: SplintId,
         search: bool,
-        query: Option<(&str, bool)>,
+        query: Option<(&str, bool, SearchMode)>,
     ) -> Result<TerminalCursorState, DispatchFailure> {
         let canonical = token.len() == 52
             && token.starts_with("cur_")
@@ -199,10 +206,15 @@ impl CursorRegistry {
                 TerminalCursorState::Search {
                     query_binding,
                     case_sensitive,
+                    mode,
                     ..
                 },
-                Some((query, expected_case)),
-            ) => *query_binding == self.query_binding(query) && *case_sensitive == expected_case,
+                Some((query, expected_case, expected_mode)),
+            ) => {
+                *query_binding == self.query_binding(query)
+                    && *case_sensitive == expected_case
+                    && *mode == expected_mode
+            }
             (TerminalCursorState::Scrollback { .. }, None) => true,
             _ => false,
         };
@@ -268,6 +280,7 @@ pub(crate) struct Client<'a> {
     session: Option<DaemonSession<'a>>,
     pub(crate) until: Option<tokio::time::Instant>,
     pub(crate) incarnation: Option<u64>,
+    pub(crate) target_incarnations: Option<(u64, u64)>,
 }
 
 impl<'a> Client<'a> {
@@ -278,6 +291,7 @@ impl<'a> Client<'a> {
             session: None,
             until: None,
             incarnation: None,
+            target_incarnations: None,
         }
     }
 
@@ -960,6 +974,48 @@ fn runtime_for(
         .ok_or_else(DispatchFailure::internal)
 }
 
+fn floating_rect_value(rect: FloatingRect) -> Value {
+    json!({
+        "x": rect.x(),
+        "y": rect.y(),
+        "width": rect.width(),
+        "height": rect.height(),
+    })
+}
+
+fn floating_value(floating: FloatingSplintMetadata) -> Value {
+    json!({
+        "visible": floating.visible,
+        "rect": floating_rect_value(floating.rect),
+    })
+}
+
+fn topology_splint_value(
+    splint: &Splint,
+    snapshot: &TopologySnapshot,
+    include_runtime_labels: bool,
+    floating: Option<FloatingSplintMetadata>,
+) -> Result<Value, DispatchFailure> {
+    let runtime = runtime_for(snapshot, splint.id)?;
+    let mut value = json!({
+        "splint_id": splint.id.to_string(),
+        "current_incarnation": runtime.live_incarnation,
+        "last_incarnation": runtime.last_incarnation,
+        "title": splint.title,
+        "state": state_name(runtime),
+    });
+    if include_runtime_labels && let Some(status) = agent_status_value(runtime)? {
+        value["agent_status"] = status;
+    }
+    if include_runtime_labels && let Some(name) = foreground_app_value(runtime)? {
+        value["foreground_app"] = name;
+    }
+    if let Some(floating) = floating {
+        value["floating"] = floating_value(floating);
+    }
+    Ok(value)
+}
+
 fn topology_splints(
     node: &LayoutNode,
     snapshot: &TopologySnapshot,
@@ -968,21 +1024,12 @@ fn topology_splints(
 ) -> Result<(), DispatchFailure> {
     match node {
         LayoutNode::Leaf(splint) => {
-            let runtime = runtime_for(snapshot, splint.id)?;
-            let mut value = json!({
-                "splint_id": splint.id.to_string(),
-                "current_incarnation": runtime.live_incarnation,
-                "last_incarnation": runtime.last_incarnation,
-                "title": splint.title,
-                "state": state_name(runtime),
-            });
-            if include_runtime_labels && let Some(status) = agent_status_value(runtime)? {
-                value["agent_status"] = status;
-            }
-            if include_runtime_labels && let Some(name) = foreground_app_value(runtime)? {
-                value["foreground_app"] = name;
-            }
-            output.push(value);
+            output.push(topology_splint_value(
+                splint,
+                snapshot,
+                include_runtime_labels,
+                None,
+            )?);
             Ok(())
         }
         LayoutNode::Branch { first, second, .. } => {
@@ -1039,6 +1086,14 @@ pub(crate) fn topology_data(
         for dojo in &lair.dojos {
             let mut splints = Vec::new();
             topology_splints(&dojo.root, snapshot, include_runtime_labels, &mut splints)?;
+            for entry in snapshot.floating_splints(dojo.id) {
+                splints.push(topology_splint_value(
+                    &entry.splint,
+                    snapshot,
+                    include_runtime_labels,
+                    Some(FloatingSplintMetadata::from(entry)),
+                )?);
+            }
             dojos.push(json!({
                 "dojo_id": dojo.id.to_string(),
                 "name": dojo.name,
@@ -1121,6 +1176,7 @@ fn issue_search_cursor(
     daemon_cursor: String,
     query: &str,
     case_sensitive: bool,
+    mode: SearchMode,
 ) -> Result<String, DispatchFailure> {
     registry
         .lock()
@@ -1133,6 +1189,7 @@ fn issue_search_cursor(
             daemon_cursor,
             query,
             case_sensitive,
+            mode,
         )
 }
 
@@ -1141,12 +1198,41 @@ fn take_terminal_cursor(
     value: &str,
     expected_splint: SplintId,
     search: bool,
-    query: Option<(&str, bool)>,
+    query: Option<(&str, bool, SearchMode)>,
 ) -> Result<TerminalCursorState, DispatchFailure> {
     registry
         .lock()
         .map_err(|_| DispatchFailure::internal())?
         .take(value, expected_splint, search, query)
+}
+
+pub(crate) fn terminal_cwd_value(cwd: &TerminalWorkingDirectory) -> Result<Value, DispatchFailure> {
+    cwd.validate().map_err(|_| DispatchFailure::internal())?;
+    serde_json::to_value(cwd).map_err(|_| DispatchFailure::internal())
+}
+
+pub(crate) fn terminal_progress_value(
+    progress: TerminalProgress,
+) -> Result<Value, DispatchFailure> {
+    progress
+        .validate()
+        .map_err(|_| DispatchFailure::internal())?;
+    serde_json::to_value(progress).map_err(|_| DispatchFailure::internal())
+}
+
+pub(crate) fn project_terminal_rows_json(rows: &[TerminalRow]) -> Result<Value, DispatchFailure> {
+    let projected = project_terminal_rows(rows).map_err(|_| DispatchFailure::internal())?;
+    let mut output = Vec::with_capacity(projected.len());
+    for (raw, row) in rows.iter().zip(projected) {
+        let mut value = serde_json::to_value(row).map_err(|_| DispatchFailure::internal())?;
+        if let Some(mark) = raw.prompt_mark.filter(|mark| !mark.is_empty()) {
+            mark.validate().map_err(|_| DispatchFailure::internal())?;
+            value["prompt_mark"] =
+                serde_json::to_value(mark).map_err(|_| DispatchFailure::internal())?;
+        }
+        output.push(value);
+    }
+    Ok(Value::Array(output))
 }
 
 pub(crate) fn terminal_snapshot_output(
@@ -1174,16 +1260,23 @@ pub(crate) fn terminal_snapshot_output(
         snapshot.revision,
         snapshot.history_generation,
     )?;
+    let mut data = terminal_rows_data(
+        format,
+        screen_layout(snapshot.active_screen),
+        &provenance.title,
+        &snapshot.visible_rows,
+        None,
+    )?;
+    if let Some(cwd) = &snapshot.cwd {
+        data["cwd"] = terminal_cwd_value(cwd)?;
+    }
+    if let Some(progress) = snapshot.progress {
+        data["progress"] = terminal_progress_value(progress)?;
+    }
     Ok(success(
         tool,
         resource,
-        terminal_rows_data(
-            format,
-            screen_layout(snapshot.active_screen),
-            &provenance.title,
-            &snapshot.visible_rows,
-            None,
-        )?,
+        data,
         false,
         "untrusted_terminal_data",
     ))
@@ -1205,10 +1298,10 @@ fn terminal_rows_data(
     rows: &[TerminalRow],
     continuation_cursor: Option<&str>,
 ) -> Result<Value, DispatchFailure> {
-    let rows = project_terminal_rows(rows).map_err(|_| DispatchFailure::internal())?;
     Ok(match format {
         TerminalFormat::Text => {
-            let text = terminal_text(&rows, layout);
+            let projected = project_terminal_rows(rows).map_err(|_| DispatchFailure::internal())?;
+            let text = terminal_text(&projected, layout);
             if text.len() > MAXIMUM_TOOL_RESPONSE_BYTES {
                 return Err(DispatchFailure::resource_limit());
             }
@@ -1223,7 +1316,7 @@ fn terminal_rows_data(
         TerminalFormat::Cells => json!({
             "content_encoding": "unicode_scalars",
             "title": title,
-            "rows": serde_json::to_value(rows).map_err(|_| DispatchFailure::internal())?,
+            "rows": project_terminal_rows_json(rows)?,
             "continuation_cursor": continuation_cursor,
             "resync_required": false,
         }),
@@ -1280,11 +1373,16 @@ fn scrollback_output(
     ))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "search cursor issuance preserves exact query, case sensitivity, and mode"
+)]
 fn search_output(
     cursor_registry: &Mutex<CursorRegistry>,
     requested_splint: SplintId,
     query: &str,
     case_sensitive: bool,
+    mode: SearchMode,
     provenance: &TerminalProvenance,
     page: &SearchPage,
 ) -> Result<Value, DispatchFailure> {
@@ -1312,6 +1410,7 @@ fn search_output(
                 daemon_cursor.clone(),
                 query,
                 case_sensitive,
+                mode,
             )
         })
         .transpose()?;
@@ -1397,6 +1496,7 @@ async fn read_terminal(
             splint_id,
             incarnation: expected,
             scrollback_rows: 0,
+            omit_images: false,
         })
         .await?;
     let Response::Attached {
@@ -1490,6 +1590,19 @@ async fn read_scrollback(
     }
 }
 
+fn parse_search_mode(arguments: &Value) -> Result<SearchMode, DispatchFailure> {
+    match arguments.get("mode") {
+        None => Ok(SearchMode::Literal),
+        Some(value) => match value.as_str() {
+            Some("literal") => Ok(SearchMode::Literal),
+            Some("regex") => Ok(SearchMode::Regex),
+            _ => Err(invalid_terminal_argument(
+                "the search mode must be literal or regex",
+            )),
+        },
+    }
+}
+
 async fn search_scrollback(
     arguments: &Value,
     client: &mut Client<'_>,
@@ -1508,6 +1621,7 @@ async fn search_scrollback(
         .get("case_sensitive")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let mode = parse_search_mode(arguments)?;
     let cursor = arguments
         .get("cursor")
         .and_then(Value::as_str)
@@ -1517,7 +1631,7 @@ async fn search_scrollback(
                 value,
                 splint_id,
                 true,
-                Some((query, case_sensitive)),
+                Some((query, case_sensitive, mode)),
             )
         })
         .transpose()?;
@@ -1535,6 +1649,7 @@ async fn search_scrollback(
             incarnation: expected,
             query: query.to_owned(),
             case_sensitive,
+            mode,
             max_results,
         },
         Some(TerminalCursorState::Search {
@@ -1550,6 +1665,7 @@ async fn search_scrollback(
             history_generation,
             query: query.to_owned(),
             case_sensitive,
+            mode,
             cursor: Some(daemon_cursor),
             max_results,
         },
@@ -1564,6 +1680,7 @@ async fn search_scrollback(
             splint_id,
             query,
             case_sensitive,
+            mode,
             &provenance,
             &page,
         ),
@@ -1580,6 +1697,142 @@ async fn search_scrollback(
             history_generation,
         ),
         _ => Err(DispatchFailure::internal()),
+    }
+}
+
+async fn jump_prompt(arguments: &Value, client: &mut Client<'_>) -> Result<Value, DispatchFailure> {
+    let splint_id = parse_splint(arguments)?;
+    let direction = match arguments["direction"].as_str() {
+        Some("previous") => PromptJumpDirection::Previous,
+        Some("next") => PromptJumpDirection::Next,
+        _ => return Err(DispatchFailure::internal()),
+    };
+    let from_row_id = arguments
+        .get("from_row_id")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|row_id| *row_id > 0)
+                .ok_or_else(DispatchFailure::internal)
+        })
+        .transpose()?;
+    let expected = client.incarnation;
+    let session = client.session().await?;
+    match session
+        .request(Request::JumpPrompt {
+            splint_id,
+            incarnation: expected,
+            from_row_id,
+            direction,
+        })
+        .await?
+    {
+        Response::PromptJump { provenance, row_id } if row_id.is_none_or(|id| id > 0) => {
+            let resource = terminal_resource(
+                &provenance,
+                splint_id,
+                provenance.incarnation,
+                provenance.terminal_revision,
+                provenance.history_generation,
+            )?;
+            Ok(success(
+                "splinterm.jump_prompt",
+                resource,
+                json!({"row_id": row_id}),
+                false,
+                "untrusted_terminal_data",
+            ))
+        }
+        _ => Err(DispatchFailure::internal()),
+    }
+}
+
+async fn last_command_output(
+    arguments: &Value,
+    client: &mut Client<'_>,
+) -> Result<Value, DispatchFailure> {
+    let splint_id = parse_splint(arguments)?;
+    let prompt_row_id = arguments
+        .get("prompt_row_id")
+        .map(|value| {
+            value
+                .as_u64()
+                .filter(|row_id| *row_id > 0)
+                .ok_or_else(DispatchFailure::internal)
+        })
+        .transpose()?;
+    let expected = client.incarnation;
+    let session = client.session().await?;
+    match session
+        .request(Request::LastCommandOutput {
+            splint_id,
+            incarnation: expected,
+            prompt_row_id,
+        })
+        .await?
+    {
+        Response::CommandOutput { provenance, span } => {
+            if let Some(span) = span {
+                span.validate().map_err(|_| DispatchFailure::internal())?;
+            }
+            let resource = terminal_resource(
+                &provenance,
+                splint_id,
+                provenance.incarnation,
+                provenance.terminal_revision,
+                provenance.history_generation,
+            )?;
+            let truncated = span.is_some_and(|item| item.truncated);
+            let span = span.map(|item| {
+                json!({
+                    "start_row_id": item.start_row_id,
+                    "end_row_id": item.end_row_id,
+                    "row_count": item.row_count,
+                    "exit_code": item.exit_code,
+                    "finished": item.finished,
+                    "truncated": item.truncated,
+                })
+            });
+            Ok(success(
+                "splinterm.last_command_output",
+                resource,
+                json!({"span": span}),
+                truncated,
+                "untrusted_terminal_data",
+            ))
+        }
+        _ => Err(DispatchFailure::internal()),
+    }
+}
+
+fn parse_splint_field(arguments: &Value, key: &str) -> Result<SplintId, DispatchFailure> {
+    arguments[key]
+        .as_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(DispatchFailure::internal)
+}
+
+fn parse_floating_rect(value: &Value) -> Result<FloatingRect, DispatchFailure> {
+    let coord = |key| {
+        value
+            .get(key)
+            .and_then(Value::as_u64)
+            .and_then(|item| u16::try_from(item).ok())
+            .ok_or_else(DispatchFailure::internal)
+    };
+    FloatingRect::new(coord("x")?, coord("y")?, coord("width")?, coord("height")?).map_err(|_| {
+        DispatchFailure::new(
+            "invalid_argument",
+            "the floating Splint rectangle is out of bounds",
+            false,
+        )
+    })
+}
+
+fn optional_floating_rect(arguments: &Value) -> Result<FloatingRect, DispatchFailure> {
+    match arguments.get("rect") {
+        None => Ok(FloatingRect::default()),
+        Some(value) => parse_floating_rect(value),
     }
 }
 
@@ -1786,6 +2039,47 @@ fn exact_lair_preparation(
     }
 }
 
+fn exact_two_splint_preparation(
+    preparation: &MutationPreparation,
+    first_id: SplintId,
+    second_id: SplintId,
+    same_dojo: bool,
+    expected_incarnations: Option<(u64, u64)>,
+) -> Result<(LairId, DojoId, u64, u64), DispatchFailure> {
+    if preparation.splint_id.is_some()
+        || preparation.incarnation.is_some()
+        || preparation.targets.len() != 2
+    {
+        return Err(DispatchFailure::internal());
+    }
+    let first = &preparation.targets[0];
+    let second = &preparation.targets[1];
+    let expected_dojo = if same_dojo {
+        first.dojo_id
+    } else {
+        second.dojo_id
+    };
+    if first.splint_id != first_id
+        || second.splint_id != second_id
+        || first.lair_id != second.lair_id
+        || (same_dojo && first.dojo_id != second.dojo_id)
+        || preparation.lair_id != Some(first.lair_id)
+        || preparation.dojo_id != Some(expected_dojo)
+    {
+        return Err(DispatchFailure::internal());
+    }
+    if let Some((expected_first, expected_second)) = expected_incarnations {
+        check_incarnation(Some(expected_first), Some(first.incarnation))?;
+        check_incarnation(Some(expected_second), Some(second.incarnation))?;
+    }
+    Ok((
+        first.lair_id,
+        expected_dojo,
+        first.incarnation,
+        second.incarnation,
+    ))
+}
+
 /// Whether a restore leaf was refused because its Splint has not exited.
 fn already_running(error: &splinterm_protocol::ProtocolError) -> bool {
     error.code == ErrorCode::InvalidArgument
@@ -1807,20 +2101,27 @@ fn aggregate_restore_output(
     let expected = preparation
         .targets
         .iter()
-        .map(|target| target.splint_id)
-        .collect::<HashSet<_>>();
+        .map(|target| (target.splint_id, target.incarnation))
+        .collect::<std::collections::HashMap<_, _>>();
     let actual = results
         .iter()
         .map(|result| result.splint_id)
         .collect::<HashSet<_>>();
-    if actual.len() != results.len() || actual != expected {
+    if actual.len() != results.len()
+        || actual.len() != expected.len()
+        || !actual.iter().all(|id| expected.contains_key(id))
+    {
         return Err(DispatchFailure::internal());
     }
     let mut restored_count = 0_usize;
     let mut failed_count = 0_usize;
     for result in results {
+        let prepared_incarnation = expected
+            .get(&result.splint_id)
+            .copied()
+            .ok_or_else(DispatchFailure::internal)?;
         match (&result.error, result.incarnation) {
-            (None, Some(incarnation)) if incarnation > 0 => restored_count += 1,
+            (None, Some(incarnation)) if incarnation > prepared_incarnation => restored_count += 1,
             // Already running: nothing to restore, and nothing failed.
             (Some(error), None) if already_running(error) => {}
             (Some(_), None) => failed_count += 1,
@@ -2020,12 +2321,23 @@ async fn dispatch_mutation(
             | "splinterm.split_splint"
             | "splinterm.new_dojo"
             | "splinterm.relaunch_splint"
+            | "splinterm.add_floating_splint"
     ) {
         let _ = automation_launch(arguments)?;
     }
-    if matches!(tool, "splinterm.split_splint" | "splinterm.set_split_ratio") {
+    if matches!(
+        tool,
+        "splinterm.split_splint" | "splinterm.set_split_ratio" | "splinterm.join_splint_into_dojo"
+    ) {
         let _ = split_ratio(arguments)?;
     }
+    if tool == "splinterm.add_floating_splint" {
+        let _ = optional_floating_rect(arguments)?;
+    }
+    if tool == "splinterm.set_floating_splint_rect" {
+        let _ = parse_floating_rect(&arguments["rect"])?;
+    }
+    let expected_targets = client.target_incarnations;
     let session = client.session().await?;
     match tool {
         "splinterm.create_lair" => {
@@ -2179,7 +2491,8 @@ async fn dispatch_mutation(
             let preparation =
                 mutation_preflight(session, MutationPreflight::RelaunchSplint { splint_id })
                     .await?;
-            let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
+            let (lair_id, dojo_id, prepared_incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RelaunchSplintAutomation {
                     expected_incarnation: session.expected,
@@ -2193,7 +2506,7 @@ async fn dispatch_mutation(
                     splint_id: response_id,
                     incarnation,
                     topology_revision,
-                } if response_id == splint_id => {
+                } if response_id == splint_id && incarnation > prepared_incarnation => {
                     let revision = unchanged_topology_revision(&preparation, topology_revision)?;
                     Ok(success(
                         tool,
@@ -2210,7 +2523,8 @@ async fn dispatch_mutation(
             let splint_id = parse_splint(arguments)?;
             let preparation =
                 mutation_preflight(session, MutationPreflight::RestoreSplint { splint_id }).await?;
-            let (lair_id, dojo_id, _) = exact_splint_preparation(&preparation, splint_id)?;
+            let (lair_id, dojo_id, prepared_incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
             match session
                 .request(Request::RestoreSplint {
                     expected_incarnation: session.expected,
@@ -2234,7 +2548,7 @@ async fn dispatch_mutation(
                     }
                     let incarnation = result
                         .incarnation
-                        .filter(|value| *value > 0)
+                        .filter(|value| *value > prepared_incarnation)
                         .ok_or_else(DispatchFailure::internal)?;
                     Ok(success(
                         tool,
@@ -2571,6 +2885,380 @@ async fn dispatch_mutation(
                 _ => Err(DispatchFailure::internal()),
             }
         }
+        "splinterm.swap_splints" => {
+            let first_splint_id = parse_splint_field(arguments, "first_splint_id")?;
+            let second_splint_id = parse_splint_field(arguments, "second_splint_id")?;
+            let preparation = mutation_preflight(
+                session,
+                MutationPreflight::SwapSplints {
+                    first_splint_id,
+                    second_splint_id,
+                },
+            )
+            .await?;
+            let (lair_id, dojo_id, first_incarnation, second_incarnation) =
+                exact_two_splint_preparation(
+                    &preparation,
+                    first_splint_id,
+                    second_splint_id,
+                    true,
+                    expected_targets,
+                )?;
+            match session
+                .request(Request::SwapSplints {
+                    expected_first_incarnation: Some(first_incarnation),
+                    expected_second_incarnation: Some(second_incarnation),
+                    expected_topology_revision: preparation.topology_revision,
+                    first_splint_id,
+                    second_splint_id,
+                })
+                .await?
+            {
+                Response::TopologyCommitted { topology_revision } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        dojo_resource(lair_id, dojo_id, revision),
+                        json!({
+                            "committed": true,
+                            "first_splint_id": first_splint_id.to_string(),
+                            "second_splint_id": second_splint_id.to_string(),
+                        }),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.rotate_dojo" => {
+            let dojo_id = parse_dojo(arguments)?;
+            let (direction, direction_name) = match arguments["direction"].as_str() {
+                Some("forward") => (RotateDirection::Forward, "forward"),
+                Some("backward") => (RotateDirection::Backward, "backward"),
+                _ => return Err(DispatchFailure::internal()),
+            };
+            let preparation =
+                mutation_preflight(session, MutationPreflight::RotateDojo { dojo_id }).await?;
+            let lair_id = exact_dojo_preparation(&preparation, dojo_id)?;
+            match session
+                .request(Request::RotateDojo {
+                    expected_topology_revision: preparation.topology_revision,
+                    dojo_id,
+                    direction,
+                })
+                .await?
+            {
+                Response::TopologyCommitted { topology_revision } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        dojo_resource(lair_id, dojo_id, revision),
+                        json!({"committed": true, "direction": direction_name}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.transpose_split" => {
+            let splint_id = parse_splint(arguments)?;
+            let preparation =
+                mutation_preflight(session, MutationPreflight::TransposeSplit { splint_id })
+                    .await?;
+            let (lair_id, dojo_id, incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
+            match session
+                .request(Request::TransposeSplit {
+                    expected_incarnation: session.expected,
+                    expected_topology_revision: preparation.topology_revision,
+                    target_splint_id: splint_id,
+                })
+                .await?
+            {
+                Response::TopologyCommitted { topology_revision } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        splint_resource(lair_id, dojo_id, splint_id, incarnation, revision)?,
+                        json!({"committed": true}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.equalize_dojo" => {
+            let dojo_id = parse_dojo(arguments)?;
+            let preparation =
+                mutation_preflight(session, MutationPreflight::EqualizeDojo { dojo_id }).await?;
+            let lair_id = exact_dojo_preparation(&preparation, dojo_id)?;
+            match session
+                .request(Request::EqualizeDojo {
+                    expected_topology_revision: preparation.topology_revision,
+                    dojo_id,
+                })
+                .await?
+            {
+                Response::TopologyCommitted { topology_revision } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        dojo_resource(lair_id, dojo_id, revision),
+                        json!({"committed": true}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.break_splint_to_dojo" => {
+            let splint_id = parse_splint(arguments)?;
+            let dojo_name = match arguments.get("name").map(Value::as_str) {
+                None => None,
+                Some(Some(name)) => Some(name.to_owned()),
+                Some(None) => return Err(DispatchFailure::internal()),
+            };
+            let preparation =
+                mutation_preflight(session, MutationPreflight::BreakSplintToDojo { splint_id })
+                    .await?;
+            let (lair_id, old_dojo_id, incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
+            match session
+                .request(Request::BreakSplintToDojo {
+                    expected_incarnation: session.expected,
+                    expected_topology_revision: preparation.topology_revision,
+                    splint_id,
+                    dojo_name,
+                })
+                .await?
+            {
+                Response::SplintBrokenToDojo {
+                    dojo_id,
+                    splint_id: moved_id,
+                    topology_revision,
+                } if moved_id == splint_id && dojo_id != old_dojo_id => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        splint_resource(lair_id, dojo_id, splint_id, incarnation, revision)?,
+                        json!({"committed": true, "dojo_id": dojo_id.to_string()}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.join_splint_into_dojo" => {
+            let source_splint_id = parse_splint_field(arguments, "source_splint_id")?;
+            let target_splint_id = parse_splint_field(arguments, "target_splint_id")?;
+            let axis = match arguments["axis"].as_str() {
+                Some("horizontal") => Axis::Horizontal,
+                Some("vertical") => Axis::Vertical,
+                _ => return Err(DispatchFailure::internal()),
+            };
+            let side = match arguments["side"].as_str() {
+                Some("before") => SplitSide::First,
+                Some("after") => SplitSide::Second,
+                _ => return Err(DispatchFailure::internal()),
+            };
+            let (ratio, _) = split_ratio(arguments)?;
+            let preparation = mutation_preflight(
+                session,
+                MutationPreflight::JoinSplintIntoDojo {
+                    source_splint_id,
+                    target_splint_id,
+                },
+            )
+            .await?;
+            let (lair_id, target_dojo_id, source_incarnation, target_incarnation) =
+                exact_two_splint_preparation(
+                    &preparation,
+                    source_splint_id,
+                    target_splint_id,
+                    false,
+                    expected_targets,
+                )?;
+            match session
+                .request(Request::JoinSplintIntoDojo {
+                    expected_target_incarnation: Some(target_incarnation),
+                    expected_incarnation: Some(source_incarnation),
+                    expected_topology_revision: preparation.topology_revision,
+                    source_splint_id,
+                    target_splint_id,
+                    axis,
+                    side,
+                    ratio,
+                })
+                .await?
+            {
+                Response::TopologyCommitted { topology_revision } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        splint_resource(
+                            lair_id,
+                            target_dojo_id,
+                            source_splint_id,
+                            source_incarnation,
+                            revision,
+                        )?,
+                        json!({"committed": true}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.add_floating_splint" => {
+            let dojo_id = parse_dojo(arguments)?;
+            let visible = arguments
+                .get("visible")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let rect = optional_floating_rect(arguments)?;
+            let launch = automation_launch(arguments)?;
+            let title = match arguments.get("title").map(Value::as_str) {
+                None => None,
+                Some(Some(title)) => Some(title.to_owned()),
+                Some(None) => return Err(DispatchFailure::internal()),
+            };
+            let preparation =
+                mutation_preflight(session, MutationPreflight::AddFloatingSplint { dojo_id })
+                    .await?;
+            let lair_id = exact_dojo_preparation(&preparation, dojo_id)?;
+            match session
+                .request(Request::AddFloatingSplintAutomation {
+                    expected_topology_revision: preparation.topology_revision,
+                    dojo_id,
+                    visible,
+                    rect,
+                    launch,
+                    title,
+                })
+                .await?
+            {
+                Response::SplintStarted {
+                    splint_id,
+                    incarnation,
+                    topology_revision,
+                } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        splint_resource(lair_id, dojo_id, splint_id, incarnation, revision)?,
+                        json!({
+                            "committed": true,
+                            "floating": floating_value(FloatingSplintMetadata { visible, rect }),
+                        }),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.toggle_floating_splint" => {
+            let splint_id = parse_splint(arguments)?;
+            let preparation = mutation_preflight(
+                session,
+                MutationPreflight::ToggleFloatingSplint { splint_id },
+            )
+            .await?;
+            let (lair_id, dojo_id, incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
+            match session
+                .request(Request::ToggleFloatingSplint {
+                    expected_incarnation: session.expected,
+                    expected_topology_revision: preparation.topology_revision,
+                    splint_id,
+                })
+                .await?
+            {
+                Response::FloatingSplintToggled {
+                    splint_id: response_id,
+                    visible,
+                    topology_revision,
+                } if response_id == splint_id => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        splint_resource(lair_id, dojo_id, splint_id, incarnation, revision)?,
+                        json!({"committed": true, "visible": visible}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.set_floating_splint_rect" => {
+            let splint_id = parse_splint(arguments)?;
+            let rect = parse_floating_rect(&arguments["rect"])?;
+            let preparation = mutation_preflight(
+                session,
+                MutationPreflight::SetFloatingSplintRect { splint_id },
+            )
+            .await?;
+            let (lair_id, dojo_id, incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
+            match session
+                .request(Request::SetFloatingSplintRect {
+                    expected_incarnation: session.expected,
+                    expected_topology_revision: preparation.topology_revision,
+                    splint_id,
+                    rect,
+                })
+                .await?
+            {
+                Response::TopologyCommitted { topology_revision } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        splint_resource(lair_id, dojo_id, splint_id, incarnation, revision)?,
+                        json!({"committed": true, "rect": floating_rect_value(rect)}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
+        "splinterm.close_floating_splint" => {
+            let splint_id = parse_splint(arguments)?;
+            let preparation = mutation_preflight(
+                session,
+                MutationPreflight::CloseFloatingSplint { splint_id },
+            )
+            .await?;
+            let (lair_id, dojo_id, incarnation) =
+                exact_splint_preparation(&preparation, splint_id)?;
+            match session
+                .request(Request::CloseFloatingSplint {
+                    expected_incarnation: session.expected,
+                    expected_topology_revision: preparation.topology_revision,
+                    splint_id,
+                })
+                .await?
+            {
+                Response::TopologyCommitted { topology_revision } => {
+                    let revision = next_topology_revision(&preparation, topology_revision)?;
+                    Ok(success(
+                        tool,
+                        splint_resource(lair_id, dojo_id, splint_id, incarnation, revision)?,
+                        json!({"committed": true, "confirmed": true, "closed": true}),
+                        false,
+                        "trusted_metadata",
+                    ))
+                }
+                _ => Err(DispatchFailure::internal()),
+            }
+        }
         _ => Err(DispatchFailure::internal()),
     }
 }
@@ -2683,6 +3371,7 @@ pub(crate) async fn dispatch_on(
                     title,
                     topology_revision,
                     runtime,
+                    floating,
                     ..
                 } if runtime.splint_id == splint_id => {
                     check_incarnation(
@@ -2695,6 +3384,9 @@ pub(crate) async fn dispatch_on(
                     }
                     if let Some(name) = foreground_app_value(&runtime)? {
                         data["foreground_app"] = name;
+                    }
+                    if let Some(floating) = floating {
+                        data["floating"] = floating_value(floating);
                     }
                     Ok(success(
                         tool,
@@ -2720,6 +3412,8 @@ pub(crate) async fn dispatch_on(
         "splinterm.search_scrollback" => {
             search_scrollback(arguments, client, cursor_registry).await
         }
+        "splinterm.jump_prompt" => jump_prompt(arguments, client).await,
+        "splinterm.last_command_output" => last_command_output(arguments, client).await,
         "splinterm.create_lair"
         | "splinterm.split_splint"
         | "splinterm.new_dojo"
@@ -2735,6 +3429,16 @@ pub(crate) async fn dispatch_on(
         | "splinterm.rename_dojo"
         | "splinterm.rename_splint"
         | "splinterm.set_dojo_default_focus"
+        | "splinterm.swap_splints"
+        | "splinterm.rotate_dojo"
+        | "splinterm.transpose_split"
+        | "splinterm.equalize_dojo"
+        | "splinterm.break_splint_to_dojo"
+        | "splinterm.join_splint_into_dojo"
+        | "splinterm.add_floating_splint"
+        | "splinterm.toggle_floating_splint"
+        | "splinterm.set_floating_splint_rect"
+        | "splinterm.close_floating_splint"
         | "splinterm.report_agent_status" => dispatch_mutation(tool, arguments, client).await,
         "splinterm.request_access" => {
             let splint_id = parse_splint(arguments)?;
@@ -3014,21 +3718,55 @@ mod tests {
         let splint_id: SplintId = "018f4d8c-2a18-4b31-8c2f-9e7c5de77103".parse().unwrap();
         let mut registry = CursorRegistry::default();
         let search = registry
-            .issue_search(splint_id, 2, 9, 3, "offset-1".to_owned(), "needle", false)
+            .issue_search(
+                splint_id,
+                2,
+                9,
+                3,
+                "offset-1".to_owned(),
+                "needle",
+                false,
+                SearchMode::Regex,
+            )
             .unwrap();
         assert!(
             registry
-                .take(&search, splint_id, true, Some(("other", false)))
+                .take(
+                    &search,
+                    splint_id,
+                    true,
+                    Some(("other", false, SearchMode::Regex))
+                )
                 .is_err()
         );
         assert!(
             registry
-                .take(&search, splint_id, true, Some(("needle", true)))
+                .take(
+                    &search,
+                    splint_id,
+                    true,
+                    Some(("needle", true, SearchMode::Regex))
+                )
+                .is_err()
+        );
+        assert!(
+            registry
+                .take(
+                    &search,
+                    splint_id,
+                    true,
+                    Some(("needle", false, SearchMode::Literal))
+                )
                 .is_err()
         );
         assert_eq!(
             registry
-                .take(&search, splint_id, true, Some(("needle", false)))
+                .take(
+                    &search,
+                    splint_id,
+                    true,
+                    Some(("needle", false, SearchMode::Regex))
+                )
                 .unwrap(),
             TerminalCursorState::Search {
                 splint_id,
@@ -3038,6 +3776,7 @@ mod tests {
                 daemon_cursor: "offset-1".to_owned(),
                 query_binding: registry.query_binding("needle"),
                 case_sensitive: false,
+                mode: SearchMode::Regex,
             }
         );
 
@@ -3235,6 +3974,7 @@ mod tests {
             oldest_available_row_id: None,
             newest_available_row_id: None,
             rows: Vec::new(),
+            hyperlinks: Vec::new(),
             has_older: false,
         };
         let search = SearchPage {
@@ -3258,7 +3998,16 @@ mod tests {
             .is_err()
         );
         assert!(
-            search_output(&registry, requested, "needle", false, &provenance, &search).is_err()
+            search_output(
+                &registry,
+                requested,
+                "needle",
+                false,
+                SearchMode::Literal,
+                &provenance,
+                &search,
+            )
+            .is_err()
         );
         assert!(registry.lock().unwrap().entries.is_empty());
     }

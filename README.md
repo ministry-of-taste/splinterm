@@ -21,8 +21,8 @@ Splinterm is written in Rust, grounded in [Foot](https://codeberg.org/dnkl/foot)
 ## Why Splinterm
 
 - **Your shells outlive their window.** `splinterd` owns your terminal processes, layouts, and scrollback. A Wayland window is just a disposable view—closing it detaches, it doesn't kill your work.
-- **Native Wayland, Foot-class footprint.** Direct Wayland input, scaling, clipboard, IME, and damage-driven rendering built from Foot's battle-tested terminal kernel ([`THIRD_PARTY.md`](THIRD_PARTY.md)), without stacking a nested multiplexer on top.
-- **One workspace for people and tools.** Native windows, the CLI, remote SSH windows, and the optional MCP adapter all share the same persistent sessions.
+- **Native Wayland, Foot-class footprint.** Direct Wayland input, scaling, clipboard, IME, and damage-driven rendering built from Foot's battle-tested terminal kernel ([`THIRD_PARTY.md`](THIRD_PARTY.md)), without stacking a nested multiplexer on top. On the `0.4.0` development branch, bit-exact CPU SHM fast paths pair with an optional hardware `wgpu` backend (`splinterm-gpu`) that falls back automatically to CPU SHM.
+- **One workspace for people and tools.** Native windows (including mixed local and remote SSH tabs on `0.4.0`), layout surgery, floating scratchpads, the CLI, and the optional MCP adapter all share the same persistent sessions.
 - **Explicit permissions, never silent trust.** Scripts and agents don't inherit graphical access. You choose what they can read or control—via workspace consent or explicit policy—and terminal output is always treated as untrusted data.
 
 ## Install
@@ -63,7 +63,8 @@ Installation itself never edits your Omarchy or Hyprland config, changes your de
   ./install.sh          # newest published release (may include prereleases)
   ./install.sh --source # build and package the current committed HEAD
   ```
-- **NixOS:** Includes a source-built flake and module for desktop and headless setups; see [docs/nixos.md](docs/nixos.md) (Arch graphical validation does not automatically extend to NixOS).
+- **NixOS:** Includes a source-built flake and module for desktop and headless setups (`x86_64-linux`, plus `aarch64-linux` and `splinterm-no-gpu` on the `0.4.0` development branch); see [docs/nixos.md](docs/nixos.md) (Arch graphical validation does not automatically extend to NixOS).
+- **Fedora RPM & Debian/Ubuntu DEB recipes (development):** Packaging recipes live under `packaging/rpm/` and `packaging/debian/` (`x86_64` and `aarch64`, lint-checked in CI; native distro builds and graphical acceptance pending). See [`docs/packaging.md`](docs/packaging.md) and [`docs/status.md`](docs/status.md).
 
 For upgrade details, recovery snapshots, and exact-tag installs, see the [installation guide](https://splinterm.com/docs/install/) and [`docs/packaging.md`](docs/packaging.md).
 

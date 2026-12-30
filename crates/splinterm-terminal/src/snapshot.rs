@@ -5,9 +5,46 @@
 
 use crate::{
     ActiveScreen, Attributes, Cell, CellContent, Color, ComposedTable, Coordinate, Cursor,
-    ImageContentMetadata, ImagePlacement, Row, ScrollRegion, TerminalModes, TerminalRevision,
-    UnderlineStyle,
+    Hyperlink, HyperlinkId, ImageContentMetadata, ImagePlacement, ProgressReport, Row,
+    ScrollRegion, SemanticPromptMark, SemanticPromptState, TerminalModes, TerminalRevision,
+    UnderlineStyle, WorkingDirectory, hyperlink::HyperlinkTable,
 };
+
+/// Maximum compiled NFA/bytecode size for a regex scrollback search (256 KiB).
+pub const MAX_SEARCH_REGEX_SIZE_BYTES: usize = 256 * 1024;
+
+/// Maximum UTF-8 byte length of a scrollback search query.
+pub const MAX_SEARCH_QUERY_BYTES: usize = 256;
+
+/// Maximum results returned in one scrollback search page.
+pub const MAX_SEARCH_RESULTS: usize = 64;
+
+/// Maximum UTF-8 byte length of a search match preview.
+pub const MAX_SEARCH_PREVIEW_BYTES: usize = 256;
+
+/// How a scrollback search interprets its query string.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub enum SearchMode {
+    /// Literal substring matching.
+    #[default]
+    Literal,
+    /// Linear-time regular expression matching bounded by [`MAX_SEARCH_REGEX_SIZE_BYTES`].
+    Regex,
+}
+
+/// Validation or compilation error for a bounded scrollback search.
+#[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
+pub enum SearchError {
+    /// The query string is empty.
+    #[error("search query must not be empty")]
+    EmptyQuery,
+    /// The query string exceeds [`MAX_SEARCH_QUERY_BYTES`].
+    #[error("search query exceeds {MAX_SEARCH_QUERY_BYTES} bytes")]
+    QueryTooLong,
+    /// The regular expression is malformed or exceeds [`MAX_SEARCH_REGEX_SIZE_BYTES`].
+    #[error("invalid regular expression: {0}")]
+    InvalidRegex(String),
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct SnapshotRequest {
@@ -135,6 +172,7 @@ pub enum CellSnapshotContent<'a> {
 pub struct CellSnapshot<'a> {
     cell: &'a Cell,
     composed: &'a ComposedTable,
+    hyperlinks: &'a HyperlinkTable,
 }
 
 impl<'a> CellSnapshot<'a> {
@@ -155,6 +193,20 @@ impl<'a> CellSnapshot<'a> {
     pub fn attributes(self) -> CellAttributesSnapshot {
         self.cell.attributes().into()
     }
+
+    /// Returns the live OSC 8 hyperlink identifier on this cell, if still retained.
+    #[must_use]
+    pub fn hyperlink_id(self) -> Option<HyperlinkId> {
+        self.cell
+            .hyperlink()
+            .filter(|id| self.hyperlinks.contains(*id))
+    }
+
+    /// Resolves the OSC 8 hyperlink attached to this cell, if any.
+    #[must_use]
+    pub fn hyperlink(self) -> Option<&'a Hyperlink> {
+        self.cell.hyperlink().and_then(|id| self.hyperlinks.get(id))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -162,22 +214,35 @@ pub struct RowSnapshot<'a> {
     id: Option<u64>,
     row: &'a Row,
     composed: &'a ComposedTable,
+    hyperlinks: &'a HyperlinkTable,
 }
 
 impl<'a> RowSnapshot<'a> {
-    pub(crate) const fn visible(id: u64, row: &'a Row, composed: &'a ComposedTable) -> Self {
+    pub(crate) const fn visible(
+        id: u64,
+        row: &'a Row,
+        composed: &'a ComposedTable,
+        hyperlinks: &'a HyperlinkTable,
+    ) -> Self {
         Self {
             id: Some(id),
             row,
             composed,
+            hyperlinks,
         }
     }
 
-    pub(crate) const fn scrollback(id: u64, row: &'a Row, composed: &'a ComposedTable) -> Self {
+    pub(crate) const fn scrollback(
+        id: u64,
+        row: &'a Row,
+        composed: &'a ComposedTable,
+        hyperlinks: &'a HyperlinkTable,
+    ) -> Self {
         Self {
             id: Some(id),
             row,
             composed,
+            hyperlinks,
         }
     }
 
@@ -192,10 +257,16 @@ impl<'a> RowSnapshot<'a> {
     }
 
     #[must_use]
+    pub const fn semantic_prompt(self) -> Option<SemanticPromptMark> {
+        self.row.semantic_prompt()
+    }
+
+    #[must_use]
     pub fn cells(self) -> impl ExactSizeIterator<Item = CellSnapshot<'a>> {
         self.row.cells().iter().map(|cell| CellSnapshot {
             cell,
             composed: self.composed,
+            hyperlinks: self.hyperlinks,
         })
     }
 }
@@ -210,6 +281,10 @@ pub struct TerminalSnapshot<'a> {
     scroll_region: ScrollRegion,
     view_follows_live: bool,
     title: &'a str,
+    cwd: Option<&'a WorkingDirectory>,
+    progress: ProgressReport,
+    semantic_prompt: SemanticPromptState,
+    hyperlinks: &'a HyperlinkTable,
     palette: &'a [u32; 256],
     default_colors: &'a [u32; 3],
     image_contents: Vec<ImageContentMetadata>,
@@ -233,6 +308,10 @@ impl<'a> TerminalSnapshot<'a> {
         scroll_region: ScrollRegion,
         view_follows_live: bool,
         title: &'a str,
+        cwd: Option<&'a WorkingDirectory>,
+        progress: ProgressReport,
+        semantic_prompt: SemanticPromptState,
+        hyperlinks: &'a HyperlinkTable,
         palette: &'a [u32; 256],
         default_colors: &'a [u32; 3],
         image_contents: Vec<ImageContentMetadata>,
@@ -250,6 +329,10 @@ impl<'a> TerminalSnapshot<'a> {
             scroll_region,
             view_follows_live,
             title,
+            cwd,
+            progress,
+            semantic_prompt,
+            hyperlinks,
             palette,
             default_colors,
             image_contents,
@@ -291,6 +374,26 @@ impl<'a> TerminalSnapshot<'a> {
     #[must_use]
     pub const fn title(&self) -> &'a str {
         self.title
+    }
+    #[must_use]
+    pub const fn cwd(&self) -> Option<&'a WorkingDirectory> {
+        self.cwd
+    }
+    #[must_use]
+    pub const fn progress(&self) -> ProgressReport {
+        self.progress
+    }
+    #[must_use]
+    pub const fn semantic_prompt(&self) -> SemanticPromptState {
+        self.semantic_prompt
+    }
+    #[must_use]
+    pub fn hyperlink(&self, id: HyperlinkId) -> Option<&'a Hyperlink> {
+        self.hyperlinks.get(id)
+    }
+    #[must_use]
+    pub fn hyperlink_count(&self) -> usize {
+        self.hyperlinks.len()
     }
     #[must_use]
     pub const fn palette(&self) -> &'a [u32; 256] {

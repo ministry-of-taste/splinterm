@@ -134,7 +134,27 @@
         "answer_consent_offer",
         "claim_dojo_presentation",
         "clipboard_set",
-        "clipboard_query"
+        "clipboard_query",
+        "request_lair_access",
+        "resolve_launch_directory",
+        "read_graphical_focus",
+        "publish_graphical_focus",
+        "set_lair_retention",
+        "materialize_preset",
+        "terminate_lair",
+        "swap_splints",
+        "rotate_dojo",
+        "transpose_split",
+        "equalize_dojo",
+        "break_splint_to_dojo",
+        "join_splint_into_dojo",
+        "add_floating_splint",
+        "toggle_floating_splint",
+        "set_floating_splint_rect",
+        "close_floating_splint",
+        "jump_prompt",
+        "last_command_output",
+        "terminal_notification"
       ]
     },
     "peer": {

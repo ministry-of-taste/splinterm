@@ -4,7 +4,7 @@ use std::time::Instant;
 use super::super::{
     ActionId, App, CommandPaletteShortcutAction, Connection, ExitClass, KeyEvent, KeyboardHandler,
     KeymapPress, Keysym, Modifiers, PaneFocusAction, PaneTopologyAction, PasteTarget, QueueHandle,
-    RawModifiers, SessionPickerShortcutAction, TabShortcutAction, WaylandSurface, WindowCommand,
+    RawModifiers, SessionPickerShortcutAction, TabShortcutAction, WaylandSurface,
     WindowTopologyCommand, clipboard_chord, close_other_tabs_command,
     command_palette_shortcut_action, consume_detached_enter_press, font_zoom_action,
     key_repeat_reaches_phase, keymap_press_consumes_key, keymap_press_for, lair_lifecycle_command,
@@ -58,6 +58,7 @@ impl KeyboardHandler for App {
             self.input.terminal_keys.clear();
             self.input.prefix_state.clear();
             self.close_copy_mode();
+            self.close_quick_select();
             self.set_ime_focus(false);
             self.presentation.full_redraw = true;
             if self.panes.input_modes().focus_reporting && !self.modal.input_modal_open() {
@@ -103,6 +104,32 @@ impl KeyboardHandler for App {
                 .session_picker_consumed_keys
                 .insert(event.raw_code);
             self.handle_copy_mode_key(&event, queue_handle, serial);
+            if self.presentation.full_redraw
+                && let Err(error) = self.schedule_draw(queue_handle)
+            {
+                self.scheduling.fail(error);
+            }
+            return;
+        }
+        if self.modal.quick_select.is_some() {
+            self.modal
+                .session_picker_consumed_keys
+                .insert(event.raw_code);
+            self.handle_quick_select_key(&event, queue_handle, serial);
+            if self.presentation.full_redraw
+                && let Err(error) = self.schedule_draw(queue_handle)
+            {
+                self.scheduling.fail(error);
+            }
+            return;
+        }
+        if !self.modal.input_modal_open()
+            && self.modal.trusted_consent.is_none()
+            && self.handle_remote_reconnect_key(&event)
+        {
+            self.modal
+                .session_picker_consumed_keys
+                .insert(event.raw_code);
             if self.presentation.full_redraw
                 && let Err(error) = self.schedule_draw(queue_handle)
             {
@@ -241,84 +268,89 @@ impl KeyboardHandler for App {
             ]) {
                 return;
             }
-            let target =
-                match action {
-                    TabShortcutAction::Next => self
-                        .tab_state
-                        .tabs
-                        .next()
-                        .map(|dojo_id| WindowTopologyCommand::ActivateTab { dojo_id }),
-                    TabShortcutAction::Previous => self
-                        .tab_state
-                        .tabs
-                        .previous()
-                        .map(|dojo_id| WindowTopologyCommand::ActivateTab { dojo_id }),
-                    TabShortcutAction::NewDojo => match self.focused_cwd_source() {
-                        Ok(source_splint_id) => Some(WindowTopologyCommand::NewDojo {
+            let target = match action {
+                TabShortcutAction::Next => self.tab_state.tabs.next_key().map(|key| {
+                    WindowTopologyCommand::ActivateTab {
+                        dojo_id: key.dojo_id,
+                    }
+                    .with_endpoint(key.endpoint)
+                }),
+                TabShortcutAction::Previous => self.tab_state.tabs.previous_key().map(|key| {
+                    WindowTopologyCommand::ActivateTab {
+                        dojo_id: key.dojo_id,
+                    }
+                    .with_endpoint(key.endpoint)
+                }),
+                TabShortcutAction::NewDojo => match self.focused_cwd_source() {
+                    Ok(source_splint_id) => Some(
+                        WindowTopologyCommand::NewDojo {
                             lair_id: self.tab_state.active_identity.lair_id,
                             source_splint_id,
-                        }),
-                        Err(error) => {
-                            self.scheduling.fail(error);
-                            None
                         }
-                    },
-                    TabShortcutAction::Close => Some(WindowTopologyCommand::CloseTab {
+                        .with_endpoint(self.tab_state.active_endpoint.clone()),
+                    ),
+                    Err(error) => {
+                        self.scheduling.fail(error);
+                        None
+                    }
+                },
+                TabShortcutAction::Close => Some(
+                    WindowTopologyCommand::CloseTab {
                         dojo_id: self.tab_state.active_dojo_id(),
-                    }),
-                    TabShortcutAction::CloseOthers => {
-                        let retain_dojo_id = self.tab_state.active_dojo_id();
-                        let dojo_ids = self
-                            .tab_state
-                            .tabs
-                            .iter()
-                            .map(|tab| tab.dojo_id)
-                            .filter(|dojo_id| *dojo_id != retain_dojo_id)
-                            .collect::<Vec<_>>();
-                        close_other_tabs_command(retain_dojo_id, dojo_ids)
                     }
-                    TabShortcutAction::Select(index) => self.tab_state.tabs.at(index).map(|tab| {
-                        WindowTopologyCommand::ActivateTab {
-                            dojo_id: tab.dojo_id,
-                        }
-                    }),
-                    TabShortcutAction::Move(delta) => {
-                        if self.tab_state.tabs.move_active(delta) {
-                            self.presentation.full_redraw = true;
-                            if let Err(error) = self.schedule_draw(queue_handle) {
-                                self.scheduling.fail(error);
-                            }
-                        }
-                        return;
+                    .with_endpoint(self.tab_state.active_endpoint.clone()),
+                ),
+                TabShortcutAction::CloseOthers => {
+                    let retain_key = self.tab_state.active_tab_key();
+                    close_other_tabs_command(
+                        retain_key.dojo_id,
+                        self.tab_state.tabs.other_keys(&retain_key),
+                    )
+                    .map(|command| command.with_endpoint(retain_key.endpoint))
+                }
+                TabShortcutAction::Select(index) => self.tab_state.tabs.at(index).map(|tab| {
+                    WindowTopologyCommand::ActivateTab {
+                        dojo_id: tab.dojo_id,
                     }
-                    TabShortcutAction::Rename => {
-                        self.show_current_dojo_prompt(false);
+                    .with_endpoint(tab.endpoint.clone())
+                }),
+                TabShortcutAction::Move(delta) => {
+                    if self.tab_state.tabs.move_active(delta) {
+                        self.presentation.full_redraw = true;
                         if let Err(error) = self.schedule_draw(queue_handle) {
                             self.scheduling.fail(error);
                         }
-                        return;
                     }
-                    TabShortcutAction::Terminate => {
-                        self.show_current_dojo_prompt(true);
-                        if let Err(error) = self.schedule_draw(queue_handle) {
-                            self.scheduling.fail(error);
-                        }
-                        return;
+                    return;
+                }
+                TabShortcutAction::Rename => {
+                    self.show_current_dojo_prompt(false);
+                    if let Err(error) = self.schedule_draw(queue_handle) {
+                        self.scheduling.fail(error);
                     }
-                    TabShortcutAction::Choose => {
-                        self.modal.session_picker_requested = true;
-                        let command = WindowTopologyCommand::RequestSelector {
-                            kind: super::super::SelectorKind::Dojo,
-                            lair_id: self.tab_state.active_identity.lair_id,
-                        };
-                        if let Err(error) = self.send_topology_command(command) {
-                            self.modal.session_picker_requested = false;
-                            self.scheduling.fail(error);
-                        }
-                        return;
+                    return;
+                }
+                TabShortcutAction::Terminate => {
+                    self.show_current_dojo_prompt(true);
+                    if let Err(error) = self.schedule_draw(queue_handle) {
+                        self.scheduling.fail(error);
                     }
-                    TabShortcutAction::Consume => None,
-                };
+                    return;
+                }
+                TabShortcutAction::Choose => {
+                    self.modal.session_picker_requested = true;
+                    let command = WindowTopologyCommand::RequestSelector {
+                        kind: super::super::SelectorKind::Dojo,
+                        lair_id: self.tab_state.active_identity.lair_id,
+                    };
+                    if let Err(error) = self.send_topology_command(command) {
+                        self.modal.session_picker_requested = false;
+                        self.scheduling.fail(error);
+                    }
+                    return;
+                }
+                TabShortcutAction::Consume => None,
+            };
             if let Some(target) = target
                 && let Err(error) = self.send_topology_command(target)
             {
@@ -469,7 +501,9 @@ impl KeyboardHandler for App {
                 return;
             }
             Some(ActionId::SendPrefix) => {
-                self.send_command(WindowCommand::Input(vec![0]));
+                self.dispatch_keyboard_input(
+                    super::super::input::terminal_keys::KeyboardInput::Prefix,
+                );
                 return;
             }
             Some(ActionId::TogglePaneZoom) => {
@@ -492,6 +526,72 @@ impl KeyboardHandler for App {
                 }
                 return;
             }
+            Some(ActionId::ToggleSyncInput) => {
+                if self.toggle_sync_input()
+                    && let Err(error) = self.schedule_draw(queue_handle)
+                {
+                    self.scheduling.fail(error);
+                }
+                return;
+            }
+            Some(ActionId::QuickSelectHints) => {
+                if self.open_quick_select()
+                    && let Err(error) = self.schedule_draw(queue_handle)
+                {
+                    self.scheduling.fail(error);
+                }
+                return;
+            }
+            Some(ActionId::PreviousPrompt) => {
+                self.jump_prompt(splinterm_protocol::PromptJumpDirection::Previous);
+                return;
+            }
+            Some(ActionId::NextPrompt) => {
+                self.jump_prompt(splinterm_protocol::PromptJumpDirection::Next);
+                return;
+            }
+            Some(ActionId::CopyLastCommandOutput) => {
+                self.request_copy_last_command_output();
+                return;
+            }
+            Some(ActionId::EditScrollback) => {
+                if let Err(error) = self.open_scrollback_in_editor() {
+                    self.scheduling.fail(error);
+                }
+                return;
+            }
+            Some(ActionId::OpenRemoteTab) => {
+                if let Err(error) = self.open_remote_tab_chooser() {
+                    self.scheduling.fail(error);
+                } else if self.presentation.full_redraw
+                    && let Err(error) = self.schedule_draw(queue_handle)
+                {
+                    self.scheduling.fail(error);
+                }
+                return;
+            }
+            Some(
+                action @ (ActionId::SwapPanePrev
+                | ActionId::SwapPaneNext
+                | ActionId::RotateDojoForward
+                | ActionId::RotateDojoBackward
+                | ActionId::TransposeSplit
+                | ActionId::EqualizeDojo
+                | ActionId::BreakPaneToDojo
+                | ActionId::JoinPaneIntoDojo
+                | ActionId::ToggleScratchpad
+                | ActionId::NewFloatingPane
+                | ActionId::CloseFloatingPane),
+            ) => {
+                if let Err(error) = self.dispatch_layout_or_floating_action(action) {
+                    self.scheduling.fail(error);
+                } else if self.presentation.full_redraw
+                    && let Err(error) = self.schedule_draw(queue_handle)
+                {
+                    self.scheduling.fail(error);
+                }
+                return;
+            }
             _ => {}
         }
         if self.tab_state.topology_commands.is_some()
@@ -505,7 +605,7 @@ impl KeyboardHandler for App {
                         if !self.admit_split(target, axis) {
                             return;
                         }
-                        let pending = if self.input.optimistic_remote_splits {
+                        let pending = if self.uses_optimistic_remote_splits() {
                             match self.begin_pending_remote_split(target, axis) {
                                 Ok(Some(pending)) => {
                                     pending_started = true;
@@ -615,6 +715,9 @@ impl KeyboardHandler for App {
         }
         if self.modal.copy_mode.is_some() {
             self.handle_copy_mode_key(&event, queue_handle, serial);
+            return;
+        }
+        if self.modal.quick_select.is_some() {
             return;
         }
         if self.modal_repeat_consumed(event.keysym) {

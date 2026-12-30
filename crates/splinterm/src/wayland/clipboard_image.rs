@@ -243,7 +243,7 @@ impl super::App {
     pub(super) fn clipboard_image_target(&self) -> Result<FileDropTarget> {
         let pane = &self.panes.pane;
         ImageEligibility {
-            local: self.clipboard.local_endpoint,
+            local: self.tab_state.active_endpoint.is_local(),
             configured: self.clipboard.image_directory.is_some(),
             focused: self.input.keyboard_focused,
             obstructed: self.modal.input_modal_open()

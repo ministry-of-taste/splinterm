@@ -65,9 +65,9 @@
 //!   content. (Presenting the ticket as an automation client is refused too,
 //!   but that refusal is the authorization table's, for any automation
 //!   client; the `Hello` refusal is the stale-inode check.)
-//! * **No second handoff (D8).** The adopted daemon and the rollback daemon
-//!   refuse another `Execute` and say a restart comes first; their dry run
-//!   reports no rollback copy.
+//! * **Unverified synthetic prefix.** Neither adopted generation can
+//!   establish packaged rollback authority here. Its dry run reports no
+//!   rollback copy and it refuses another `Execute`.
 //! * **The rollback daemon refuses continuation claims.** It pins no client
 //!   snapshot, so a carried Window's claim gets no ticket (`NoSnapshot`).
 //!   No ticket ever exists there, so the case only sanity-checks that a
@@ -114,12 +114,12 @@
 //! client: a `splinterm` copy at the private prefix would satisfy
 //! trusted-UI matching, but
 //!
-//! * plain `cargo test` builds are unpackaged (zero source commit), so the
-//!   report names `NotPackaged` and `Execute` is refused before the gate,
+//! * plain `cargo test` builds are unpackaged (zero source commit), and even
+//!   a package's `check()` build runs this test from a synthetic temporary
+//!   prefix outside `/usr/bin` and `/nix/store`, so both fresh and adopted
+//!   reports name `NotPackaged` and `Execute` is refused before the gate,
 //!   although live handoff itself is enabled (the binary's
-//!   `live_handoff_support`, Plan 0061 M3.11b). A package's `check()` builds
-//!   them with its provenance, where the D8 refusal names
-//!   `RollbackUnavailable`. No seam overrides either refusal;
+//!   `live_handoff_support`, Plan 0061 M3.11b). No seam overrides that refusal;
 //! * the running daemon retains rollback authority, and finds the forward
 //!   pair's package record, only beside `/usr/bin` or a `/nix/store` output
 //!   (`package_provenance_path`), never at a private prefix, and a package
@@ -199,9 +199,8 @@ use splinterm_core::{
 };
 use splinterm_protocol::{
     ClientFrame, ClientRole, ControlMode, DaemonHandoffMode, ErrorCode, HandoffBlockingReason,
-    HandoffBuildProvenance, LaunchParameters, MAX_FRAME_BYTES, MAX_IMAGE_BYTES_PER_DAEMON,
-    PROTOCOL_VERSION, ProtocolError, Request, Response, ServerFrame, TerminalSnapshot,
-    encode_frame,
+    LaunchParameters, MAX_FRAME_BYTES, MAX_IMAGE_BYTES_PER_DAEMON, PROTOCOL_VERSION, ProtocolError,
+    Request, Response, ServerFrame, TerminalSnapshot, encode_frame,
     handoff_outcome::{HandoffOutcome, HandoffOutcomeKind},
     image_content_socket_path,
 };
@@ -2034,6 +2033,7 @@ impl Client {
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 16,
+                omit_images: false,
             })
             .await
         else {
@@ -2058,6 +2058,7 @@ impl Client {
                 splint_id,
                 incarnation: Some(incarnation),
                 scrollback_rows: 64,
+                omit_images: false,
             })
             .await
         else {
@@ -2332,7 +2333,7 @@ fn adopt_case() {
         }
     );
     assert_window_restored_its_controller(&mut stage, &directory);
-    // Plan 0061 D8: the adopted daemon serves on, but hands off no further.
+    // Without a packaged prefix, the adopted daemon serves on and refuses another handoff.
     assert_refuses_another_handoff(&directory, record.source_daemon_generation + 1, &[]);
     assert_same_pid_serves(&mut stage, &directory, pid);
 
@@ -2560,10 +2561,8 @@ fn assert_stale_client_refused(stage: &mut Stage, directory: &TestDirectory) {
     fs::write(directory.0.join(STALE_CHECKED), b"").unwrap();
 }
 
-/// Plan 0061 D8: a daemon started by a live handoff refuses another. Over
-/// trusted UI from the installed client, the dry run reports no rollback
-/// copy and `Execute` is refused, saying a restart comes first. `first`
-/// requests run before those two on the same connection.
+/// This synthetic installation has no trusted package record. Verify the
+/// dry run and refusal through the installed client after any `first` requests.
 fn assert_refuses_another_handoff(
     directory: &TestDirectory,
     daemon_generation: u64,
@@ -2601,26 +2600,21 @@ fn assert_refuses_another_handoff(
     };
     assert_eq!(report.daemon_generation, daemon_generation);
     assert!(!report.rollback_available, "{report:?}");
-    // A plain `cargo test` build is unpackaged, so its rollback reason is
-    // `NotPackaged`. A package's own `check()` builds the tests with its
-    // provenance (`build-local-package.sh` sets `local-committed-head`), so
-    // there the spent authority itself is the reason.
-    let expected = if report.build.provenance == HandoffBuildProvenance::Unpackaged {
-        HandoffBlockingReason::NotPackaged
-    } else {
-        HandoffBlockingReason::RollbackUnavailable
-    };
+    // This test runs from a synthetic temporary prefix outside `/usr/bin` and
+    // `/nix/store`, so both plain `cargo test` builds and a package's `check()`
+    // build (`local-committed-head` / `release-candidate`) classify the adopted
+    // prefix as `NotPackaged`.
+    let expected = HandoffBlockingReason::NotPackaged;
     assert!(report.blocking_reasons.contains(&expected), "{report:?}");
     let Some(ServerFrame::Error { error, .. }) = &answers[answers.len() - 1] else {
         panic!("Execute was not refused: {answers:?}");
     };
     assert_eq!(error.code, ErrorCode::HandoffUnavailable, "{error:?}");
     assert!(
-        error
-            .message
-            .contains("another live upgrade needs a daemon restart first"),
+        error.handoff_blocking_reasons.contains(&expected),
         "{error:?}"
     );
+    assert_eq!(error.message, "daemon handoff is unavailable", "{error:?}");
     answers
 }
 
@@ -3102,15 +3096,15 @@ fn rollback_dropped_window_case() {
     assert_no_checkpoint_artifact(&directory);
 }
 
-/// Plan 0061 M3.17: the rollback daemon refuses continuation claims and,
-/// like the adopted daemon, a second handoff (D8). The forward candidate
+/// Plan 0061 M3.17: the rollback daemon refuses continuation claims and
+/// cannot verify this synthetic prefix for another handoff. The forward candidate
 /// fails at startup with the forward client still installed, so the
 /// rollback daemon trusts that installed client. The carried Window reads
 /// `RolledBack` and claims anyway: the rollback daemon pins no snapshot, so
 /// it sends no ticket (`NoSnapshot`) and closes the channel. That refusal is
 /// the proof. No ticket exists in a rollback generation, so the redemption
 /// below presents a made-up all-zero ticket and only sanity-checks that it
-/// is invalid. `Execute` is refused until a restart.
+/// is invalid. `Execute` is refused without verified rollback authority.
 fn rollback_refuses_claims_case() {
     let directory = TestDirectory::new();
     let mut stage = Stage::launch(

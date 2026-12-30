@@ -96,6 +96,7 @@ fn record_for(lair: &Lair, generation: u64) -> WindowResumeRecord {
                 lair_id: lair.id,
                 dojo_id: dojo.id,
                 focus: Some(dojo.default_focus),
+                endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
             })
             .collect(),
         app_id: None,
@@ -615,6 +616,7 @@ fn stand_in_window(stage: &str) {
                 lair_id: lair.id,
                 dojo_id: dojo.id,
                 focus: Some(dojo.default_focus),
+                endpoint: splinterm_protocol::window_resume::WindowResumeEndpoint::Local,
             })
             .collect(),
         active: 0,

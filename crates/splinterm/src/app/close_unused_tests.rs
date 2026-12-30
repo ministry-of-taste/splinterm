@@ -100,8 +100,10 @@ fn managed_tab(pane_tasks: HashMap<SplintId, PaneTask>) -> DojoTab<ManagedDojo> 
                 dojo_name: dojo.name.clone(),
             },
             root: dojo.root.clone(),
+            floating: Vec::new(),
             pending_focus: None,
             pane_tasks,
+            floating_pane_tasks: HashMap::new(),
         },
     )
 }

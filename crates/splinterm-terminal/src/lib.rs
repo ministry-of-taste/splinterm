@@ -15,9 +15,11 @@ mod coord;
 mod cursor;
 mod event;
 mod grid;
+mod hyperlink;
 mod image;
 mod mode;
 mod row;
+mod semantic;
 mod snapshot;
 mod terminal;
 mod update;
@@ -33,6 +35,10 @@ pub use event::{
     osc52_reply,
 };
 pub use grid::{Grid, ScrollDirection, ScrollResult};
+pub use hyperlink::{
+    Hyperlink, HyperlinkId, OSC8_MAX_ENTRIES, OSC8_MAX_ID_BYTES, OSC8_MAX_PARAMS_BYTES,
+    OSC8_MAX_URI_BYTES,
+};
 pub use image::{
     CellExtent, DEFAULT_KITTY_UPLOAD_BYTES_PER_DAEMON, ImageAlphaMode, ImageContent,
     ImageContentId, ImageContentMetadata, ImageErasePolicy, ImageError, ImageLimits, ImageMetrics,
@@ -43,15 +49,22 @@ pub use image::{
 };
 pub use mode::{ActiveScreen, MouseTracking, TerminalModes};
 pub use row::Row;
+pub use semantic::{
+    CommandOutputSpan, NOTIFICATION_MAX_BODY_BYTES, NOTIFICATION_MAX_TITLE_BYTES, OSC7_MAX_BYTES,
+    OSC7_MAX_HOST_BYTES, ProgressReport, ProgressState, SemanticPromptEvent, SemanticPromptMark,
+    SemanticPromptState, SemanticPromptZone, TerminalNotification, WorkingDirectory,
+};
 pub use snapshot::{
     CellAttributesSnapshot, CellSnapshot, CellSnapshotContent, CursorSnapshot, Dimensions,
-    RowSnapshot, ScrollbackPage, ScrollbackSnapshot, SearchFrom, SearchMatch, SearchPage,
-    SnapshotRequest, TerminalSnapshot,
+    MAX_SEARCH_PREVIEW_BYTES, MAX_SEARCH_QUERY_BYTES, MAX_SEARCH_REGEX_SIZE_BYTES,
+    MAX_SEARCH_RESULTS, RowSnapshot, ScrollbackPage, ScrollbackSnapshot, SearchError, SearchFrom,
+    SearchMatch, SearchMode, SearchPage, SnapshotRequest, TerminalSnapshot,
 };
 pub use terminal::{
-    CheckpointError, MAX_IMAGE_STATE_CHECKPOINT_BYTES, MAX_TERMINAL_CHECKPOINT_BYTES,
+    CHECKPOINT_SCHEMA_MAX, CHECKPOINT_SCHEMA_MIN, CheckpointError,
+    MAX_IMAGE_STATE_CHECKPOINT_BYTES, MAX_TERMINAL_CHECKPOINT_BYTES,
     MAX_TERMINAL_STATE_CHECKPOINT_BYTES, TERMINAL_CHECKPOINT_SCHEMA_V1,
-    TERMINAL_CHECKPOINT_SCHEMA_V2, Terminal,
+    TERMINAL_CHECKPOINT_SCHEMA_V2, TERMINAL_CHECKPOINT_SCHEMA_V3, Terminal,
 };
 pub(crate) use update::ChangeSet;
 pub use update::{

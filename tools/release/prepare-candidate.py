@@ -20,6 +20,7 @@ REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 CI_RUN_URL = re.compile(r"https://github\.com/([^/]+/[^/]+)/actions/runs/([1-9][0-9]*)")
 SCHEMA = 1
+SUPPORTED_ARCHITECTURES = ("x86_64", "aarch64")
 
 
 def run(arguments: list[str], *, cwd: Path = ROOT) -> str:
@@ -302,8 +303,12 @@ def assemble(arguments: argparse.Namespace) -> dict[str, Any]:
         shutil.rmtree(output)
     output.mkdir(parents=True)
 
-    main_name = f"splinterm-{commit}-x86_64.pkg.tar.zst"
-    mcp_name = f"splinterm-mcp-{commit}-x86_64.pkg.tar.zst"
+    architecture = getattr(arguments, "architecture", "x86_64")
+    if architecture not in SUPPORTED_ARCHITECTURES:
+        raise ValueError(f"candidate architecture is unsupported: {architecture}")
+
+    main_name = f"splinterm-{commit}-{architecture}.pkg.tar.zst"
+    mcp_name = f"splinterm-mcp-{commit}-{architecture}.pkg.tar.zst"
     main_package = output / main_name
     mcp_package = output / mcp_name
     shutil.copy2(arguments.splinterm, main_package)
@@ -328,6 +333,7 @@ def assemble(arguments: argparse.Namespace) -> dict[str, Any]:
     binary_pkgbuild = binary_recipe / "PKGBUILD"
     binary_text = binary_pkgbuild.read_text(encoding="utf-8")
     binary_text = replace_assignment(binary_text, "_commit", commit)
+    binary_text = replace_assignment(binary_text, "arch", f"('{architecture}')")
     binary_text = validate_binary_release_urls(binary_text, arguments.version)
     binary_text = replace_checksums(
         binary_text, [sha256(main_package), sha256(mcp_package)]
@@ -360,7 +366,7 @@ def assemble(arguments: argparse.Namespace) -> dict[str, Any]:
         "version": arguments.version,
         "package_version": package_version,
         "tag": tag,
-        "architecture": "x86_64",
+        "architecture": architecture,
         "previous_version_tag": previous_version_tag,
         "workflow_run": arguments.workflow_run,
         "ci": ci_attestation,
@@ -390,6 +396,9 @@ def parser() -> argparse.ArgumentParser:
     create.add_argument("--ci-attestation", type=Path, required=True)
     create.add_argument("--splinterm", type=Path, required=True)
     create.add_argument("--splinterm-mcp", type=Path, required=True)
+    create.add_argument(
+        "--architecture", default="x86_64", choices=SUPPORTED_ARCHITECTURES
+    )
     create.add_argument("--output", type=Path, required=True)
     return result
 

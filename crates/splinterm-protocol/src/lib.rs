@@ -3,9 +3,11 @@
 //! Terminal DTOs in this crate are intentionally distinct from the borrowed
 //! `splinterm-terminal` and daemon runtime representations.
 
+mod compatibility;
 pub mod handoff_continuation;
 pub mod handoff_outcome;
 pub mod handoff_prepare;
+pub mod osc;
 pub mod perf_trace;
 pub mod window_resume;
 
@@ -14,11 +16,64 @@ use std::path::{Path, PathBuf};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize};
 use splinterm_core::{
-    Axis, DojoId, Lair, LairId, LairRetention, Splint, SplintId, SplitRatio, SplitSide, Topology,
-    TopologyRevision,
+    Axis, DojoId, FloatingRect, FloatingSplint, Lair, LairId, LairRetention,
+    MAX_FLOATING_SPLINTS_PER_DOJO, MAX_SPLINTS_PER_DOJO, RotateDirection, Splint, SplintId,
+    SplitRatio, SplitSide, Topology, TopologyRevision,
 };
 
-pub const PROTOCOL_VERSION: u16 = 51;
+pub use osc::{
+    CommandOutputSpan, MAX_HYPERLINK_ID_BYTES, MAX_HYPERLINK_URI_BYTES,
+    MAX_HYPERLINKS_PER_SNAPSHOT, MAX_OSC7_CWD_BYTES, MAX_OSC7_HOST_BYTES,
+    MAX_TERMINAL_NOTIFICATION_BODY_BYTES, MAX_TERMINAL_NOTIFICATION_TITLE_BYTES,
+    PromptJumpDirection, SemanticPromptEvent, SemanticPromptMark, SemanticPromptState,
+    SemanticPromptZone, TerminalHyperlink, TerminalHyperlinkRun, TerminalNotification,
+    TerminalProgress, TerminalProgressState, TerminalWorkingDirectory,
+    command_output_span_for_prompt, last_command_output_span, next_prompt_row, previous_prompt_row,
+    prompt_row_ids, sanitize_terminal_notification, validate_hyperlink_table,
+    validate_row_osc_metadata,
+};
+
+/// Lowest private wire protocol version compatible with this build for live
+/// handoff and rolling client/daemon negotiation.
+pub const MIN_COMPATIBLE_PROTOCOL_VERSION: u16 = 51;
+/// Current private wire protocol version spoken by this build.
+pub const PROTOCOL_VERSION: u16 = 52;
+
+/// Returns the inclusive private wire protocol version range supported by this build.
+#[must_use]
+pub const fn supported_protocol_range() -> HandoffVersionRange {
+    HandoffVersionRange {
+        minimum: MIN_COMPATIBLE_PROTOCOL_VERSION,
+        maximum: PROTOCOL_VERSION,
+    }
+}
+
+/// Returns whether `version` lies within [`MIN_COMPATIBLE_PROTOCOL_VERSION`]..=[`PROTOCOL_VERSION`].
+#[must_use]
+pub const fn protocol_version_supported(version: u16) -> bool {
+    version >= MIN_COMPATIBLE_PROTOCOL_VERSION && version <= PROTOCOL_VERSION
+}
+
+/// Negotiates the highest common wire protocol version between a client's
+/// advertised range and a server's supported range, or `None` when either
+/// range is invalid or the two ranges do not overlap.
+#[must_use]
+pub const fn negotiate_protocol_version(
+    client_min: u16,
+    client_max: u16,
+    server_min: u16,
+    server_max: u16,
+) -> Option<u16> {
+    let client = HandoffVersionRange {
+        minimum: client_min,
+        maximum: client_max,
+    };
+    let server = HandoffVersionRange {
+        minimum: server_min,
+        maximum: server_max,
+    };
+    client.highest_common(server)
+}
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TERMINAL_TRANSACTION_CHUNK_BYTES: usize = 8 * 1024 * 1024;
@@ -49,7 +104,19 @@ pub const MAX_COLUMNS: u16 = 480;
 pub const MAX_ROWS: u16 = 128;
 pub const MAX_GRID_CELLS: usize = MAX_COLUMNS as usize * MAX_ROWS as usize;
 pub const MAX_OUTSTANDING_REQUESTS: usize = 1;
+/// Baseline per-connection subscription cap (used by automation clients and v51 peers).
 pub const MAX_SUBSCRIPTIONS: usize = 4;
+/// Pooled per-connection subscription cap for trusted local and remote interactive Windows.
+pub const MAX_POOLED_SUBSCRIPTIONS: usize = 256;
+
+/// Returns the daemon subscription limit for `role`.
+#[must_use]
+pub const fn max_subscriptions_for_role(role: ClientRole) -> usize {
+    match role {
+        ClientRole::TrustedUi | ClientRole::RemoteInteractive => MAX_POOLED_SUBSCRIPTIONS,
+        ClientRole::Automation => MAX_SUBSCRIPTIONS,
+    }
+}
 pub const MAX_UPDATE_ROW_PATCHES: usize = MAX_ROWS as usize;
 pub const MAX_UPDATE_SCROLLS: usize = MAX_ROWS as usize;
 pub const MAX_CONSENT_FRAME_BYTES: usize = 16 * 1024;
@@ -401,12 +468,18 @@ pub struct ImageServerCapabilities {
     pub maximum_transfers_per_daemon: usize,
 }
 
-impl Default for ImageServerCapabilities {
-    fn default() -> Self {
-        Self {
+impl ImageServerCapabilities {
+    /// Returns the role-appropriate image transfer capabilities.
+    ///
+    /// - `TrustedUi`: `BinaryChunks` and (on Linux) `SealedMemfd`.
+    /// - `RemoteInteractive`: `BinaryChunks` only (never `SealedMemfd`).
+    /// - `Automation`: no image content transport.
+    #[must_use]
+    pub const fn for_role(role: ClientRole) -> Self {
+        let base = Self {
             metadata_version: 1,
-            binary_chunks: true,
-            sealed_memfd: cfg!(target_os = "linux"),
+            binary_chunks: false,
+            sealed_memfd: false,
             maximum_content_bytes: MAX_IMAGE_CONTENT_BYTES,
             maximum_bytes_per_splint: MAX_IMAGE_BYTES_PER_SPLINT,
             maximum_bytes_per_daemon: MAX_IMAGE_BYTES_PER_DAEMON,
@@ -418,7 +491,26 @@ impl Default for ImageServerCapabilities {
             maximum_chunk_window: MAX_IMAGE_CHUNK_WINDOW,
             maximum_transfers_per_splint: MAX_IMAGE_TRANSFERS_PER_SPLINT,
             maximum_transfers_per_daemon: MAX_IMAGE_TRANSFERS_PER_DAEMON,
+        };
+        match role {
+            ClientRole::TrustedUi => Self {
+                binary_chunks: true,
+                sealed_memfd: cfg!(target_os = "linux"),
+                ..base
+            },
+            ClientRole::RemoteInteractive => Self {
+                binary_chunks: true,
+                sealed_memfd: false,
+                ..base
+            },
+            ClientRole::Automation => base,
         }
+    }
+}
+
+impl Default for ImageServerCapabilities {
+    fn default() -> Self {
+        Self::for_role(ClientRole::TrustedUi)
     }
 }
 
@@ -450,12 +542,29 @@ impl Default for ServerLimits {
 }
 
 impl ServerLimits {
-    /// Validates the exact-version terminal transport envelope before a client
-    /// uses any advertised dimensions or frame budget.
+    /// Returns protocol v52 limits scoped to `role` (pooled subscriptions and
+    /// `BinaryChunks`-only image capability for `RemoteInteractive`).
+    #[must_use]
+    pub const fn for_role(role: ClientRole) -> Self {
+        Self {
+            maximum_frame_bytes: MAX_FRAME_BYTES,
+            maximum_input_bytes: MAX_INPUT_BYTES,
+            maximum_columns: MAX_COLUMNS,
+            maximum_rows: MAX_ROWS,
+            maximum_outstanding_requests: MAX_OUTSTANDING_REQUESTS,
+            maximum_subscriptions: max_subscriptions_for_role(role),
+            maximum_snapshot_scrollback_rows: MAX_SNAPSHOT_SCROLLBACK_ROWS,
+            image: ImageServerCapabilities::for_role(role),
+        }
+    }
+
+    /// Validates the terminal transport envelope before a client uses any
+    /// advertised dimensions, subscription cap, or frame budget.
     ///
     /// # Errors
-    /// Returns `InvalidArgument` when the fixed frame limit, input limit, or
-    /// endpoint-local grid bounds are outside the protocol's absolute envelope.
+    /// Returns `InvalidArgument` when the fixed frame limit, input limit,
+    /// subscription cap, or endpoint-local grid bounds are outside the
+    /// protocol's absolute envelope.
     pub fn validate_terminal_transport(self) -> Result<(), ProtocolError> {
         if self.maximum_frame_bytes != MAX_FRAME_BYTES {
             return Err(ProtocolError::new(
@@ -477,11 +586,17 @@ impl ServerLimits {
                 "server terminal dimensions exceed protocol limits",
             ));
         }
+        if !(1..=MAX_POOLED_SUBSCRIPTIONS).contains(&self.maximum_subscriptions) {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "server subscription limit is outside the protocol envelope",
+            ));
+        }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutomationLaunch {
     pub cwd: Option<PathBuf>,
     /// Direct executable plus argv. Empty runs the daemon-owned default shell
@@ -538,6 +653,38 @@ pub enum MutationPreflight {
     },
     SetDojoDefaultFocus {
         dojo_id: DojoId,
+        splint_id: SplintId,
+    },
+    SwapSplints {
+        first_splint_id: SplintId,
+        second_splint_id: SplintId,
+    },
+    RotateDojo {
+        dojo_id: DojoId,
+    },
+    TransposeSplit {
+        splint_id: SplintId,
+    },
+    EqualizeDojo {
+        dojo_id: DojoId,
+    },
+    BreakSplintToDojo {
+        splint_id: SplintId,
+    },
+    JoinSplintIntoDojo {
+        source_splint_id: SplintId,
+        target_splint_id: SplintId,
+    },
+    AddFloatingSplint {
+        dojo_id: DojoId,
+    },
+    ToggleFloatingSplint {
+        splint_id: SplintId,
+    },
+    SetFloatingSplintRect {
+        splint_id: SplintId,
+    },
+    CloseFloatingSplint {
         splint_id: SplintId,
     },
 }
@@ -663,6 +810,44 @@ impl LaunchDirectory {
 fn bounded_path(path: &std::path::Path) -> bool {
     let bytes = path.as_os_str().as_encoded_bytes();
     !bytes.is_empty() && !bytes.contains(&0) && bytes.len() <= MAX_CWD_BYTES
+}
+
+/// How a scrollback search query is interpreted.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchMode {
+    #[default]
+    Literal,
+    Regex,
+}
+
+impl SearchMode {
+    #[allow(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde skip predicate receives a reference"
+    )]
+    #[must_use]
+    pub const fn is_literal(&self) -> bool {
+        matches!(self, Self::Literal)
+    }
+}
+
+/// Floating Splint visibility and normalized bounds summary carried additively
+/// on single-Splint inspection responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloatingSplintMetadata {
+    pub visible: bool,
+    pub rect: FloatingRect,
+}
+
+impl From<&FloatingSplint> for FloatingSplintMetadata {
+    fn from(entry: &FloatingSplint) -> Self {
+        Self {
+            visible: entry.visible,
+            rect: entry.rect,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -943,11 +1128,113 @@ pub enum Request {
         expected_topology_revision: TopologyRevision,
         splint_id: SplintId,
     },
+    /// Swaps two distinct tiled Splints within the same Dojo, preserving IDs
+    /// and process state.
+    SwapSplints {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_first_incarnation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_second_incarnation: Option<u64>,
+        expected_topology_revision: TopologyRevision,
+        first_splint_id: SplintId,
+        second_splint_id: SplintId,
+    },
+    /// Rotates tiled leaf Splints within one Dojo in pre-order.
+    RotateDojo {
+        expected_topology_revision: TopologyRevision,
+        dojo_id: DojoId,
+        direction: RotateDirection,
+    },
+    /// Flips the split axis (`Horizontal` <-> `Vertical`) of `target_splint_id`'s
+    /// immediate parent split.
+    TransposeSplit {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
+        expected_topology_revision: TopologyRevision,
+        target_splint_id: SplintId,
+    },
+    /// Proportionally rebalances split ratios across one Dojo's tiled tree.
+    EqualizeDojo {
+        expected_topology_revision: TopologyRevision,
+        dojo_id: DojoId,
+    },
+    /// Moves one tiled Splint out of its Dojo into a new Dojo in the same Lair,
+    /// preserving its exact `SplintId`, incarnation, and PTY.
+    BreakSplintToDojo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
+        expected_topology_revision: TopologyRevision,
+        splint_id: SplintId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dojo_name: Option<String>,
+    },
+    /// Moves a tiled Splint (`source_splint_id`) into the Dojo containing
+    /// `target_splint_id` (within the same Lair) by splitting `target_splint_id`.
+    JoinSplintIntoDojo {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_target_incarnation: Option<u64>,
+        expected_topology_revision: TopologyRevision,
+        source_splint_id: SplintId,
+        target_splint_id: SplintId,
+        axis: Axis,
+        side: SplitSide,
+        ratio: SplitRatio,
+    },
+    /// Launches a bounded floating / scratchpad Splint attached to `dojo_id`.
+    AddFloatingSplint {
+        expected_topology_revision: TopologyRevision,
+        dojo_id: DojoId,
+        visible: bool,
+        rect: FloatingRect,
+        launch: LaunchParameters,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Launches a floating Splint using daemon-resolved defaults (`owner_home`,
+    /// shell, and scrollback) when omitted by automation or remote interactive
+    /// callers.
+    AddFloatingSplintAutomation {
+        expected_topology_revision: TopologyRevision,
+        dojo_id: DojoId,
+        visible: bool,
+        rect: FloatingRect,
+        #[serde(default)]
+        launch: AutomationLaunch,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+    },
+    /// Toggles visibility of a floating Splint without stopping its PTY.
+    ToggleFloatingSplint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
+        expected_topology_revision: TopologyRevision,
+        splint_id: SplintId,
+    },
+    /// Updates a floating Splint's normalized bounding rectangle (`0..=1000`).
+    SetFloatingSplintRect {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
+        expected_topology_revision: TopologyRevision,
+        splint_id: SplintId,
+        rect: FloatingRect,
+    },
+    /// Removes an exited floating Splint from its owning Dojo.
+    CloseFloatingSplint {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
+        expected_topology_revision: TopologyRevision,
+        splint_id: SplintId,
+    },
     Attach {
         splint_id: SplintId,
         /// Exact incarnation, or `None` to bind the current incarnation before authorization.
         incarnation: Option<u64>,
         scrollback_rows: usize,
+        /// Request text-only snapshots and updates even when image transfer is available.
+        #[serde(default, skip_serializing_if = "bool_is_false")]
+        omit_images: bool,
     },
     RequestImageContent {
         request: ImageContentRequest,
@@ -972,6 +1259,8 @@ pub enum Request {
         incarnation: Option<u64>,
         query: String,
         case_sensitive: bool,
+        #[serde(default, skip_serializing_if = "SearchMode::is_literal")]
+        mode: SearchMode,
         max_results: usize,
     },
     SearchScrollback {
@@ -981,8 +1270,27 @@ pub enum Request {
         history_generation: u64,
         query: String,
         case_sensitive: bool,
+        #[serde(default, skip_serializing_if = "SearchMode::is_literal")]
+        mode: SearchMode,
         cursor: Option<String>,
         max_results: usize,
+    },
+    /// Locates the previous or next retained `OSC 133;A` prompt row relative
+    /// to `from_row_id` (or the current cursor row when `None`).
+    JumpPrompt {
+        splint_id: SplintId,
+        incarnation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_row_id: Option<u64>,
+        direction: PromptJumpDirection,
+    },
+    /// Locates the retained `OSC 133` output row span for the most recent
+    /// command (or the command started at `prompt_row_id`).
+    LastCommandOutput {
+        splint_id: SplintId,
+        incarnation: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt_row_id: Option<u64>,
     },
     AcquireControl {
         splint_id: SplintId,
@@ -1462,6 +1770,10 @@ pub enum DaemonHandoffMode {
     Execute,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "Response::Attached carries TerminalSnapshot inline to preserve the existing wire DTO shape"
+)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Response {
@@ -1498,6 +1810,19 @@ pub enum Response {
     TopologyCommitted {
         topology_revision: TopologyRevision,
     },
+    /// Result of [`Request::BreakSplintToDojo`]: the newly created Dojo and
+    /// preserved Splint identity.
+    SplintBrokenToDojo {
+        dojo_id: DojoId,
+        splint_id: SplintId,
+        topology_revision: TopologyRevision,
+    },
+    /// Result of [`Request::ToggleFloatingSplint`]: the Splint's new visibility.
+    FloatingSplintToggled {
+        splint_id: SplintId,
+        visible: bool,
+        topology_revision: TopologyRevision,
+    },
     RestoreCompleted {
         topology_revision: TopologyRevision,
         results: Vec<RestoreLeafResult>,
@@ -1517,6 +1842,9 @@ pub enum Response {
         runtime: SplintRuntimeSummary,
         /// Point-in-time launch default resolved on the owning daemon, not durable topology.
         resolved_cwd: Option<PathBuf>,
+        /// Present only when this Splint is floating within its Dojo.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        floating: Option<FloatingSplintMetadata>,
     },
     LaunchDirectoryResolved {
         source_splint_id: SplintId,
@@ -1629,6 +1957,18 @@ pub enum Response {
         provenance: TerminalProvenance,
         current_revision: u64,
         history_generation: u64,
+    },
+    /// Result of [`Request::JumpPrompt`]: the matching retained `OSC 133;A`
+    /// prompt row ID, or `None` when none exists in that direction.
+    PromptJump {
+        provenance: TerminalProvenance,
+        row_id: Option<u64>,
+    },
+    /// Result of [`Request::LastCommandOutput`]: the bounded retained row span
+    /// of the command output, or `None` when no output span is retained.
+    CommandOutput {
+        provenance: TerminalProvenance,
+        span: Option<CommandOutputSpan>,
     },
     ControlGranted {
         controller_id: u64,
@@ -1834,6 +2174,18 @@ pub enum SubscriptionEvent {
         query_id: u64,
         selection: ClipboardSelection,
     },
+    /// OSC 133 semantic prompt lifecycle mark emitted on a terminal subscription.
+    SemanticPrompt {
+        mark: SemanticPromptEvent,
+        row_id: u64,
+    },
+    /// Bounded, sanitized, display-only desktop notification emitted by a
+    /// program via OSC 9, 99, or 777. Display text only; never authority.
+    TerminalNotification {
+        splint_id: SplintId,
+        incarnation: u64,
+        notification: TerminalNotification,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1956,6 +2308,16 @@ pub enum TopologyChangeKind {
     DojoRenamed,
     DojoDefaultFocusChanged,
     SplintRenamed,
+    SplintsSwapped,
+    DojoRotated,
+    SplitTransposed,
+    DojoEqualized,
+    SplintBrokenToDojo,
+    SplintJoinedIntoDojo,
+    FloatingSplintAdded,
+    FloatingSplintToggled,
+    FloatingSplintRectChanged,
+    FloatingSplintClosed,
     RuntimeChanged,
 }
 
@@ -2311,20 +2673,50 @@ pub struct DojoPresentationOffer {
 }
 
 impl TopologySnapshot {
-    /// Validates topology/runtime identity correlation.
+    /// Returns the floating Splints owned by `dojo_id` in z-order.
+    #[must_use]
+    pub fn floating_splints(&self, dojo_id: DojoId) -> &[FloatingSplint] {
+        self.topology.floating_splints(dojo_id)
+    }
+
+    /// Finds one floating Splint by ID and returns its owning Dojo ID and entry.
+    #[must_use]
+    pub fn find_floating_splint(&self, id: SplintId) -> Option<(DojoId, &FloatingSplint)> {
+        self.topology.find_floating_splint(id)
+    }
+
+    /// Returns additive floating metadata for `id`, or `None` for tiled/unknown Splints.
+    #[must_use]
+    pub fn floating_metadata(&self, id: SplintId) -> Option<FloatingSplintMetadata> {
+        self.topology
+            .find_floating_splint(id)
+            .map(|(_, entry)| FloatingSplintMetadata::from(entry))
+    }
+
+    /// Validates topology/runtime identity correlation (across both tiled and
+    /// floating Splints), floating bounds, and presentation offers.
     ///
     /// # Errors
     ///
     /// Returns `InvalidArgument` for duplicate, stale, or unreachable runtime
-    /// entries, or for too many, duplicate, or misplaced presentation offers.
+    /// entries, excessive floating Splints, or too many, duplicate, or
+    /// misplaced presentation offers.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         let mut identities = std::collections::HashSet::new();
-        let runtime_count = self
-            .topology
-            .lairs()
-            .flat_map(|lair| &lair.dojos)
-            .map(|dojo| dojo.root.splint_count())
-            .sum::<usize>();
+        let mut runtime_count = 0_usize;
+        for dojo in self.topology.lairs().flat_map(|lair| &lair.dojos) {
+            let tiled = dojo.root.splint_count();
+            let floating = self.topology.floating_splints(dojo.id).len();
+            if floating > MAX_FLOATING_SPLINTS_PER_DOJO || tiled + floating > MAX_SPLINTS_PER_DOJO {
+                return Err(ProtocolError::new(
+                    ErrorCode::InvalidArgument,
+                    "topology floating Splint count exceeds limits",
+                ));
+            }
+            runtime_count = runtime_count.checked_add(tiled + floating).ok_or_else(|| {
+                ProtocolError::new(ErrorCode::InvalidArgument, "topology Splint count overflow")
+            })?;
+        }
         let valid = self.revision == self.topology.revision()
             && runtime_count == self.runtimes.len()
             && self.runtimes.iter().all(|runtime| {
@@ -2824,6 +3216,20 @@ pub enum AuditOperation {
     /// Plan 0074 M2: a program asked for a selection through OSC 52, and a
     /// Window's answer to it. Never the contents or the selection.
     ClipboardQuery,
+    SwapSplints,
+    RotateDojo,
+    TransposeSplit,
+    EqualizeDojo,
+    BreakSplintToDojo,
+    JoinSplintIntoDojo,
+    AddFloatingSplint,
+    ToggleFloatingSplint,
+    SetFloatingSplintRect,
+    CloseFloatingSplint,
+    JumpPrompt,
+    LastCommandOutput,
+    /// Body-free audit record for a display-only terminal notification (OSC 9/99/777).
+    TerminalNotification,
 }
 
 impl AuditOperation {
@@ -2885,6 +3291,19 @@ impl AuditOperation {
             Self::ClaimDojoPresentation => "claim_dojo_presentation",
             Self::ClipboardSet => "clipboard_set",
             Self::ClipboardQuery => "clipboard_query",
+            Self::SwapSplints => "swap_splints",
+            Self::RotateDojo => "rotate_dojo",
+            Self::TransposeSplit => "transpose_split",
+            Self::EqualizeDojo => "equalize_dojo",
+            Self::BreakSplintToDojo => "break_splint_to_dojo",
+            Self::JoinSplintIntoDojo => "join_splint_into_dojo",
+            Self::AddFloatingSplint => "add_floating_splint",
+            Self::ToggleFloatingSplint => "toggle_floating_splint",
+            Self::SetFloatingSplintRect => "set_floating_splint_rect",
+            Self::CloseFloatingSplint => "close_floating_splint",
+            Self::JumpPrompt => "jump_prompt",
+            Self::LastCommandOutput => "last_command_output",
+            Self::TerminalNotification => "terminal_notification",
         }
     }
 }
@@ -4241,6 +4660,32 @@ impl HandoffVersionRange {
     pub const fn is_valid(self) -> bool {
         self.minimum != 0 && self.minimum <= self.maximum
     }
+
+    /// Returns whether `version` is within this valid inclusive range.
+    #[must_use]
+    pub const fn contains(self, version: u16) -> bool {
+        self.is_valid() && version >= self.minimum && version <= self.maximum
+    }
+
+    /// Returns the highest version shared by both valid inclusive ranges, or
+    /// `None` when either range is invalid or they do not overlap.
+    #[must_use]
+    pub const fn highest_common(self, other: Self) -> Option<u16> {
+        if !self.is_valid() || !other.is_valid() {
+            return None;
+        }
+        let low = if self.minimum > other.minimum {
+            self.minimum
+        } else {
+            other.minimum
+        };
+        let high = if self.maximum < other.maximum {
+            self.maximum
+        } else {
+            other.maximum
+        };
+        if low <= high { Some(high) } else { None }
+    }
 }
 
 /// How a daemon build was produced, as compiled into it.
@@ -4730,13 +5175,17 @@ pub struct ScrollbackPage {
     pub newest_available_row_id: Option<u64>,
     pub rows: Vec<TerminalRow>,
     pub has_older: bool,
+    /// Additive OSC 8 hyperlink table referenced by `rows`, omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<TerminalHyperlink>,
 }
 
 impl ScrollbackPage {
     /// Validates one bounded history page.
     ///
     /// # Errors
-    /// Returns `InvalidArgument` for malformed identity metadata or bounds.
+    /// Returns `InvalidArgument` or `ResourceLimit` for malformed identity
+    /// metadata, OSC metadata, or bounds.
     pub fn validate(&self) -> Result<(), ProtocolError> {
         let ids = self
             .rows
@@ -4769,6 +5218,10 @@ impl ScrollbackPage {
                 ErrorCode::InvalidArgument,
                 "scrollback page metadata is inconsistent",
             ));
+        }
+        let known_hyperlinks = validate_hyperlink_table(&self.hyperlinks)?;
+        for row in &self.rows {
+            validate_row_osc_metadata(row, usize::from(MAX_COLUMNS), Some(&known_hyperlinks))?;
         }
         Ok(())
     }
@@ -4815,6 +5268,38 @@ impl ImageContentRequest {
             ));
         }
         Ok(())
+    }
+
+    /// Validates this image request against `role`'s transfer boundary:
+    /// - `TrustedUi`: `BinaryChunks` and/or `SealedMemfd`
+    /// - `RemoteInteractive`: `BinaryChunks` ONLY (never `SealedMemfd`)
+    /// - `Automation`: never permitted
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` for malformed fields or disallowed transfer
+    /// modes, and `Unauthorized` for roles without image transport authority.
+    pub fn validate_for_role(&self, role: ClientRole) -> Result<(), ProtocolError> {
+        self.validate()?;
+        match role {
+            ClientRole::TrustedUi => Ok(()),
+            ClientRole::RemoteInteractive => {
+                if self
+                    .accepted_transfers
+                    .iter()
+                    .any(|mode| *mode != ImageTransferMode::BinaryChunks)
+                {
+                    return Err(ProtocolError::new(
+                        ErrorCode::InvalidArgument,
+                        "remote interactive image requests may negotiate binary_chunks only",
+                    ));
+                }
+                Ok(())
+            }
+            ClientRole::Automation => Err(ProtocolError::new(
+                ErrorCode::Unauthorized,
+                "automation clients cannot request terminal image content",
+            )),
+        }
     }
 }
 
@@ -4883,6 +5368,30 @@ impl ImageContentTransfer {
             return Err(ProtocolError::new(
                 ErrorCode::InvalidArgument,
                 "image transfer does not match its request and content metadata",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validates this transfer against `role`, the request, and advertised
+    /// metadata, enforcing that `RemoteInteractive` connections never accept
+    /// `SealedMemfd`.
+    ///
+    /// # Errors
+    /// Returns `InvalidArgument` or `Unauthorized` when role or metadata checks fail.
+    pub fn validate_for_role(
+        &self,
+        role: ClientRole,
+        request: &ImageContentRequest,
+        metadata: &ImageContentMetadata,
+    ) -> Result<(), ProtocolError> {
+        request.validate_for_role(role)?;
+        self.validate_for(request, metadata)?;
+        if role == ClientRole::RemoteInteractive && self.transfer != ImageTransferMode::BinaryChunks
+        {
+            return Err(ProtocolError::new(
+                ErrorCode::InvalidArgument,
+                "remote interactive image transfer must use binary_chunks",
             ));
         }
         Ok(())
@@ -5079,6 +5588,14 @@ impl TerminalImagePlane {
     }
 }
 
+// Serde normally folds both absent and null into None. Only call this
+// deserializer for a present field, including an explicit reset to null.
+fn present_update<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TerminalUpdate {
     pub base_revision: u64,
@@ -5096,6 +5613,26 @@ pub struct TerminalUpdate {
     pub scrollback: Option<TerminalScrollbackUpdate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub images: Option<Box<TerminalImagePlane>>,
+    /// Additive OSC 133 terminal prompt zone state when changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_state: Option<SemanticPromptState>,
+    /// Absent leaves the OSC 7 hint unchanged. A present null clears it.
+    #[allow(
+        clippy::option_option,
+        reason = "distinguish unchanged, clear and set on the wire"
+    )]
+    #[serde(
+        default,
+        deserialize_with = "present_update",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cwd: Option<Option<TerminalWorkingDirectory>>,
+    /// Additive OSC 9;4 progress indicator state when changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TerminalProgress>,
+    /// Additive replacement OSC 8 hyperlink table when hyperlinks changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hyperlinks: Option<Vec<TerminalHyperlink>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5317,6 +5854,29 @@ impl TerminalUpdate {
         if let Some(images) = &self.images {
             images.validate()?;
         }
+        if let Some(Some(cwd)) = &self.cwd {
+            cwd.validate()?;
+        }
+        if let Some(progress) = self.progress {
+            progress.validate()?;
+        }
+        let known_hyperlinks = self
+            .hyperlinks
+            .as_deref()
+            .map(validate_hyperlink_table)
+            .transpose()?;
+        for patch in &self.rows {
+            validate_row_osc_metadata(&patch.row, columns, known_hyperlinks.as_ref())?;
+        }
+        if let Some(scrollback) = &self.scrollback {
+            for row in &scrollback.rows {
+                validate_row_osc_metadata(
+                    row,
+                    usize::from(MAX_COLUMNS),
+                    known_hyperlinks.as_ref(),
+                )?;
+            }
+        }
         Ok(())
     }
 }
@@ -5386,6 +5946,18 @@ pub struct TerminalSnapshot {
     pub images: Option<Box<TerminalImagePlane>>,
     pub exited_code: Option<i32>,
     pub exited_signal: Option<i32>,
+    /// Additive OSC 133 semantic prompt zone state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_state: Option<SemanticPromptState>,
+    /// Additive untrusted OSC 7 working-directory hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<TerminalWorkingDirectory>,
+    /// Additive OSC 9;4 progress indicator state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TerminalProgress>,
+    /// Additive bounded OSC 8 hyperlink table referenced by visible/scrollback rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<TerminalHyperlink>,
 }
 
 impl TerminalSnapshot {
@@ -5439,6 +6011,19 @@ impl TerminalSnapshot {
         }
         if let Some(images) = &self.images {
             images.validate()?;
+        }
+        if let Some(cwd) = &self.cwd {
+            cwd.validate()?;
+        }
+        if let Some(progress) = self.progress {
+            progress.validate()?;
+        }
+        let known_hyperlinks = validate_hyperlink_table(&self.hyperlinks)?;
+        for row in &self.visible_rows {
+            validate_row_osc_metadata(row, self.columns, Some(&known_hyperlinks))?;
+        }
+        for row in &self.scrollback_rows {
+            validate_row_osc_metadata(row, self.columns, Some(&known_hyperlinks))?;
         }
         Ok(())
     }
@@ -5497,6 +6082,26 @@ pub struct TerminalRow {
     #[serde(default, skip_serializing_if = "bool_is_false")]
     pub linebreak: bool,
     pub cells: Vec<TerminalCell>,
+    /// Additive OSC 133 semantic prompt marks on this row, omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_mark: Option<SemanticPromptMark>,
+    /// Additive run-length encoded OSC 8 hyperlink spans on this row, omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hyperlinks: Vec<TerminalHyperlinkRun>,
+}
+
+impl TerminalRow {
+    /// Constructs a plain row with no semantic prompt mark or hyperlink runs.
+    #[must_use]
+    pub const fn new(row_id: Option<u64>, linebreak: bool, cells: Vec<TerminalCell>) -> Self {
+        Self {
+            row_id,
+            linebreak,
+            cells,
+            prompt_mark: None,
+            hyperlinks: Vec::new(),
+        }
+    }
 }
 
 fn valid_visible_identity(visible: &[TerminalRow], scrollback: &[TerminalRow]) -> bool {
@@ -6038,6 +6643,21 @@ mod tests {
             AuditOperation::SubscribeConsentOffers,
             AuditOperation::AnswerConsentOffer,
             AuditOperation::ClaimDojoPresentation,
+            AuditOperation::ClipboardSet,
+            AuditOperation::ClipboardQuery,
+            AuditOperation::SwapSplints,
+            AuditOperation::RotateDojo,
+            AuditOperation::TransposeSplit,
+            AuditOperation::EqualizeDojo,
+            AuditOperation::BreakSplintToDojo,
+            AuditOperation::JoinSplintIntoDojo,
+            AuditOperation::AddFloatingSplint,
+            AuditOperation::ToggleFloatingSplint,
+            AuditOperation::SetFloatingSplintRect,
+            AuditOperation::CloseFloatingSplint,
+            AuditOperation::JumpPrompt,
+            AuditOperation::LastCommandOutput,
+            AuditOperation::TerminalNotification,
         ] {
             assert_eq!(
                 serde_json::to_string(&operation).unwrap(),
@@ -6168,17 +6788,19 @@ mod tests {
         large.columns = usize::from(MAX_COLUMNS);
         large.rows = usize::from(MAX_ROWS);
         large.visible_rows = (1..=u64::from(MAX_ROWS))
-            .map(|row_id| TerminalRow {
-                row_id: Some(row_id),
-                linebreak: false,
-                cells: vec![
-                    TerminalCell {
-                        content: "x".repeat(300),
-                        spacer_remaining: None,
-                        attributes: CellAttributes::default(),
-                    };
-                    usize::from(MAX_COLUMNS)
-                ],
+            .map(|row_id| {
+                TerminalRow::new(
+                    Some(row_id),
+                    false,
+                    vec![
+                        TerminalCell {
+                            content: "x".repeat(300),
+                            spacer_remaining: None,
+                            attributes: CellAttributes::default(),
+                        };
+                        usize::from(MAX_COLUMNS)
+                    ],
+                )
             })
             .collect();
         large.scrollback_rows.clear();
@@ -6222,11 +6844,11 @@ mod tests {
         large.rows = (0..usize::from(MAX_ROWS))
             .map(|index| TerminalRowPatch {
                 index,
-                row: TerminalRow {
-                    row_id: Some(u64::try_from(index + 1).unwrap()),
-                    linebreak: false,
-                    cells: vec![cell.clone(); usize::from(MAX_COLUMNS)],
-                },
+                row: TerminalRow::new(
+                    Some(u64::try_from(index + 1).unwrap()),
+                    false,
+                    vec![cell.clone(); usize::from(MAX_COLUMNS)],
+                ),
             })
             .collect();
         large
@@ -7293,12 +7915,14 @@ mod tests {
 
     #[test]
     fn first_terminal_read_requests_are_explicit_protocol_v20_shapes() {
-        assert_eq!(PROTOCOL_VERSION, 51);
+        assert_eq!(MIN_COMPATIBLE_PROTOCOL_VERSION, 51);
+        assert_eq!(PROTOCOL_VERSION, 52);
         let splint_id = SplintId::new();
         let attach = Request::Attach {
             splint_id,
             incarnation: None,
             scrollback_rows: 0,
+            omit_images: false,
         };
         let scrollback = Request::StartScrollbackPage {
             splint_id,
@@ -7310,6 +7934,7 @@ mod tests {
             incarnation: None,
             query: "needle".to_owned(),
             case_sensitive: false,
+            mode: SearchMode::Literal,
             max_results: 8,
         };
         let attach_json = serde_json::to_string(&attach).unwrap();
@@ -8034,17 +8659,34 @@ mod tests {
         );
     }
 
+    #[test]
+    fn cwd_delta_distinguishes_unchanged_clear_and_set() {
+        for cwd in [
+            None,
+            Some(None),
+            Some(Some(TerminalWorkingDirectory {
+                host: None,
+                path: "/tmp".to_owned(),
+            })),
+        ] {
+            let mut delta = update();
+            delta.cwd = cwd.clone();
+            let wire = serde_json::to_value(&delta).unwrap();
+            assert_eq!(wire.get("cwd").is_some(), cwd.is_some());
+            assert_eq!(
+                serde_json::from_value::<TerminalUpdate>(wire).unwrap().cwd,
+                cwd
+            );
+        }
+    }
+
     fn update() -> TerminalUpdate {
         TerminalUpdate {
             base_revision: 4,
             revision: 5,
             rows: vec![TerminalRowPatch {
                 index: 1,
-                row: TerminalRow {
-                    row_id: Some(6),
-                    linebreak: false,
-                    cells: Vec::new(),
-                },
+                row: TerminalRow::new(Some(6), false, Vec::new()),
             }],
             scrolls: Vec::new(),
             cursor: None,
@@ -8057,6 +8699,10 @@ mod tests {
             row_count: None,
             scrollback: None,
             images: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: None,
         }
     }
 
@@ -8108,31 +8754,23 @@ mod tests {
             palette: vec![0; 256],
             default_colors: [0; 3],
             title: String::new(),
-            visible_rows: vec![TerminalRow {
-                row_id: Some(6),
-                linebreak: true,
-                cells: Vec::new(),
-            }],
+            visible_rows: vec![TerminalRow::new(Some(6), true, Vec::new())],
             history_generation: 1,
             oldest_available_scrollback_row_id: Some(4),
             newest_available_scrollback_row_id: Some(5),
             scrollback_rows: vec![
-                TerminalRow {
-                    row_id: Some(4),
-                    linebreak: true,
-                    cells: Vec::new(),
-                },
-                TerminalRow {
-                    row_id: Some(5),
-                    linebreak: true,
-                    cells: Vec::new(),
-                },
+                TerminalRow::new(Some(4), true, Vec::new()),
+                TerminalRow::new(Some(5), true, Vec::new()),
             ],
             available_scrollback_rows: 2,
             omitted_oldest_scrollback_rows: 0,
             images: None,
             exited_code: None,
             exited_signal: None,
+            prompt_state: None,
+            cwd: None,
+            progress: None,
+            hyperlinks: Vec::new(),
         }
     }
 
@@ -8307,18 +8945,11 @@ mod tests {
             oldest_available_row_id: Some(1),
             newest_available_row_id: Some(9),
             rows: vec![
-                TerminalRow {
-                    row_id: Some(3),
-                    linebreak: false,
-                    cells: Vec::new(),
-                },
-                TerminalRow {
-                    row_id: Some(4),
-                    linebreak: false,
-                    cells: Vec::new(),
-                },
+                TerminalRow::new(Some(3), false, Vec::new()),
+                TerminalRow::new(Some(4), false, Vec::new()),
             ],
             has_older: true,
+            hyperlinks: Vec::new(),
         };
         assert!(page.validate().is_ok());
 
@@ -8496,11 +9127,7 @@ mod tests {
             history_generation: 1,
             oldest_available_row_id: None,
             newest_available_row_id: None,
-            rows: vec![TerminalRow {
-                row_id: None,
-                linebreak: false,
-                cells: Vec::new(),
-            }],
+            rows: vec![TerminalRow::new(None, false, Vec::new())],
             available_rows: 0,
             omitted_oldest_rows: 0,
         });
@@ -8516,16 +9143,8 @@ mod tests {
             oldest_available_row_id: Some(7),
             newest_available_row_id: Some(9),
             rows: vec![
-                TerminalRow {
-                    row_id: Some(7),
-                    linebreak: false,
-                    cells: Vec::new(),
-                },
-                TerminalRow {
-                    row_id: Some(9),
-                    linebreak: false,
-                    cells: Vec::new(),
-                },
+                TerminalRow::new(Some(7), false, Vec::new()),
+                TerminalRow::new(Some(9), false, Vec::new()),
             ],
             available_rows: 2,
             omitted_oldest_rows: 0,
@@ -9418,8 +10037,8 @@ mod tests {
         // An undeclared hello keeps its exact protocol 41 shape.
         let plain = serde_json::json!({
             "type": "hello",
-            "minimum_version": 51,
-            "maximum_version": 51,
+            "minimum_version": PROTOCOL_VERSION,
+            "maximum_version": PROTOCOL_VERSION,
             "role": "trusted_ui",
         });
         assert_eq!(serde_json::to_value(hello(false)).unwrap(), plain);
@@ -10237,5 +10856,872 @@ mod tests {
         let mut missing = serde_json::to_value(consent_prompt()).unwrap();
         missing["origin"] = serde_json::json!({"kind": "remote", "daemon_hostname": "h"});
         assert!(serde_json::from_value::<ConsentPrompt>(missing).is_err());
+    }
+
+    #[test]
+    fn protocol_range_negotiation_supports_v51_and_v52_and_rejects_disjoint_ranges() {
+        assert_eq!(MIN_COMPATIBLE_PROTOCOL_VERSION, 51);
+        assert_eq!(PROTOCOL_VERSION, 52);
+        let range = supported_protocol_range();
+        assert_eq!(
+            range,
+            HandoffVersionRange {
+                minimum: 51,
+                maximum: 52,
+            }
+        );
+        assert!(range.contains(51));
+        assert!(range.contains(52));
+        assert!(!range.contains(50));
+        assert!(!range.contains(53));
+        assert!(protocol_version_supported(51));
+        assert!(protocol_version_supported(52));
+        assert!(!protocol_version_supported(50));
+        assert!(!protocol_version_supported(53));
+
+        assert_eq!(negotiate_protocol_version(51, 52, 51, 52), Some(52));
+        assert_eq!(negotiate_protocol_version(51, 51, 51, 52), Some(51));
+        assert_eq!(negotiate_protocol_version(51, 52, 51, 51), Some(51));
+        assert_eq!(negotiate_protocol_version(52, 53, 51, 52), Some(52));
+        assert_eq!(negotiate_protocol_version(50, 50, 51, 52), None);
+        assert_eq!(negotiate_protocol_version(53, 54, 51, 52), None);
+        assert_eq!(negotiate_protocol_version(0, 52, 51, 52), None);
+        assert_eq!(negotiate_protocol_version(52, 51, 51, 52), None);
+    }
+
+    #[test]
+    fn role_scoped_limits_and_remote_image_requests_enforce_boundaries() {
+        let trusted = ServerLimits::for_role(ClientRole::TrustedUi);
+        let remote = ServerLimits::for_role(ClientRole::RemoteInteractive);
+        let automation = ServerLimits::for_role(ClientRole::Automation);
+        assert_eq!(trusted.maximum_subscriptions, MAX_POOLED_SUBSCRIPTIONS);
+        assert_eq!(remote.maximum_subscriptions, MAX_POOLED_SUBSCRIPTIONS);
+        assert_eq!(automation.maximum_subscriptions, MAX_SUBSCRIPTIONS);
+        assert!(trusted.image.binary_chunks);
+        assert_eq!(trusted.image.sealed_memfd, cfg!(target_os = "linux"));
+        assert!(remote.image.binary_chunks);
+        assert!(!remote.image.sealed_memfd);
+        assert!(!automation.image.binary_chunks);
+        assert!(!automation.image.sealed_memfd);
+        trusted.validate_terminal_transport().unwrap();
+        remote.validate_terminal_transport().unwrap();
+        automation.validate_terminal_transport().unwrap();
+
+        let mut bad_subs = trusted;
+        bad_subs.maximum_subscriptions = 0;
+        assert!(bad_subs.validate_terminal_transport().is_err());
+        bad_subs.maximum_subscriptions = MAX_POOLED_SUBSCRIPTIONS + 1;
+        assert!(bad_subs.validate_terminal_transport().is_err());
+
+        let metadata = ImageContentMetadata {
+            content_id: 1,
+            generation: 1,
+            width: 1,
+            height: 1,
+            source_format: ImageSourceFormat::KittyRgba,
+            alpha_mode: ImageAlphaMode::Premultiplied,
+            digest: [9; 32],
+            byte_length: 4,
+            retention: ImageRetention::WhilePlaced,
+        };
+        let chunks_only = ImageContentRequest {
+            splint_id: SplintId::new(),
+            incarnation: 1,
+            content_id: 1,
+            generation: 1,
+            digest: [9; 32],
+            accepted_transfers: vec![ImageTransferMode::BinaryChunks],
+        };
+        chunks_only
+            .validate_for_role(ClientRole::TrustedUi)
+            .unwrap();
+        chunks_only
+            .validate_for_role(ClientRole::RemoteInteractive)
+            .unwrap();
+        assert_eq!(
+            chunks_only
+                .validate_for_role(ClientRole::Automation)
+                .unwrap_err()
+                .code,
+            ErrorCode::Unauthorized
+        );
+
+        let with_memfd = ImageContentRequest {
+            accepted_transfers: vec![
+                ImageTransferMode::SealedMemfd,
+                ImageTransferMode::BinaryChunks,
+            ],
+            ..chunks_only.clone()
+        };
+        with_memfd.validate_for_role(ClientRole::TrustedUi).unwrap();
+        assert_eq!(
+            with_memfd
+                .validate_for_role(ClientRole::RemoteInteractive)
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+
+        let transfer = ImageContentTransfer {
+            splint_id: chunks_only.splint_id,
+            incarnation: 1,
+            content_id: 1,
+            generation: 1,
+            digest: [9; 32],
+            byte_length: 4,
+            transfer: ImageTransferMode::BinaryChunks,
+            token: [3; IMAGE_TRANSFER_TOKEN_BYTES],
+            token_ttl_millis: 1_000,
+        };
+        transfer
+            .validate_for_role(ClientRole::RemoteInteractive, &chunks_only, &metadata)
+            .unwrap();
+        let memfd_transfer = ImageContentTransfer {
+            transfer: ImageTransferMode::SealedMemfd,
+            ..transfer
+        };
+        assert!(
+            memfd_transfer
+                .validate_for_role(ClientRole::RemoteInteractive, &chunks_only, &metadata)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers all 10 layout surgery and floating Splint wire DTOs together"
+    )]
+    fn layout_surgery_and_floating_splint_dtos_round_trip_and_validate_snapshots() {
+        let rev = TopologyRevision::new(4);
+        let dojo_id = DojoId::new();
+        let first = SplintId::new();
+        let second = SplintId::new();
+        let rect = FloatingRect::new(100, 120, 750, 680).unwrap();
+        let launch = LaunchParameters {
+            cwd: PathBuf::from("/tmp"),
+            command: Vec::new(),
+            shell: None,
+            login_shell: true,
+            scrollback_lines: 10_000,
+        };
+
+        let requests = [
+            (
+                Request::SwapSplints {
+                    expected_first_incarnation: Some(3),
+                    expected_second_incarnation: Some(4),
+                    expected_topology_revision: rev,
+                    first_splint_id: first,
+                    second_splint_id: second,
+                },
+                "swap_splints",
+            ),
+            (
+                Request::RotateDojo {
+                    expected_topology_revision: rev,
+                    dojo_id,
+                    direction: RotateDirection::Forward,
+                },
+                "rotate_dojo",
+            ),
+            (
+                Request::TransposeSplit {
+                    expected_incarnation: Some(2),
+                    expected_topology_revision: rev,
+                    target_splint_id: first,
+                },
+                "transpose_split",
+            ),
+            (
+                Request::EqualizeDojo {
+                    expected_topology_revision: rev,
+                    dojo_id,
+                },
+                "equalize_dojo",
+            ),
+            (
+                Request::BreakSplintToDojo {
+                    expected_incarnation: None,
+                    expected_topology_revision: rev,
+                    splint_id: first,
+                    dojo_name: Some("broken".to_owned()),
+                },
+                "break_splint_to_dojo",
+            ),
+            (
+                Request::JoinSplintIntoDojo {
+                    expected_target_incarnation: Some(4),
+                    expected_incarnation: Some(3),
+                    expected_topology_revision: rev,
+                    source_splint_id: first,
+                    target_splint_id: second,
+                    axis: Axis::Vertical,
+                    side: SplitSide::Second,
+                    ratio: SplitRatio::new(500).unwrap(),
+                },
+                "join_splint_into_dojo",
+            ),
+            (
+                Request::AddFloatingSplint {
+                    expected_topology_revision: rev,
+                    dojo_id,
+                    visible: true,
+                    rect,
+                    launch,
+                    title: Some("scratch".to_owned()),
+                },
+                "add_floating_splint",
+            ),
+            (
+                Request::ToggleFloatingSplint {
+                    expected_incarnation: None,
+                    expected_topology_revision: rev,
+                    splint_id: first,
+                },
+                "toggle_floating_splint",
+            ),
+            (
+                Request::SetFloatingSplintRect {
+                    expected_incarnation: Some(4),
+                    expected_topology_revision: rev,
+                    splint_id: first,
+                    rect,
+                },
+                "set_floating_splint_rect",
+            ),
+            (
+                Request::CloseFloatingSplint {
+                    expected_incarnation: None,
+                    expected_topology_revision: rev,
+                    splint_id: first,
+                },
+                "close_floating_splint",
+            ),
+        ];
+        for (request, expected_type) in requests {
+            let value = serde_json::to_value(&request).unwrap();
+            assert_eq!(value["type"], expected_type);
+            assert_eq!(serde_json::from_value::<Request>(value).unwrap(), request);
+        }
+
+        for (response, expected_type) in [
+            (
+                Response::SplintBrokenToDojo {
+                    dojo_id,
+                    splint_id: first,
+                    topology_revision: rev,
+                },
+                "splint_broken_to_dojo",
+            ),
+            (
+                Response::FloatingSplintToggled {
+                    splint_id: first,
+                    visible: false,
+                    topology_revision: rev,
+                },
+                "floating_splint_toggled",
+            ),
+        ] {
+            let value = serde_json::to_value(&response).unwrap();
+            assert_eq!(value["type"], expected_type);
+            assert_eq!(serde_json::from_value::<Response>(value).unwrap(), response);
+        }
+
+        // TopologySnapshot validates both tiled and floating Splints and omits
+        // floating fields when none exist.
+        let mut topology = Topology::new();
+        let lair_id = topology
+            .create_lair("work", PathBuf::from("/tmp"))
+            .unwrap()
+            .id;
+        let dojo_id = topology.find_lair(lair_id).unwrap().dojos[0].id;
+        let tiled_id = topology.find_lair(lair_id).unwrap().dojos[0]
+            .root
+            .first_splint_id();
+        topology.set_splint_last_incarnation(tiled_id, 1);
+
+        let mut floating_splint = Splint::shell(PathBuf::from("/tmp"));
+        floating_splint.last_incarnation = Some(2);
+        let floating_id = floating_splint.id;
+        topology
+            .add_floating_splint_at(topology.revision(), dojo_id, floating_splint, true, rect)
+            .unwrap();
+
+        let runtime = |splint_id, inc| SplintRuntimeSummary {
+            splint_id,
+            live_incarnation: Some(inc),
+            last_incarnation: Some(inc),
+            restorable: false,
+            lifecycle: SplintLifecycle::Running,
+            exit_status: None,
+            agent_status: None,
+            foreground_app: None,
+        };
+        let snapshot = TopologySnapshot {
+            revision: topology.revision(),
+            topology,
+            runtimes: vec![runtime(tiled_id, 1), runtime(floating_id, 2)],
+            presentation_offers: Vec::new(),
+        };
+        snapshot.validate().unwrap();
+        assert_eq!(snapshot.floating_splints(dojo_id).len(), 1);
+        assert_eq!(
+            snapshot.floating_metadata(floating_id),
+            Some(FloatingSplintMetadata {
+                visible: true,
+                rect,
+            })
+        );
+        assert_eq!(snapshot.floating_metadata(tiled_id), None);
+
+        // Missing the floating Splint's runtime summary must fail validation.
+        let mut missing_runtime = snapshot.clone();
+        missing_runtime.runtimes.pop();
+        assert!(missing_runtime.validate().is_err());
+
+        // Response::Splint omits `floating` when `None` (v51 compat) and decodes legacy JSON.
+        let tiled_resp = Response::Splint {
+            lair_id,
+            dojo_id,
+            title: "shell".to_owned(),
+            topology_revision: snapshot.revision,
+            runtime: runtime(tiled_id, 1),
+            resolved_cwd: None,
+            floating: None,
+        };
+        let tiled_json = serde_json::to_value(&tiled_resp).unwrap();
+        assert!(tiled_json.get("floating").is_none());
+        assert_eq!(
+            serde_json::from_value::<Response>(tiled_json).unwrap(),
+            tiled_resp
+        );
+    }
+
+    #[test]
+    fn search_mode_defaults_to_literal_for_v51_compatibility() {
+        let splint_id = SplintId::new();
+        let legacy_start = serde_json::json!({
+            "type": "start_search_scrollback",
+            "splint_id": splint_id,
+            "incarnation": 1,
+            "query": "hello",
+            "case_sensitive": true,
+            "max_results": 10
+        });
+        let decoded: Request = serde_json::from_value(legacy_start).unwrap();
+        assert_eq!(
+            decoded,
+            Request::StartSearchScrollback {
+                splint_id,
+                incarnation: Some(1),
+                query: "hello".to_owned(),
+                case_sensitive: true,
+                mode: SearchMode::Literal,
+                max_results: 10,
+            }
+        );
+        // Literal mode is omitted on the wire so v51 daemons decode it cleanly.
+        assert!(
+            serde_json::to_value(&decoded)
+                .unwrap()
+                .get("mode")
+                .is_none()
+        );
+
+        let regex_req = Request::SearchScrollback {
+            splint_id,
+            incarnation: 1,
+            terminal_revision: 5,
+            history_generation: 1,
+            query: "err(or)?".to_owned(),
+            case_sensitive: false,
+            mode: SearchMode::Regex,
+            cursor: Some("c1".to_owned()),
+            max_results: 20,
+        };
+        let encoded = serde_json::to_value(&regex_req).unwrap();
+        assert_eq!(encoded["mode"], "regex");
+        assert_eq!(
+            serde_json::from_value::<Request>(encoded).unwrap(),
+            regex_req
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "validates OSC 133, 7, 8, 9;4, and notification DTOs and bounds together"
+    )]
+    fn osc_additive_dtos_preserve_v51_wire_shape_and_enforce_strict_bounds() {
+        // Empty/default snapshot omits all v52 OSC fields.
+        let base = snapshot();
+        let base_json = serde_json::to_value(&base).unwrap();
+        for key in ["prompt_state", "cwd", "progress", "hyperlinks"] {
+            assert!(base_json.get(key).is_none(), "unexpected {key}");
+        }
+        assert!(base_json["visible_rows"][0].get("prompt_mark").is_none());
+        assert!(base_json["visible_rows"][0].get("hyperlinks").is_none());
+        assert_eq!(
+            serde_json::from_value::<TerminalSnapshot>(base_json).unwrap(),
+            base
+        );
+
+        // Rich v52 snapshot with OSC 133, 7, 8, 9;4 validates and round-trips.
+        let mut rich = snapshot();
+        rich.columns = 10;
+        rich.prompt_state = Some(SemanticPromptState {
+            zone: SemanticPromptZone::Prompt,
+            last_exit_code: Some(0),
+        });
+        rich.cwd = Some(TerminalWorkingDirectory {
+            host: Some("workstation".to_owned()),
+            path: "/home/alice/src".to_owned(),
+        });
+        rich.progress = Some(TerminalProgress {
+            state: TerminalProgressState::Normal,
+            progress: Some(42),
+        });
+        rich.hyperlinks = vec![TerminalHyperlink {
+            hyperlink_id: 1,
+            id: Some("doc-1".to_owned()),
+            uri: "https://example.com/docs".to_owned(),
+        }];
+        rich.visible_rows[0].prompt_mark = Some(SemanticPromptMark {
+            prompt_start: true,
+            ..SemanticPromptMark::default()
+        });
+        rich.visible_rows[0].hyperlinks = vec![TerminalHyperlinkRun {
+            start_column: 0,
+            length: 4,
+            hyperlink_id: 1,
+        }];
+        rich.validate().unwrap();
+        assert_eq!(
+            serde_json::from_value::<TerminalSnapshot>(serde_json::to_value(&rich).unwrap())
+                .unwrap(),
+            rich
+        );
+
+        // Rejects dangling hyperlink ID, overlapping runs, out-of-bounds progress,
+        // non-absolute OSC 7 path, and inconsistent OSC 133 finish flags.
+        let mut bad_link = rich.clone();
+        bad_link.visible_rows[0].hyperlinks[0].hyperlink_id = 99;
+        assert!(bad_link.validate().is_err());
+
+        let mut overlap = rich.clone();
+        overlap.visible_rows[0]
+            .hyperlinks
+            .push(TerminalHyperlinkRun {
+                start_column: 3,
+                length: 2,
+                hyperlink_id: 1,
+            });
+        assert!(overlap.validate().is_err());
+
+        let mut bad_progress = rich.clone();
+        bad_progress.progress = Some(TerminalProgress {
+            state: TerminalProgressState::Indeterminate,
+            progress: Some(50),
+        });
+        assert!(bad_progress.validate().is_err());
+        bad_progress.progress = Some(TerminalProgress {
+            state: TerminalProgressState::Normal,
+            progress: Some(101),
+        });
+        assert!(bad_progress.validate().is_err());
+
+        let mut bad_cwd = rich.clone();
+        bad_cwd.cwd = Some(TerminalWorkingDirectory {
+            host: None,
+            path: "relative/path".to_owned(),
+        });
+        assert!(bad_cwd.validate().is_err());
+        bad_cwd.cwd = Some(TerminalWorkingDirectory {
+            host: Some("bad host".to_owned()),
+            path: "/tmp".to_owned(),
+        });
+        assert!(bad_cwd.validate().is_err());
+
+        let mut bad_mark = rich;
+        bad_mark.visible_rows[0].prompt_mark = Some(SemanticPromptMark {
+            exit_code: Some(1),
+            ..SemanticPromptMark::default()
+        });
+        assert!(bad_mark.validate().is_err());
+
+        // Prompt-jump and command-output helpers over ordered rows.
+        let rows = vec![
+            TerminalRow {
+                row_id: Some(10),
+                linebreak: true,
+                cells: Vec::new(),
+                prompt_mark: Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+                hyperlinks: Vec::new(),
+            },
+            TerminalRow {
+                row_id: Some(11),
+                linebreak: true,
+                cells: Vec::new(),
+                prompt_mark: Some(SemanticPromptMark {
+                    output_start: true,
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+                hyperlinks: Vec::new(),
+            },
+            TerminalRow {
+                row_id: Some(12),
+                linebreak: true,
+                cells: Vec::new(),
+                prompt_mark: Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+                hyperlinks: Vec::new(),
+            },
+            TerminalRow {
+                row_id: Some(13),
+                linebreak: true,
+                cells: Vec::new(),
+                prompt_mark: Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_finished: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+                hyperlinks: Vec::new(),
+            },
+        ];
+        assert_eq!(prompt_row_ids(&rows), vec![10, 13]);
+        assert_eq!(previous_prompt_row(&rows, 13), Some(10));
+        assert_eq!(previous_prompt_row(&rows, 10), None);
+        assert_eq!(next_prompt_row(&rows, 10), Some(13));
+        assert_eq!(next_prompt_row(&rows, 13), None);
+        let expected_span = CommandOutputSpan {
+            start_row_id: 11,
+            end_row_id: 12,
+            row_count: 2,
+            exit_code: Some(0),
+            finished: true,
+            truncated: false,
+        };
+        expected_span.validate().unwrap();
+        assert_eq!(last_command_output_span(&rows), Some(expected_span));
+        assert_eq!(
+            command_output_span_for_prompt(&rows, 10),
+            Some(expected_span)
+        );
+
+        // Notifications sanitize control/bidi chars and enforce bounds.
+        let sanitized = sanitize_terminal_notification("Build\u{202e}\nDone", "\x1bOk\tnow")
+            .expect("nonempty notification");
+        assert_eq!(sanitized.title, "Build Done");
+        assert_eq!(sanitized.body, "Ok now");
+        sanitized.validate().unwrap();
+        assert!(sanitize_terminal_notification("\x07\u{202e}", "   ").is_none());
+
+        let event = SubscriptionEvent::TerminalNotification {
+            splint_id: SplintId::new(),
+            incarnation: 3,
+            notification: sanitized,
+        };
+        assert_eq!(
+            serde_json::from_value::<SubscriptionEvent>(serde_json::to_value(&event).unwrap())
+                .unwrap(),
+            event
+        );
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers OSC 133 command output span edge cases in one focused matrix"
+    )]
+    fn osc_133_output_span_handles_prompt_row_output_start_no_newline_scrolled_off_and_in_progress()
+    {
+        let row = |id: u64, mark: Option<SemanticPromptMark>| TerminalRow {
+            row_id: Some(id),
+            linebreak: true,
+            cells: Vec::new(),
+            prompt_mark: mark,
+            hyperlinks: Vec::new(),
+        };
+
+        // (a) Multi-row output ending without trailing newline (`finished_after_output: true`),
+        // with `133;C` emitted on the prompt row (`output_row: false`).
+        let no_newline_rows = vec![
+            row(
+                10,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                11,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                12,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    command_finished: true,
+                    finished_after_output: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        let expected_no_newline = CommandOutputSpan {
+            start_row_id: 11,
+            end_row_id: 12,
+            row_count: 2,
+            exit_code: Some(0),
+            finished: true,
+            truncated: false,
+        };
+        assert_eq!(
+            last_command_output_span(&no_newline_rows),
+            Some(expected_no_newline)
+        );
+        assert_eq!(
+            command_output_span_for_prompt(&no_newline_rows, 10),
+            Some(expected_no_newline)
+        );
+
+        // (b1) Normal output where `133;C` is on the prompt row (`output_row: false`)
+        // and `133;D` is on the next prompt row: prompt row 20 must NOT leak into span.
+        let prompt_row_c_rows = vec![
+            row(
+                20,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                21,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                22,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                23,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_finished: true,
+                    exit_code: Some(2),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        let expected_prompt_c = CommandOutputSpan {
+            start_row_id: 21,
+            end_row_id: 22,
+            row_count: 2,
+            exit_code: Some(2),
+            finished: true,
+            truncated: false,
+        };
+        assert_eq!(
+            last_command_output_span(&prompt_row_c_rows),
+            Some(expected_prompt_c)
+        );
+        assert_eq!(
+            command_output_span_for_prompt(&prompt_row_c_rows, 20),
+            Some(expected_prompt_c)
+        );
+
+        // (b2) Zero-output command (`true`): `133;C` on prompt row (`output_row: false`),
+        // `133;D` on next prompt row (`output_row: false`) — both with and without
+        // `finished_without_output` flag must return `None` (never the prompt row).
+        for finished_without_output in [false, true] {
+            let zero_output_rows = vec![
+                row(
+                    30,
+                    Some(SemanticPromptMark {
+                        prompt_start: true,
+                        command_start: true,
+                        output_start: true,
+                        ..SemanticPromptMark::default()
+                    }),
+                ),
+                row(
+                    31,
+                    Some(SemanticPromptMark {
+                        prompt_start: true,
+                        command_finished: true,
+                        finished_without_output,
+                        exit_code: Some(0),
+                        ..SemanticPromptMark::default()
+                    }),
+                ),
+            ];
+            assert_eq!(last_command_output_span(&zero_output_rows), None);
+            assert_eq!(command_output_span_for_prompt(&zero_output_rows, 30), None);
+        }
+
+        // Also check `finished_without_output` inside the prompt window itself.
+        let inner_zero_output = vec![
+            row(
+                35,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                36,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    command_finished: true,
+                    finished_without_output: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        assert_eq!(last_command_output_span(&inner_zero_output), None);
+        assert_eq!(command_output_span_for_prompt(&inner_zero_output, 35), None);
+
+        // (c1) `ScrolledOff` WITH output rows returns a truncated span.
+        let scrolled_with_output = vec![
+            row(
+                40,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                41,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                42,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_finished: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        assert_eq!(
+            last_command_output_span(&scrolled_with_output),
+            Some(CommandOutputSpan {
+                start_row_id: 40,
+                end_row_id: 41,
+                row_count: 2,
+                exit_code: Some(0),
+                finished: true,
+                truncated: true,
+            })
+        );
+
+        // (c2) `ScrolledOff` WITHOUT any `output_row` returns `None`.
+        let scrolled_without_output = vec![
+            row(45, None),
+            row(
+                46,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_finished: true,
+                    exit_code: Some(0),
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+        ];
+        assert_eq!(last_command_output_span(&scrolled_without_output), None);
+
+        // (d) In-progress commands clamp trailing blank non-output rows and return `None`
+        // before any output row has been written.
+        let in_progress_no_output = vec![
+            row(
+                50,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(51, None),
+            row(52, None),
+        ];
+        assert_eq!(last_command_output_span(&in_progress_no_output), None);
+        assert_eq!(
+            command_output_span_for_prompt(&in_progress_no_output, 50),
+            None
+        );
+
+        let in_progress_with_trailing_blanks = vec![
+            row(
+                60,
+                Some(SemanticPromptMark {
+                    prompt_start: true,
+                    command_start: true,
+                    output_start: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                61,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(
+                62,
+                Some(SemanticPromptMark {
+                    output_row: true,
+                    ..SemanticPromptMark::default()
+                }),
+            ),
+            row(63, None),
+            row(64, None),
+        ];
+        let expected_in_progress = CommandOutputSpan {
+            start_row_id: 61,
+            end_row_id: 62,
+            row_count: 2,
+            exit_code: None,
+            finished: false,
+            truncated: false,
+        };
+        assert_eq!(
+            last_command_output_span(&in_progress_with_trailing_blanks),
+            Some(expected_in_progress)
+        );
+        assert_eq!(
+            command_output_span_for_prompt(&in_progress_with_trailing_blanks, 60),
+            Some(expected_in_progress)
+        );
     }
 }
