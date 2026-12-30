@@ -1050,6 +1050,9 @@ impl App {
                 prepared,
             )?;
             self.panes.floating = floating;
+            self.panes
+                .pending_exited_splints
+                .retain(|id| !removed_set.contains(id));
             let moved = focused.is_some_and(|id| self.focus_splint(id));
             if changed && !moved {
                 self.focused_pane_changed();
@@ -1075,6 +1078,8 @@ impl App {
                 prepared,
             )?;
             view.floating = floating;
+            view.pending_exited_splints
+                .retain(|id| !removed_set.contains(id));
             if let Some(focus_id) = focused {
                 let _ = view.focus_splint(focus_id);
             }

@@ -147,6 +147,23 @@ async fn inspect_dojo_state(
     ))
 }
 
+async fn inspect_floating_state(
+    connection: &mut Connection,
+    dojo_id: DojoId,
+) -> Result<(TopologyRevision, Vec<FloatingSplint>)> {
+    let Response::Topology { snapshot } = connection.request(Request::InspectTopology).await?
+    else {
+        bail!("splinterd did not return topology after floating edit");
+    };
+    snapshot
+        .validate()
+        .map_err(|error| anyhow::anyhow!(error.message))?;
+    Ok((
+        snapshot.revision,
+        snapshot.topology.floating_splints(dojo_id).to_vec(),
+    ))
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum CloseAction {
     CloseExited,
@@ -467,8 +484,30 @@ async fn close_focused_splint(
     unreachable!("bounded close retry loop returns on its final attempt")
 }
 
+fn validate_exited_floating_close_target(
+    floating: &[FloatingSplint],
+    target: SplintId,
+    expected_incarnation: Option<u64>,
+) -> Result<bool> {
+    let Some(entry) = floating.iter().find(|entry| entry.splint.id == target) else {
+        return Ok(false);
+    };
+    anyhow::ensure!(
+        matches!(entry.splint.state, SplintState::Exited(_)),
+        "floating pane remained live before close"
+    );
+    if let Some(expected) = expected_incarnation {
+        anyhow::ensure!(
+            entry.splint.last_incarnation == Some(expected),
+            "floating pane incarnation changed before close"
+        );
+    }
+    Ok(true)
+}
+
 async fn close_floating_splint(
     connection: &mut Connection,
+    dojo_id: DojoId,
     floating: &[FloatingSplint],
     expected_topology_revision: TopologyRevision,
     target: SplintId,
@@ -478,9 +517,13 @@ async fn close_floating_splint(
             pending_focus: None,
         });
     };
-    let (close_revision, expected_incarnation) =
+    let (mut close_revision, mut current_floating, expected_incarnation) =
         if matches!(entry.splint.state, SplintState::Exited(_)) {
-            (expected_topology_revision, entry.splint.last_incarnation)
+            (
+                expected_topology_revision,
+                floating.to_vec(),
+                entry.splint.last_incarnation,
+            )
         } else {
             let incarnation = entry
                 .splint
@@ -491,28 +534,60 @@ async fn close_floating_splint(
                     splint_id: target,
                     incarnation,
                 })
-                .await?
+                .await
             {
-                Response::SplintKilled {
+                Ok(Response::SplintKilled {
                     splint_id,
                     incarnation: killed_incarnation,
                     ..
-                } if splint_id == target && killed_incarnation == incarnation => {}
-                response => {
+                }) if splint_id == target && killed_incarnation == incarnation => {}
+                Ok(response) => {
                     bail!("splinterd returned unexpected floating kill response: {response:?}");
                 }
+                Err(error)
+                    if protocol_error(&error)
+                        .is_some_and(|failure| failure.code == ErrorCode::NotFound) =>
+                {
+                    // Natural exit can retire the runtime before KillSplint arrives;
+                    // refresh below and verify the floating pane is Exited for this incarnation.
+                }
+                Err(error) => return Err(error),
             }
-            let revision = connection.topology_revision().await?;
-            (revision, Some(incarnation))
+            let (revision, refreshed_floating) =
+                inspect_floating_state(connection, dojo_id).await?;
+            (revision, refreshed_floating, Some(incarnation))
         };
-    let response = connection
-        .request(Request::CloseFloatingSplint {
-            expected_incarnation,
-            expected_topology_revision: close_revision,
-            splint_id: target,
-        })
-        .await?;
-    topology_command_outcome(response, None)
+
+    for attempt in 0..=MAX_CLOSE_TOPOLOGY_RETRIES {
+        if !validate_exited_floating_close_target(&current_floating, target, expected_incarnation)?
+        {
+            return Ok(TopologyCommandOutcome::Updated {
+                pending_focus: None,
+            });
+        }
+        match connection
+            .request(Request::CloseFloatingSplint {
+                expected_incarnation,
+                expected_topology_revision: close_revision,
+                splint_id: target,
+            })
+            .await
+        {
+            Ok(response) => return topology_command_outcome(response, None),
+            Err(error)
+                if protocol_error(&error)
+                    .is_some_and(|failure| failure.code == ErrorCode::StaleTopology)
+                    && attempt < MAX_CLOSE_TOPOLOGY_RETRIES =>
+            {
+                let (revision, refreshed_floating) =
+                    inspect_floating_state(connection, dojo_id).await?;
+                close_revision = revision;
+                current_floating = refreshed_floating;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("bounded floating close retry loop returns on its final attempt")
 }
 
 #[allow(
@@ -539,6 +614,16 @@ async fn apply_topology_command(
             *target_dojo == dojo_id,
             "topology close targeted another Dojo"
         );
+        if floating.iter().any(|entry| entry.splint.id == *target) {
+            return close_floating_splint(
+                connection,
+                dojo_id,
+                floating,
+                expected_topology_revision,
+                *target,
+            )
+            .await;
+        }
         return close_focused_splint(
             connection,
             dojo_id,
@@ -557,8 +642,14 @@ async fn apply_topology_command(
             *target_dojo == dojo_id,
             "floating close targeted another Dojo"
         );
-        return close_floating_splint(connection, floating, expected_topology_revision, *splint_id)
-            .await;
+        return close_floating_splint(
+            connection,
+            dojo_id,
+            floating,
+            expected_topology_revision,
+            *splint_id,
+        )
+        .await;
     }
     let pending_placeholder = match &command {
         WindowTopologyCommand::Split { pending, .. } => *pending,
@@ -6326,6 +6417,35 @@ mod tests {
             TopologyCommandOutcome::Updated {
                 pending_focus: None
             }
+        );
+    }
+
+    #[test]
+    fn validate_exited_floating_close_target_checks_presence_exit_and_incarnation() {
+        let mut live = splinterm_core::Splint::shell(PathBuf::from("/tmp"));
+        let id = live.id;
+        live.state = SplintState::Running;
+        live.last_incarnation = Some(4);
+        let live_entry = splinterm_core::FloatingSplint::new(
+            live,
+            true,
+            splinterm_core::FloatingRect::default(),
+        );
+
+        assert!(!super::validate_exited_floating_close_target(&[], id, Some(4)).unwrap());
+        assert!(
+            super::validate_exited_floating_close_target(&[live_entry.clone()], id, Some(4))
+                .is_err()
+        );
+
+        let mut exited_entry = live_entry;
+        exited_entry.splint.state = SplintState::Exited(0);
+        assert!(
+            super::validate_exited_floating_close_target(&[exited_entry.clone()], id, Some(5))
+                .is_err()
+        );
+        assert!(
+            super::validate_exited_floating_close_target(&[exited_entry], id, Some(4)).unwrap()
         );
     }
 
